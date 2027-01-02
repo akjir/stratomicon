@@ -7,7 +7,7 @@
  */
 
 import { logWindowIpcError } from "./chrome_bindings.js";
-import { logShellDiagnostic } from "./diagnostics.js";
+import { logShellDiagnostic, startShellPerfSpan } from "./diagnostics.js";
 import {
     advanceVaultTransitionGeneration,
     deriveExternalPluginsPath,
@@ -87,6 +87,8 @@ export function createShellVaultLifecycle(context) {
         if (state.disposed) {
             return null;
         }
+        const perfSpan = startShellPerfSpan(state, "core", "shell.perf.vault_activate");
+        let activatedOk = false;
         const previousVaultPath = state.vaultSnapshot?.vaultPath ?? null;
         const previousVaultEpoch =
             typeof state.openingVaultBaselineEpoch === "number"
@@ -240,9 +242,15 @@ export function createShellVaultLifecycle(context) {
             if (isStaleVaultTransition(state, transitionGeneration)) {
                 return null;
             }
+            activatedOk = true;
             notify(statusMessage ?? `Opened vault at ${snapshot.vaultPath}.`, "info");
             return snapshot;
         } finally {
+            perfSpan.end(() => ({
+                ok: activatedOk,
+                stale: isStaleVaultTransition(state, transitionGeneration),
+                vault_epoch: state.activeVaultEpoch,
+            }));
             if (state.vaultTransitionGeneration === transitionGeneration) {
                 state.activatingVaultAwaitingRuntime = false;
                 state.activatingVaultPath = null;

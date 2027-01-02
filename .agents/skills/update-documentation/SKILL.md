@@ -6,7 +6,7 @@ description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions,
 # Updating Documentation
 
 ## 1. Orientation & SSOT Map
-- **Orient first:** Run `python3 -B scripts/agent-orient.py --changed` (or `--slice svg`, `--paths <files>`) and `scripts/impact-scope.py --changed --format json` to detect `triggered_svgs` (`docs/codebase-map.md` Sec 1.1) and impacted docs.
+- **Orient first:** Run `python3 -B scripts/agent-orient.py --changed --brief` (or `--slice svg`, `--paths <files>`) and `scripts/impact-scope.py --changed --format json` to detect `triggered_svgs` (`docs/codebase-map.md` Sec 1.1) and impacted docs.
 - **Directory rule:** All descriptive docs live under `docs/`; only `AGENTS.md`, `.agents/skills/`, and root `README.md`/`CHANGELOG.md` stay outside `docs/`.
 
 | Location | Authoritative Scope |

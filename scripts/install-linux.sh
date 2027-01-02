@@ -5,30 +5,20 @@
 set -euo pipefail
 
 # Linux installer, updater, and uninstaller for Stratomicon.
-# Builds the release desktop binary (embedding frontend and SHA-256-verified Core plugins),
-# installs or atomically updates the executable, desktop launcher entry, and hicolor icons,
-# and keeps production user data ($XDG_DATA_HOME/stratomicon) isolated from local dev runs
+# Invokes scripts/build-linux.sh (unless --no-build) so finished binaries are staged in
+# dist/linux/ (or --dist-dir <dir>), then installs or atomically updates the executable(s),
+# desktop launcher entry, and hicolor icons in the target system prefix from dist/linux/,
+# keeping production user data ($XDG_DATA_HOME/stratomicon) isolated from local dev runs
 # ($XDG_DATA_HOME/dev.stratomicon.app).
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 APP_DIR="${ROOT_DIR}/crates/stratomicon-app"
 ICONS_SRC_DIR="${APP_DIR}/icons"
-if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-    if [[ "${CARGO_TARGET_DIR}" != /* ]]; then
-        if command -v realpath >/dev/null 2>&1; then
-            CARGO_TARGET_ROOT="$(realpath -m -- "${CARGO_TARGET_DIR}")"
-        else
-            CARGO_TARGET_ROOT="${PWD}/${CARGO_TARGET_DIR#./}"
-        fi
-        export CARGO_TARGET_DIR="${CARGO_TARGET_ROOT}"
-    else
-        CARGO_TARGET_ROOT="${CARGO_TARGET_DIR}"
-    fi
-else
-    CARGO_TARGET_ROOT="${ROOT_DIR}/build/cargo"
-fi
+
 BUILD_PROFILE="release"
-RELEASE_BIN_DIR="${CARGO_TARGET_ROOT}/release"
+DIST_DIR="${ROOT_DIR}/dist/linux"
+CUSTOM_DIST_DIR=""
 
 INSTALL_SCOPE="user"
 CUSTOM_PREFIX=""
@@ -53,24 +43,27 @@ usage() {
     cat <<'EOF'
 Usage: scripts/install-linux.sh [OPTIONS]
 
-Build and install or update Stratomicon on Linux with desktop launcher integration.
-Installed release builds store config.nom, logs, caches, and materialized Core plugins under
-${XDG_DATA_HOME:-$HOME/.local/share}/stratomicon, separated from development runs
-(${XDG_DATA_HOME:-$HOME/.local/share}/dev.stratomicon.app).
+Install, update, or uninstall Stratomicon on Linux with desktop launcher integration.
+By default, runs scripts/build-linux.sh to export finished executable(s) into dist/linux/,
+then installs the executable(s) from dist/linux/ into the target prefix alongside hicolor
+icons and the desktop launcher entry. Installed release builds store config.nom, logs,
+caches, and materialized Core plugins under ${XDG_DATA_HOME:-$HOME/.local/share}/stratomicon,
+separated from development runs (${XDG_DATA_HOME:-$HOME/.local/share}/dev.stratomicon.app).
 
 Options:
   --user              Install or update for the current user in ~/.local (default; no sudo).
   --system            Install or update system-wide in /usr/local (builds as user, uses sudo to install).
   --prefix <dir>      Install or update into a custom prefix (<dir>/bin, <dir>/share/...).
+  --dist-dir <dir>    Directory holding built Linux binaries (default: dist/linux).
   --with-server       Also build and install the standalone stratomicon-server binary.
   --with-wasm         Rebuild the optional Core PDF plugin WASM module before building.
-  --dist              Build using the fat-LTO dist Cargo profile (smaller binary, slower build).
-  --no-build          Skip cargo build and install existing binaries from build/cargo/<profile>/.
+  --dist              Pass --dist to scripts/build-linux.sh (fat-LTO profile).
+  --no-build          Skip scripts/build-linux.sh and install existing binaries from dist/linux/.
   --uninstall         Remove installed Stratomicon binaries, desktop entry, and icons (keeps user data and vaults).
   -h, --help          Show this help message.
 
 Environment overrides:
-  CARGO_TARGET_DIR    Override Cargo target directory (default: build/cargo from .cargo/config.toml).
+  CARGO_TARGET_DIR    Override Cargo target directory used by scripts/build-linux.sh (default: build/cargo).
   XDG_DATA_HOME       Standard XDG user data root used at runtime (default: $HOME/.local/share).
 EOF
 }
@@ -86,23 +79,40 @@ require_linux() {
     [[ "$os_name" == "Linux" ]] || die "scripts/install-linux.sh supports Linux only (detected: ${os_name})."
 }
 
-validate_prefix() {
-    local raw_prefix="$1"
-    [[ -n "$raw_prefix" ]] || die "Install prefix must not be empty."
-    if [[ "$raw_prefix" == *$'\n'* || "$raw_prefix" == *$'\r'* ]]; then
-        die "Install prefix must not contain newline characters."
+validate_dir_path() {
+    local raw_path="$1"
+    local label="$2"
+    [[ -n "$raw_path" ]] || die "${label} must not be empty."
+    if [[ "$raw_path" == *$'\n'* || "$raw_path" == *$'\r'* ]]; then
+        die "${label} must not contain newline characters."
     fi
     local resolved
     if command -v realpath >/dev/null 2>&1; then
-        resolved="$(realpath -m -- "$raw_prefix")"
-    elif [[ "$raw_prefix" == /* ]]; then
-        resolved="$raw_prefix"
+        resolved="$(realpath -m -- "$raw_path")"
+    elif [[ "$raw_path" == /* ]]; then
+        resolved="$raw_path"
     else
-        resolved="${PWD}/${raw_prefix}"
+        resolved="${PWD}/${raw_path}"
     fi
     local normalized="${resolved%/}"
-    [[ -n "$normalized" && "$normalized" != "/" ]] || die "Refusing to use '/' as install prefix."
+    [[ -n "$normalized" && "$normalized" != "/" ]] || die "Refusing to use '/' as ${label}."
     printf '%s\n' "$normalized"
+}
+
+validate_prefix() {
+    validate_dir_path "$1" "Install prefix"
+}
+
+resolve_dist_dir() {
+    local raw_dir="$DIST_DIR"
+    if [[ -n "$CUSTOM_DIST_DIR" ]]; then
+        raw_dir="$CUSTOM_DIST_DIR"
+    fi
+    local trimmed="${raw_dir%/}"
+    if [[ -n "$trimmed" && -L "$trimmed" ]]; then
+        die "Refusing to use symlinked dist directory: ${raw_dir}"
+    fi
+    validate_dir_path "$raw_dir" "Dist directory"
 }
 
 resolve_prefix() {
@@ -200,7 +210,12 @@ install_binary_atomically() {
     local target_bin="$2"
     local target_dir target_name staged_bin
 
-    [[ -f "$source_bin" && -x "$source_bin" ]] || die "Built binary not found or not executable: ${source_bin}"
+    if [[ ! -f "$source_bin" || -L "$source_bin" || ! -x "$source_bin" ]]; then
+        if [[ "$NO_BUILD" == "true" ]]; then
+            die "Dist binary not found or not executable: ${source_bin} (run './scripts/build-linux.sh' first or omit --no-build)."
+        fi
+        die "Dist binary not found or not executable: ${source_bin}"
+    fi
     target_dir="$(dirname "$target_bin")"
     target_name="$(basename "$target_bin")"
 
@@ -275,6 +290,7 @@ write_install_metadata() {
     local app_version="$2"
     local git_rev="$3"
     local prefix="$4"
+    local dist_dir="$5"
     local meta_dir tmp_meta staged_meta installed_utc
 
     installed_utc="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
@@ -286,6 +302,7 @@ version=${app_version}
 revision=${git_rev}
 scope=${INSTALL_SCOPE}
 prefix=${prefix}
+dist_dir=${dist_dir}
 with_server=${WITH_SERVER}
 installed_utc=${installed_utc}
 EOF
@@ -310,35 +327,23 @@ refresh_desktop_caches() {
     fi
 }
 
-build_release_binaries() {
-    if [[ "$EUID" -eq 0 ]]; then
-        die "Do not build with cargo as root. Run './scripts/install-linux.sh --system' as your regular user."
-    fi
-    command -v cargo >/dev/null 2>&1 || die "cargo not found on PATH. Install the Rust toolchain first."
+run_linux_build() {
+    local dist_dir="$1"
+    local build_script="${SCRIPT_DIR}/build-linux.sh"
+    [[ -f "$build_script" ]] || die "Required Linux build script missing: ${build_script}"
 
-    if [[ "$WITH_WASM" == "true" ]]; then
-        echo "[build] Rebuilding optional Core PDF plugin WASM module..."
-        "${ROOT_DIR}/scripts/build-plugin-wasm.sh"
-    fi
-
-    local cargo_profile_args=(--release)
+    local build_args=(--out "$dist_dir")
     if [[ "$BUILD_PROFILE" == "dist" ]]; then
-        cargo_profile_args=(--profile dist)
+        build_args+=(--dist)
     fi
-
-    echo "[build] Compiling ${BUILD_PROFILE} Stratomicon desktop application..."
-    (
-        cd "$ROOT_DIR"
-        cargo build "${cargo_profile_args[@]}" -p stratomicon-app --bin stratomicon
-    )
-
     if [[ "$WITH_SERVER" == "true" ]]; then
-        echo "[build] Compiling ${BUILD_PROFILE} stratomicon-server binary..."
-        (
-            cd "$ROOT_DIR"
-            cargo build "${cargo_profile_args[@]}" -p stratomicon-server --bin stratomicon-server
-        )
+        build_args+=(--with-server)
     fi
+    if [[ "$WITH_WASM" == "true" ]]; then
+        build_args+=(--with-wasm)
+    fi
+
+    "${BASH:-bash}" "$build_script" "${build_args[@]}"
 }
 
 perform_uninstall() {
@@ -387,6 +392,7 @@ perform_uninstall() {
 
 perform_install_or_update() {
     local prefix="$1"
+    local dist_dir="$2"
     local bin_dir="${prefix}/bin"
     local applications_dir="${prefix}/share/applications"
     local icons_dir="${prefix}/share/icons/hicolor"
@@ -397,7 +403,7 @@ perform_install_or_update() {
     local dev_data_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/dev.stratomicon.app"
 
     if [[ "$NO_BUILD" == "false" ]]; then
-        build_release_binaries
+        run_linux_build "$dist_dir"
     fi
 
     app_version="$(read_app_version)"
@@ -408,26 +414,30 @@ perform_install_or_update() {
         prev_rev="$(read_meta_field "$meta_file" "revision")"
         mode_label="Updated"
         if [[ -n "$prev_version" ]]; then
-            echo "[update] Updating Stratomicon ${prev_version} (${prev_rev:-unknown}) -> ${app_version} (${git_rev}) in ${prefix}..."
+            echo "[update] Updating Stratomicon ${prev_version} (${prev_rev:-unknown}) -> ${app_version} (${git_rev}) in ${prefix} from ${dist_dir}..."
         else
-            echo "[update] Updating Stratomicon to ${app_version} (${git_rev}) in ${prefix}..."
+            echo "[update] Updating Stratomicon to ${app_version} (${git_rev}) in ${prefix} from ${dist_dir}..."
         fi
     else
         mode_label="Installed"
-        echo "[install] Installing Stratomicon ${app_version} (${git_rev}) into ${prefix}..."
+        echo "[install] Installing Stratomicon ${app_version} (${git_rev}) into ${prefix} from ${dist_dir}..."
     fi
 
-    install_binary_atomically "${RELEASE_BIN_DIR}/stratomicon" "$installed_bin"
+    install_binary_atomically "${dist_dir}/stratomicon" "$installed_bin"
     if [[ "$WITH_SERVER" == "true" ]]; then
-        install_binary_atomically "${RELEASE_BIN_DIR}/stratomicon-server" "${bin_dir}/stratomicon-server"
+        install_binary_atomically "${dist_dir}/stratomicon-server" "${bin_dir}/stratomicon-server"
     fi
     install_icons "$icons_dir"
     install_desktop_entry "$installed_bin" "$applications_dir"
-    write_install_metadata "$meta_file" "$app_version" "$git_rev" "$prefix"
+    write_install_metadata "$meta_file" "$app_version" "$git_rev" "$prefix" "$dist_dir"
     refresh_desktop_caches "$applications_dir" "$icons_dir"
 
     echo ""
     echo "${mode_label} Stratomicon ${app_version} (${git_rev})."
+    echo "  Dist binary:     ${dist_dir}/stratomicon"
+    if [[ "$WITH_SERVER" == "true" ]]; then
+        echo "  Dist server:     ${dist_dir}/stratomicon-server"
+    fi
     echo "  Binary:          ${installed_bin}"
     if [[ "$WITH_SERVER" == "true" ]]; then
         echo "  Server binary:   ${bin_dir}/stratomicon-server"
@@ -461,6 +471,20 @@ parse_args() {
                 CUSTOM_PREFIX="$2"
                 shift 2
                 ;;
+            --prefix=*)
+                INSTALL_SCOPE="custom"
+                CUSTOM_PREFIX="${1#*=}"
+                shift
+                ;;
+            --dist-dir)
+                [[ $# -ge 2 ]] || die "--dist-dir requires a directory argument."
+                CUSTOM_DIST_DIR="$2"
+                shift 2
+                ;;
+            --dist-dir=*)
+                CUSTOM_DIST_DIR="${1#*=}"
+                shift
+                ;;
             --with-server)
                 WITH_SERVER=true
                 shift
@@ -471,7 +495,6 @@ parse_args() {
                 ;;
             --dist)
                 BUILD_PROFILE="dist"
-                RELEASE_BIN_DIR="${CARGO_TARGET_ROOT}/dist"
                 shift
                 ;;
             --no-build)
@@ -509,7 +532,9 @@ main() {
     if [[ "$ACTION" == "uninstall" ]]; then
         perform_uninstall "$prefix"
     else
-        perform_install_or_update "$prefix"
+        local dist_dir
+        dist_dir="$(resolve_dist_dir)"
+        perform_install_or_update "$prefix" "$dist_dir"
     fi
 }
 

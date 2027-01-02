@@ -3036,3 +3036,213 @@ fn protocol_non_2xx_outcomes_emit_sanitized_logs_without_tokens_or_os_paths() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn protocol_untrusted_active_html_and_xml_emit_attachment_while_svg_remains_inline() {
+    let vault_dir = unique_temp_dir("active-doc-attachment");
+    let _ = std::fs::remove_dir_all(&vault_dir);
+    std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+    std::fs::write(vault_dir.join("page.html"), "<!doctype html><h1>Hi</h1>").expect("write html");
+    std::fs::write(
+        vault_dir.join("doc.xhtml"),
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"></html>",
+    )
+    .expect("write xhtml");
+    std::fs::write(vault_dir.join("feed.xml"), "<root/>").expect("write xml");
+    std::fs::write(
+        vault_dir.join("icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .expect("write svg");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    for uri in ["/vault/page.html", "/vault/doc.xhtml", "/vault/feed.xml"] {
+        for method in [HttpMethod::GET, HttpMethod::HEAD] {
+            let response = build_plugin_protocol_http_response(
+                &state,
+                &method,
+                uri,
+                Some("tauri://localhost"),
+                None,
+                None,
+            );
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("Content-Security-Policy")
+                    .and_then(|value| value.to_str().ok()),
+                Some(ACTIVE_DOCUMENT_SANDBOX_CSP),
+                "expected sandbox CSP for `{uri}`"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("Content-Disposition")
+                    .and_then(|value| value.to_str().ok()),
+                Some("attachment"),
+                "untrusted `{uri}` ({method}) must emit Content-Disposition: attachment"
+            );
+        }
+    }
+
+    let svg_response = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/vault/icon.svg",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(svg_response.status().as_u16(), 200);
+    assert_eq!(
+        svg_response
+            .headers()
+            .get("Content-Security-Policy")
+            .and_then(|value| value.to_str().ok()),
+        Some(ACTIVE_DOCUMENT_SANDBOX_CSP)
+    );
+    assert!(
+        svg_response.headers().get("Content-Disposition").is_none(),
+        "image/svg+xml must stay inline with sandbox CSP so <img> previews render"
+    );
+
+    let _ = std::fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn protocol_records_trace_latency_event_when_trace_logging_is_enabled() {
+    use serde_json::Value as JsonValue;
+    use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
+
+    let vault_dir = unique_temp_dir("protocol-trace");
+    let _ = std::fs::remove_dir_all(&vault_dir);
+    std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+    std::fs::write(vault_dir.join("note.txt"), b"hello trace").expect("write note");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let logging_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
+        name: "logging".to_owned(),
+    };
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "enabled".to_owned(),
+            scope: logging_scope.clone(),
+            value: JsonValue::Bool(true),
+        })
+        .expect("enable logging");
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "level".to_owned(),
+            scope: logging_scope,
+            value: JsonValue::String("trace".to_owned()),
+        })
+        .expect("set trace level");
+
+    let response = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/vault/note.txt",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(response.status().as_u16(), 200);
+
+    let logs = state.core().get_logs().expect("read logs");
+    assert!(
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("protocol.request")
+                && line.level == Some("trace")
+                && line.fields.get("route_kind").map(String::as_str) == Some("vault_file")
+                && line.fields.get("method").map(String::as_str) == Some("GET")
+                && line.fields.get("status").map(String::as_str) == Some("200")
+                && line.fields.get("bytes").map(String::as_str) == Some("11")
+                && line.fields.contains_key("duration_ms")
+                && line.fields.contains_key("duration_us")
+        }),
+        "expected protocol.request trace telemetry event: {:?}",
+        logs.lines
+    );
+
+    let _ = std::fs::remove_dir_all(&vault_dir);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn protocol_media_limiter_enforces_concurrency_and_inflight_byte_budget() {
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build runtime");
+    runtime.block_on(async {
+        let limiter = Arc::new(ProtocolMediaLimiter::with_limits(2, 64 * 1024 * 1024));
+        let first = limiter
+            .acquire(32 * 1024 * 1024)
+            .await
+            .expect("first 32 MiB permit");
+        let second = limiter
+            .acquire(32 * 1024 * 1024)
+            .await
+            .expect("second 32 MiB permit");
+        assert_eq!(limiter.available_concurrency(), 0);
+        assert_eq!(limiter.available_budget_quanta(), 0);
+
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(30), limiter.acquire(2 * 1024 * 1024)).await;
+        assert!(
+            blocked.is_err(),
+            "third acquisition must wait until permits release"
+        );
+
+        drop(first);
+        drop(second);
+        let wide_limiter = Arc::new(ProtocolMediaLimiter::with_limits(8, 64 * 1024 * 1024));
+        let first_wide = wide_limiter
+            .acquire(32 * 1024 * 1024)
+            .await
+            .expect("first wide permit");
+        let second_wide = wide_limiter
+            .acquire(32 * 1024 * 1024)
+            .await
+            .expect("second wide permit");
+        assert_eq!(wide_limiter.available_concurrency(), 6);
+        assert_eq!(wide_limiter.available_budget_quanta(), 0);
+        let budget_blocked = tokio::time::timeout(
+            Duration::from_millis(30),
+            wide_limiter.acquire(32 * 1024 * 1024),
+        )
+        .await;
+        assert!(
+            budget_blocked.is_err(),
+            "64 MiB byte budget must block third 32 MiB request even with concurrency slots free"
+        );
+        let head_permit = tokio::time::timeout(Duration::from_millis(30), wide_limiter.acquire(0))
+            .await
+            .expect("HEAD permit must not block on byte budget")
+            .expect("HEAD permit acquired");
+        assert_eq!(wide_limiter.available_concurrency(), 5);
+        drop(head_permit);
+        drop(first_wide);
+        drop(second_wide);
+        assert_eq!(wide_limiter.available_concurrency(), 8);
+    });
+}

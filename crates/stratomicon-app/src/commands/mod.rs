@@ -18,23 +18,15 @@ pub(crate) mod thumbnails;
 pub(crate) mod vault;
 pub(crate) mod workspace_state;
 
-use std::env;
 use std::future::Future;
-use std::sync::OnceLock;
 
 use serde::Serialize;
-use stratomicon_core::{LogLevel, LogSubsystem};
+use stratomicon_core::{LogLevel, LogSubsystem, PerfTraceSpan};
 use stratomicon_protocol::CoreBridge;
 use tauri::ipc::{InvokeResponseBody, Response};
 
 use crate::error::IpcError;
 use crate::ipc::AppState;
-
-/// Environment variable name enabling verbose stderr diagnostics.
-const LOG_LEVEL_ENV_VAR: &str = "STRATOMICON_LOG";
-
-/// Process-lifetime cache of whether `STRATOMICON_LOG=debug` is enabled.
-static DEBUG_LOGGING_ENABLED: OnceLock<bool> = OnceLock::new();
 
 /// Builds the complete audited Tauri v2 IPC invoke handler table.
 macro_rules! build_tauri_invoke_handler {
@@ -270,26 +262,6 @@ macro_rules! build_tauri_invoke_handler {
     };
 }
 
-/// Returns true when the raw log-level string selects debug diagnostics.
-pub(crate) fn is_debug_log_value(raw_value: Option<&str>) -> bool {
-    raw_value.is_some_and(|value| value.trim().eq_ignore_ascii_case("debug"))
-}
-
-/// Returns true when `STRATOMICON_LOG=debug` was configured at process startup.
-pub(crate) fn is_debug_logging_enabled() -> bool {
-    *DEBUG_LOGGING_ENABLED.get_or_init(|| {
-        let env_value = env::var(LOG_LEVEL_ENV_VAR).ok();
-        is_debug_log_value(env_value.as_deref())
-    })
-}
-
-/// Emits a structured stderr debug log line when `STRATOMICON_LOG=debug` is set.
-pub(crate) fn log_debug(subsystem: &str, message: &str) {
-    if is_debug_logging_enabled() {
-        eprintln!("[debug][{subsystem}] {message}");
-    }
-}
-
 /// Registers all audited Tauri v2 IPC command handlers on the application builder.
 pub(crate) fn register_ipc_handlers(
     builder: tauri::Builder<tauri::Wry>,
@@ -306,12 +278,34 @@ pub(crate) fn register_ipc_handlers(
 ///
 /// Returns [`IpcError::StateUnavailable`] if serialization fails.
 pub(crate) fn encode_ipc_json<T: Serialize>(value: &T) -> Result<Response, IpcError> {
-    let json = serde_json::to_string(value).map_err(|_| IpcError::StateUnavailable)?;
-    Ok(Response::new(InvokeResponseBody::Json(json)))
+    encode_ipc_json_with_len(value).map(|(response, _)| response)
 }
 
-/// Runs a blocking IPC closure on Tauri's worker pool, serializing its result to JSON and sharing
-/// one non-generic Tokio blocking task vtable across all commands.
+/// Serializes `value` into a pre-encoded Tauri JSON IPC [`Response`] along with its UTF-8 byte length.
+fn encode_ipc_json_with_len<T: Serialize>(value: &T) -> Result<(Response, usize), IpcError> {
+    let json = serde_json::to_string(value).map_err(|_| IpcError::StateUnavailable)?;
+    let byte_len = json.len();
+    Ok((Response::new(InvokeResponseBody::Json(json)), byte_len))
+}
+
+/// Extracts a concise command label from a handler trace description string.
+fn extract_ipc_command_label(raw_label: &'static str) -> &'static str {
+    let trimmed = raw_label.trim();
+    let without_prefix = trimmed.strip_prefix("Handled ").unwrap_or(trimmed);
+    let without_suffix = without_prefix
+        .strip_suffix(" IPC request.")
+        .or_else(|| without_prefix.strip_suffix(" IPC request"))
+        .unwrap_or(without_prefix)
+        .trim();
+    if without_suffix.is_empty() {
+        "ipc"
+    } else {
+        without_suffix
+    }
+}
+
+/// Runs a blocking IPC closure on Tauri's worker pool, serializing its result to JSON, recording
+/// gated `Trace` `ipc.command` latency telemetry, and sharing one non-generic Tokio task vtable.
 pub(crate) fn run_blocking_ipc<T, E, F>(
     state: &AppState,
     subsystem: &'static str,
@@ -333,8 +327,8 @@ where
     )
 }
 
-/// Runs a blocking IPC closure on Tauri's worker pool with a custom worker-join [`IpcError`] and
-/// diagnostic logging on task panics, sharing one non-generic Tokio blocking task vtable.
+/// Runs a blocking IPC closure on Tauri's worker pool with a custom worker-join [`IpcError`],
+/// gated `Trace` `ipc.command` latency telemetry, and diagnostic logging on task panics.
 pub(crate) fn run_blocking_ipc_for_state_with_error<T, E, F>(
     state: &AppState,
     join_error: IpcError,
@@ -347,18 +341,39 @@ where
     E: Into<IpcError>,
     F: FnOnce() -> Result<T, E> + Send + 'static,
 {
+    let trace_bridge = state.core().clone();
+    let trace_span = PerfTraceSpan::start_if(trace_bridge.should_log_core(LogLevel::Trace));
+    let command_label = extract_ipc_command_label(debug_message);
     let task: Box<dyn FnOnce() -> Result<Response, IpcError> + Send + 'static> =
         Box::new(move || {
-            let value = operation().map_err(Into::into)?;
-            encode_ipc_json(&value)
+            let outcome = operation()
+                .map_err(Into::into)
+                .and_then(|value| encode_ipc_json_with_len(&value));
+            if trace_span.is_active() {
+                let (status, bytes) = match &outcome {
+                    Ok((_, byte_len)) => ("ok", *byte_len),
+                    Err(error) => (error.code(), 0),
+                };
+                trace_span.finish_with(|duration_us, duration_ms| {
+                    let _ = trace_bridge.log_event_lazy(
+                        LogLevel::Trace,
+                        LogSubsystem::Transport,
+                        "ipc.command",
+                        None,
+                        |fields| {
+                            fields.insert("bytes".to_owned(), bytes.to_string());
+                            fields.insert("command".to_owned(), command_label.to_owned());
+                            fields.insert("duration_ms".to_owned(), duration_ms);
+                            fields.insert("duration_us".to_owned(), duration_us.to_string());
+                            fields.insert("status".to_owned(), status.to_owned());
+                            fields.insert("subsystem".to_owned(), subsystem.to_owned());
+                        },
+                    );
+                });
+            }
+            outcome.map(|(response, _)| response)
         });
-    spawn_blocking_ipc(
-        task,
-        join_error,
-        subsystem,
-        debug_message,
-        Some(state.core().clone()),
-    )
+    spawn_blocking_ipc(task, join_error, subsystem, Some(state.core().clone()))
 }
 
 /// Runs a blocking IPC closure on Tauri's worker pool with a custom worker-join [`IpcError`],
@@ -366,7 +381,7 @@ where
 pub(crate) fn run_blocking_ipc_with_error<T, E, F>(
     join_error: IpcError,
     subsystem: &'static str,
-    debug_message: &'static str,
+    _debug_message: &'static str,
     operation: F,
 ) -> impl Future<Output = Result<Response, IpcError>> + Send + 'static
 where
@@ -379,7 +394,7 @@ where
             let value = operation().map_err(Into::into)?;
             encode_ipc_json(&value)
         });
-    spawn_blocking_ipc(task, join_error, subsystem, debug_message, None)
+    spawn_blocking_ipc(task, join_error, subsystem, None)
 }
 
 /// Spawns a fire-and-forget blocking task through one shared non-generic Tokio blocking vtable.
@@ -394,11 +409,10 @@ async fn spawn_blocking_ipc(
     task: Box<dyn FnOnce() -> Result<Response, IpcError> + Send + 'static>,
     join_error: IpcError,
     subsystem: &'static str,
-    debug_message: &'static str,
     log_bridge: Option<CoreBridge>,
 ) -> Result<Response, IpcError> {
-    let response = match tauri::async_runtime::spawn_blocking(task).await {
-        Ok(inner) => inner?,
+    match tauri::async_runtime::spawn_blocking(task).await {
+        Ok(inner) => inner,
         Err(join_failure) => {
             if let Some(bridge) = log_bridge.as_ref() {
                 let cancelled = join_failure
@@ -416,13 +430,9 @@ async fn spawn_blocking_ipc(
                     },
                 );
             }
-            return Err(join_error);
+            Err(join_error)
         }
-    };
-    if !debug_message.is_empty() {
-        log_debug(subsystem, debug_message);
     }
-    Ok(response)
 }
 
 #[cfg(test)]
@@ -540,6 +550,70 @@ mod tests {
                         && line.fields.get("subsystem").map(String::as_str) == Some("vault")
                 }),
                 "panicked blocking IPC task must record error ipc.task_panicked: {:?}",
+                logs.lines
+            );
+        });
+    }
+
+    #[test]
+    fn run_blocking_ipc_records_ipc_command_trace_latency_when_trace_enabled() {
+        use serde_json::Value as JsonValue;
+        use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
+
+        tauri::async_runtime::block_on(async {
+            let state = AppState::new(RuntimeMode::LocalVault);
+            let logging_scope = SettingsScopeDto {
+                kind: "global".to_owned(),
+                name: "logging".to_owned(),
+            };
+            let _ = state
+                .core()
+                .settings_set(SettingsSetRequestDto {
+                    bucket: "device".to_owned(),
+                    expected_vault_epoch: None,
+                    key: "enabled".to_owned(),
+                    scope: logging_scope.clone(),
+                    value: JsonValue::Bool(true),
+                })
+                .expect("enable logging");
+            let _ = state
+                .core()
+                .settings_set(SettingsSetRequestDto {
+                    bucket: "device".to_owned(),
+                    expected_vault_epoch: None,
+                    key: "level".to_owned(),
+                    scope: logging_scope,
+                    value: JsonValue::String("trace".to_owned()),
+                })
+                .expect("set trace level");
+
+            let _ = run_blocking_ipc(
+                &state,
+                "core",
+                "Handled get_settings IPC request.",
+                |_app_state| {
+                    Ok::<_, IpcError>(SamplePayload {
+                        entity_count: 9,
+                        ready: true,
+                    })
+                },
+            )
+            .await
+            .expect("ipc succeeds");
+
+            let logs = state.core().get_logs().expect("read logs");
+            assert!(
+                logs.lines.iter().any(|line| {
+                    line.event.as_deref() == Some("ipc.command")
+                        && line.level == Some("trace")
+                        && line.fields.get("command").map(String::as_str) == Some("get_settings")
+                        && line.fields.get("subsystem").map(String::as_str) == Some("core")
+                        && line.fields.get("status").map(String::as_str) == Some("ok")
+                        && line.fields.contains_key("bytes")
+                        && line.fields.contains_key("duration_ms")
+                        && line.fields.contains_key("duration_us")
+                }),
+                "expected ipc.command trace telemetry entry: {:?}",
                 logs.lines
             );
         });

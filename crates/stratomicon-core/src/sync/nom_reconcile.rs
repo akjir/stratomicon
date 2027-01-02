@@ -510,7 +510,7 @@ fn run_steps3_to_6(
     let (final_attributes, final_fields) = reconcile_entity_metadata(baseline, local, remote);
 
     // Step 4: Independent surviving Top-Level Block content reconciliation (NOM-SYNC-013).
-    let final_blocks = reconcile_surviving_blocks(
+    let mut final_blocks = reconcile_surviving_blocks(
         baseline,
         local,
         remote,
@@ -532,8 +532,8 @@ fn run_steps3_to_6(
 
     let mut ordered_blocks = Vec::with_capacity(final_order.len());
     for block_id in &final_order {
-        if let Some(block) = final_blocks.get(block_id.as_str()) {
-            ordered_blocks.push(block.clone());
+        if let Some(block) = final_blocks.remove(block_id.as_str()) {
+            ordered_blocks.push(block);
         }
     }
 

@@ -16,6 +16,7 @@ const ALLOWED_DIRECT_URL_PREFIXES = Object.freeze([
     "stratomicon-plugin://",
 ]);
 const BASE64_LOOKUP = buildBase64LookupTable();
+const DEFAULT_MAX_ACTIVE_BLOB_URLS = 64;
 const DEFAULT_MIME_BY_EXTENSION = Object.freeze({
     ".apng": "image/apng",
     ".avif": "image/avif",
@@ -31,7 +32,6 @@ const DEFAULT_MIME_BY_EXTENSION = Object.freeze({
     ".ogv": "video/ogg",
     ".pdf": "application/pdf",
     ".png": "image/png",
-    ".svg": "image/svg+xml",
     ".tif": "image/tiff",
     ".tiff": "image/tiff",
     ".webm": "video/webm",
@@ -42,12 +42,19 @@ const FORBIDDEN_ACTIVE_MIME_TYPES = new Set([
     "application/javascript",
     "application/x-javascript",
     "application/xhtml+xml",
+    "application/xml",
+    "image/svg+xml",
     "text/ecmascript",
     "text/html",
     "text/javascript",
+    "text/xml",
 ]);
+const LARGE_BASE64_DECODE_THRESHOLD_CHARS = 1_048_576;
+const MAX_ACTIVE_BLOB_URLS = 256;
 const MAX_BASE64_CHARS = 134_217_728;
 const MAX_CACHE_BUST_TOKEN_CHARS = 128;
+const MIN_ACTIVE_BLOB_URLS = 4;
+const WHITESPACE_PATTERN = /\s/;
 
 /**
  * Creates a leak-safe media URL pool tracking owned `blob:` URLs across vault and read-only
@@ -76,6 +83,11 @@ export function createPluginMediaUrlPool(deps) {
         unregisterCleanup = null,
     } = deps;
     const callerSignal = poolOptions?.signal ?? null;
+    const rawMaxEntries = poolOptions?.maxEntries;
+    const maxActiveBlobUrls =
+        typeof rawMaxEntries === "number" && Number.isFinite(rawMaxEntries)
+            ? Math.min(MAX_ACTIVE_BLOB_URLS, Math.max(MIN_ACTIVE_BLOB_URLS, Math.floor(rawMaxEntries)))
+            : DEFAULT_MAX_ACTIVE_BLOB_URLS;
     /** @type {Set<string>} */
     const activeBlobUrls = new Set();
     let disposed =
@@ -185,6 +197,21 @@ export function createPluginMediaUrlPool(deps) {
         if (rawBase64.length === 0) {
             return null;
         }
+        const maxBase64Bytes =
+            typeof source?.maxBase64Bytes === "number" &&
+            Number.isFinite(source.maxBase64Bytes) &&
+            source.maxBase64Bytes >= 0
+                ? source.maxBase64Bytes
+                : null;
+        if (maxBase64Bytes !== null) {
+            const maxChars = Math.ceil((maxBase64Bytes * 4) / 3) + 4;
+            const compactLength = WHITESPACE_PATTERN.test(rawBase64)
+                ? rawBase64.replace(/\s+/g, "").length
+                : rawBase64.length;
+            if (compactLength > maxChars) {
+                return null;
+            }
+        }
         const bytes = decodeBase64ToBytes(rawBase64, globalObject);
         const BlobCtor = /** @type {typeof Blob | undefined} */ (
             globalObject?.Blob ?? globalThis?.Blob
@@ -192,12 +219,33 @@ export function createPluginMediaUrlPool(deps) {
         const createObjectURL = urlBridge?.createObjectURL;
         if (
             bytes === null ||
+            (maxBase64Bytes !== null && bytes.byteLength > maxBase64Bytes) ||
             typeof BlobCtor !== "function" ||
             typeof createObjectURL !== "function"
         ) {
             return null;
         }
-        const mimeType = resolveMimeType(payload?.mimeType, source, fallbackMimeType);
+        let mimeType;
+        if (typeof source?.validateDecodedBytes === "function") {
+            const validatedMime = source.validateDecodedBytes(
+                bytes,
+                typeof payload?.mimeType === "string" ? payload.mimeType : null
+            );
+            if (typeof validatedMime !== "string" || validatedMime.trim().length === 0) {
+                return null;
+            }
+            const normalizedValidated = validatedMime.split(";")[0].trim().toLowerCase();
+            if (
+                normalizedValidated.length === 0 ||
+                (FORBIDDEN_ACTIVE_MIME_TYPES.has(normalizedValidated) &&
+                    normalizedValidated !== "image/svg+xml")
+            ) {
+                return null;
+            }
+            mimeType = normalizedValidated;
+        } else {
+            mimeType = resolveMimeType(payload?.mimeType, source, fallbackMimeType);
+        }
         const blob = new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: mimeType });
         const blobUrl = createObjectURL.call(urlBridge, blob);
         if (isDead()) {
@@ -207,6 +255,13 @@ export function createPluginMediaUrlPool(deps) {
                 // Ignore teardown race revocation errors.
             }
             return null;
+        }
+        while (activeBlobUrls.size >= maxActiveBlobUrls) {
+            const oldestBlobUrl = activeBlobUrls.values().next().value;
+            if (typeof oldestBlobUrl !== "string") {
+                break;
+            }
+            revokeTrackedBlobUrl(oldestBlobUrl);
         }
         activeBlobUrls.add(blobUrl);
         let released = false;
@@ -256,7 +311,11 @@ export function createPluginMediaUrlPool(deps) {
                 typeof options?.mimeType === "string" ? options.mimeType.trim() : null
             ),
         dispose,
-        getStats: () => Object.freeze({ activeBlobUrls: activeBlobUrls.size }),
+        getStats: () =>
+            Object.freeze({
+                activeBlobUrls: activeBlobUrls.size,
+                maxActiveBlobUrls,
+            }),
         trimMemory,
     });
 }
@@ -271,14 +330,19 @@ export function decodeBase64ToBytes(base64Content, globalObject = globalThis) {
     if (typeof base64Content !== "string" || base64Content.length > MAX_BASE64_CHARS) {
         return null;
     }
-    const compact = base64Content.replace(/\s+/g, "");
+    const compact = WHITESPACE_PATTERN.test(base64Content)
+        ? base64Content.replace(/\s+/g, "")
+        : base64Content;
     if (compact.length > MAX_BASE64_CHARS) {
         return null;
     }
     if (compact.length === 0) {
         return new Uint8Array(0);
     }
-    if (typeof globalObject?.atob === "function") {
+    if (
+        compact.length <= LARGE_BASE64_DECODE_THRESHOLD_CHARS &&
+        typeof globalObject?.atob === "function"
+    ) {
         try {
             const binary = globalObject.atob(compact);
             const bytes = new Uint8Array(binary.length);

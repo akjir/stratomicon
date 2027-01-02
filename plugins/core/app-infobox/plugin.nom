@@ -4,7 +4,7 @@ plugin 7iNfObX001 2027-01-01T00:00:00Z {
     plugin_spec 0.5.0
     id app-infobox
     name "Infobox"
-    version 0.1.0
+    version 0.2.0
     description "Optional core structured infobox card block with queryable fields and embeddable plugin block slots."
     origin core
 

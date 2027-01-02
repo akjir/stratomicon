@@ -25,6 +25,7 @@ import {
     normalizeContextMenuMode,
     normalizeRadialMenuTrigger,
 } from "./context_menu_host.js";
+import { logShellDiagnostic } from "./diagnostics.js";
 
 const INTERACTIVE_TOPBAR_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]);
 const TRAILING_PATH_SEPARATORS_PATTERN = /[/\\]+$/;
@@ -102,6 +103,7 @@ export function createInitialShellState(documentObject) {
         openingVaultToken: null,
         osMediaSessionCommandUnsubscribe: null,
         pendingFocusTraceMeta: null,
+        pendingFocusTrigger: null,
         platformCapabilities: null,
         pluginDescriptors: new Map(),
         pluginRuntimeErrors: new Map(),
@@ -777,6 +779,7 @@ export function isStaleVaultTransition(state, transitionGeneration) {
  */
 export function queryShellElements(documentObject) {
     return {
+        actionsOverviewContainer: documentObject.getElementById("actions-overview-container"),
         appShell: documentObject.getElementById("app-shell"),
         externalPluginsWarningCancel: documentObject.getElementById(
             "external-plugins-warning-cancel"
@@ -808,12 +811,18 @@ export function queryShellElements(documentObject) {
         settingsActiveTitle: documentObject.getElementById("settings-active-title"),
         settingsCloseButton: documentObject.getElementById("settings-close-button"),
         settingsCoreNavList: documentObject.getElementById("settings-core-nav-list"),
+        settingsCorePluginsNavList: documentObject.getElementById("settings-core-plugins-nav-list"),
+        settingsCorePluginsNavSection: documentObject.getElementById(
+            "settings-core-plugins-nav-section"
+        ),
         settingsModal: documentObject.getElementById("settings-modal"),
+        settingsPaneActions: documentObject.getElementById("settings-pane-actions"),
         settingsPaneAppearance: documentObject.getElementById("settings-pane-appearance"),
         settingsPaneContextMenu: documentObject.getElementById("settings-pane-context-menu"),
         settingsPaneFileHandling: documentObject.getElementById("settings-pane-file-handling"),
         settingsPanePlugins: documentObject.getElementById("settings-pane-plugins"),
         settingsPaneServer: documentObject.getElementById("settings-pane-server"),
+        settingsPaneVaultStorage: documentObject.getElementById("settings-pane-vault-storage"),
         settingsPluginNavList: documentObject.getElementById("settings-plugin-nav-list"),
         settingsPluginNavSection: documentObject.getElementById("settings-plugin-nav-section"),
         settingsPluginPanes: documentObject.getElementById("settings-plugin-panes"),
@@ -828,11 +837,13 @@ export function queryShellElements(documentObject) {
         settingsRestoreWorkspaceStateCheckbox: documentObject.getElementById(
             "settings-restore-workspace-state-checkbox"
         ),
+        settingsTabActions: documentObject.getElementById("settings-tab-actions"),
         settingsTabAppearance: documentObject.getElementById("settings-tab-appearance"),
         settingsTabContextMenu: documentObject.getElementById("settings-tab-context-menu"),
         settingsTabFileHandling: documentObject.getElementById("settings-tab-file-handling"),
         settingsTabPlugins: documentObject.getElementById("settings-tab-plugins"),
         settingsTabServer: documentObject.getElementById("settings-tab-server"),
+        settingsTabVaultStorage: documentObject.getElementById("settings-tab-vault-storage"),
         settingsThemeSelect: documentObject.getElementById("settings-theme-select"),
         settingsContextMenuModeSelect: documentObject.getElementById(
             "settings-context-menu-mode-select"
@@ -873,6 +884,9 @@ export function queryShellElements(documentObject) {
         vaultManagerVersion: documentObject.getElementById("vault-manager-version"),
         vaultModal: documentObject.getElementById("vault-modal"),
         vaultOpenFolderButton: documentObject.getElementById("vault-open-folder-button"),
+        vaultStorageSettingsContainer: documentObject.getElementById(
+            "vault-storage-settings-container"
+        ),
         vaultSwitcherPopover: documentObject.getElementById("vault-switcher-popover"),
         windowCloseButton: documentObject.getElementById("window-close-button"),
         windowControls: documentObject.getElementById("window-controls"),
@@ -1123,17 +1137,14 @@ function persistShellConfigOption(
         return activeTransport
             .settingsSet({ bucket: "device", key, scope, value })
             .catch((error) => {
-                if (typeof state.transport?.logEvent === "function") {
-                    void state.transport
-                        .logEvent(
-                            "warn",
-                            "ui",
-                            logEventName,
-                            { ...logFields, error: formatShellError(error) },
-                            null
-                        )
-                        .catch(() => {});
-                }
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    logEventName,
+                    { ...logFields, error: formatShellError(error) },
+                    null
+                );
             });
     };
     const chainedWrite =

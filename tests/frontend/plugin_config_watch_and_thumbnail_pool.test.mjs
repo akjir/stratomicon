@@ -939,7 +939,7 @@ test("Core context.thumbnails.createPool enforces concurrency cap, priority orde
     await assert.rejects(() => pCancel2, (err) => err?.code === "aborted");
     assert.equal(observedUnderlyingAborted, true, "underlying signal must abort when ALL joined callers abort");
 
-    // pool.trimMemory() clears pending low-priority prefetch queue while preserving high-priority queued work.
+    // pool.trimMemory() clears both low-priority and high-priority queues and aborts active inflight tasks.
     const trimQBlocker = createDeferred();
     const trimQHighGate = createDeferred();
     gatesByPath.set("tq-blocker.png", trimQBlocker);
@@ -952,16 +952,26 @@ test("Core context.thumbnails.createPool enforces concurrency cap, priority orde
         { size: "sm", target: { kind: "vault", relativePath: "tq-high.png" } },
         { priority: "high" }
     );
+    assert.equal(trimQPool.getStats().activeCount, 1);
     assert.equal(trimQPool.getStats().queuedCount, 2);
     trimQPool.trimMemory();
     assert.equal(await pTqLow, false, "trimMemory must cancel queued low-priority prefetch");
-    assert.equal(trimQPool.getStats().queuedCount, 1, "high-priority queued task must remain queued");
+    await assert.rejects(
+        () => pTqHigh,
+        (err) => err?.code === "aborted",
+        "trimMemory must cancel queued high-priority requests so hidden tiles do not repopulate blobs"
+    );
+    await assert.rejects(
+        () => pTqBlocker,
+        (err) => err?.code === "aborted",
+        "trimMemory must abort active inflight requests"
+    );
+    assert.equal(trimQPool.getStats().queuedCount, 0, "trimMemory must drain all queued thumbnail tasks");
     trimQBlocker.resolve();
     trimQHighGate.resolve();
-    const [hTqBlocker, hTqHigh] = await Promise.all([pTqBlocker, pTqHigh]);
-    assert.ok(hTqBlocker && hTqHigh);
-    hTqBlocker.release();
-    hTqHigh.release();
+    await flushMicrotasks();
+    assert.equal(trimQPool.getStats().activeCount, 0, "aborted inflight tasks must release active slot cleanly");
+    assert.equal(trimQPool.getStats().cacheSize, 0, "aborted inflight tasks must not repopulate Blob cache after trimMemory");
     gatesByPath.clear();
 
     // 4. pool.bindImage pins on IntersectionObserver visible, unpins on scroll away, trims on trimMemory, and restores on visibilitychange.
@@ -1432,4 +1442,221 @@ test("Core createShellPluginManager wires config.watch and thumbnails.createPool
     assert.equal(bus.listenerCount("core:settings:changed"), 0);
     assert.equal(capturedPool.getStats().cacheSize, 0);
     assert.equal(revokedUrls.length, 1);
+});
+
+test("shared IntersectionObserver, evicted blob revocation, maxBytes cap, cached SVG template cloning, media URL pool LRU/trim, and watcher onError hooks", async (t) => {
+    const { createShellIcon } = await import("../../frontend/shared/icons.js");
+    const { createPluginMediaUrlPool } = await import("../../frontend/shared/plugin_media_urls.js");
+    const { createPluginSettingsWatcher } = await import("../../frontend/shared/plugin_config_watch.js");
+    const { createPluginVaultWatcher } = await import("../../frontend/shared/plugin_vault_watch.js");
+    const { createShellActionRegistry } = await import("../../frontend/shell/action_registry.js");
+    const { registerBuiltInShellCommands } = await import("../../frontend/shell/command_registry.js");
+    const { startShellPerfSpan } = await import("../../frontend/shell/diagnostics.js");
+
+    // 1. Shared IntersectionObserver across 4 bindImage calls spawns 1 observer and disconnects at 0.
+    const doc = createMockDocument();
+    const { MockIntersectionObserver, instances: observerInstances } =
+        createControllableIntersectionObserver();
+    const revokedUrls = [];
+    let blobSeq = 0;
+    const globalObject = {
+        Blob,
+        IntersectionObserver: MockIntersectionObserver,
+        URL: {
+            createObjectURL: () => `blob:shared-io-${++blobSeq}`,
+            revokeObjectURL: (url) => revokedUrls.push(url),
+        },
+        atob: globalThis.atob,
+        document: doc,
+    };
+    const api = createScopedPluginThumbnailsApi(
+        {
+            kind: "tauri",
+            async pluginGetVaultThumbnail(_pluginId, relativePath) {
+                return {
+                    animated: false,
+                    bytesBase64: PNG_1X1_BASE64,
+                    cacheHit: false,
+                    contentType: "image/png",
+                    etag: `"${relativePath}"`,
+                    height: 64,
+                    providerId: "os:test",
+                    sourceHeight: 64,
+                    sourceWidth: 64,
+                    status: "ready",
+                    width: 64,
+                };
+            },
+        },
+        { id: "app-gallery", origin: "core", permissions: ["file:read"] },
+        { globalObject }
+    );
+    const pool = api.createPool({ maxBytes: 128, maxConcurrent: 2, maxEntries: 16 });
+    t.after(() => pool.dispose());
+    const bindings = [];
+    for (let i = 0; i < 4; i += 1) {
+        const img = doc.createElement("img");
+        doc.body.appendChild(img);
+        bindings.push(pool.bindImage(img, { size: "sm", target: { kind: "vault", relativePath: `s-${i}.png` } }));
+    }
+    assert.equal(observerInstances.length, 1, "multiple bindImage calls must share one IntersectionObserver");
+    for (const binding of bindings) {
+        binding.dispose();
+    }
+    assert.equal(observerInstances[0].disconnected, true, "shared IntersectionObserver must disconnect at 0 targets");
+
+    // 2. Overwritten/maxBytes-evicted entry tracks cachedBytes and revokes orphaned Blob URL on final release.
+    const h1 = await pool.acquire({ size: "sm", target: { kind: "vault", relativePath: "a.png" } });
+    const h2 = await pool.acquire({ size: "sm", target: { kind: "vault", relativePath: "b.png" } });
+    assert.ok(h1 && h2);
+    assert.equal(pool.getStats().cachedBytes > 0, true);
+    h1.release();
+    h2.release();
+    assert.equal(pool.getStats().cachedBytes <= pool.getStats().maxBytes, true);
+
+    // 3. Cached SVG template cloning returns distinct SVG nodes when cloneNode exists.
+    const svgA = createShellIcon(doc, "search", "ui-icon-sm");
+    const svgB = createShellIcon(doc, "search", "ui-icon-sm");
+    assert.equal(svgA !== svgB, true, "cached template cloning must produce distinct SVG elements");
+    assert.equal(svgA.getAttribute("class"), "ui-icon ui-icon-sm");
+    assert.equal(svgB.getAttribute("class"), "ui-icon ui-icon-sm");
+
+    // 4. Media URL pool enforces bounded LRU cap (maxEntries) and trimMemory() revokes active Blob URLs.
+    const mediaRevoked = [];
+    let mediaSeq = 0;
+    const mediaPool = createPluginMediaUrlPool({
+        globalObject: {
+            Blob,
+            URL: {
+                createObjectURL: () => `blob:media-${++mediaSeq}`,
+                revokeObjectURL: (url) => mediaRevoked.push(url),
+            },
+            atob: globalThis.atob,
+        },
+        poolOptions: { maxEntries: 4 },
+        readVaultFileBase64: async () => ({ bytesBase64: PNG_1X1_BASE64, mimeType: "image/png" }),
+    });
+    const m1 = await mediaPool.acquireBlobFallback({ kind: "vault", relativePath: "a.png" });
+    const m2 = await mediaPool.acquireBlobFallback({ kind: "vault", relativePath: "b.png" });
+    const m3 = await mediaPool.acquireBlobFallback({ kind: "vault", relativePath: "c.png" });
+    const m4 = await mediaPool.acquireBlobFallback({ kind: "vault", relativePath: "d.png" });
+    const m5 = await mediaPool.acquireBlobFallback({ kind: "vault", relativePath: "e.png" });
+    assert.ok(m1?.url && m2?.url && m3?.url && m4?.url && m5?.url);
+    assert.deepEqual(mediaRevoked, [m1.url], "media URL pool must LRU-evict oldest blob URL beyond maxEntries");
+    mediaPool.trimMemory();
+    assert.equal(mediaRevoked.length, 5, "media URL pool trimMemory must revoke all active blob URLs");
+
+    // 5. Watchers invoke onError instead of silent catch {}.
+    const watcherErrors = [];
+    const unsubSettings = createPluginSettingsWatcher({
+        callback() {},
+        getEntries: async () => {
+            throw new Error("settings-boom");
+        },
+        makeError: (code, message) => Object.assign(new Error(message), { code }),
+        onError: (topic) => watcherErrors.push(topic),
+        onShellEvent: () => () => {},
+        options: { immediate: true },
+        plugin: { id: "demo", origin: "core", permissions: ["settings:read"] },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    unsubSettings();
+    assert.equal(
+        watcherErrors.some((topic) => topic.startsWith("settings_watch.fetch_failed")),
+        true
+    );
+
+    let vaultBusHandler = null;
+    const unsubVault = createPluginVaultWatcher({
+        onError: (topic) => watcherErrors.push(topic),
+        onShellEvent: (topic, fn) => {
+            if (topic === "core:file:changed") {
+                vaultBusHandler = fn;
+            }
+            return () => {
+                throw new Error("unsub-boom");
+            };
+        },
+        optionsOrCallback: { debounceMs: 0 },
+        maybeCallback: () => {
+            throw new Error("cb-boom");
+        },
+    });
+    vaultBusHandler?.({ event: { relativePath: "note.nom" }, vaultEpoch: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    unsubVault();
+    assert.equal(watcherErrors.includes("vault_watch.callback_failed"), true);
+    assert.equal(watcherErrors.includes("vault_watch.unsubscribe_failed"), true);
+
+    // 6. Action registry snapshots + subscribe + monotonic version + 9 new built-in shell commands + F11/Alt+Ctrl+F.
+    const registry = createShellActionRegistry();
+    const versionLog = [];
+    const unsubRegistry = registry.subscribe((version) => versionLog.push(version));
+    const initialVersion = registry.version;
+    const builtIn = registerBuiltInShellCommands(registry, {
+        applyLayoutPreset() {},
+        balanceSplits() {},
+        duplicateFocused() {},
+        getLayoutPresets: () => [],
+        openSettings() {},
+        openShortcuts() {},
+        openVaults() {},
+        redoLayout() {},
+        reloadPlugins() {},
+        savePreset() {},
+        setSystemTheme() {},
+        toggleHeaders() {},
+        toggleMaximize() {},
+        toggleTheme() {},
+        undoLayout() {},
+    });
+    t.after(() => builtIn.dispose());
+    assert.equal(registry.version > initialVersion, true);
+    assert.equal(versionLog.length > 0, true);
+    unsubRegistry();
+    const allIds = new Set(registry.listAllActions().map((entry) => entry.id));
+    for (const requiredId of [
+        "shell:open-command-palette",
+        "shell:open-fast-switcher",
+        "shell:close-window",
+        "shell:split-right",
+        "shell:split-bottom",
+        "shell:toggle-split-axis",
+        "shell:toggle-drawer-left",
+        "shell:toggle-drawer-right",
+        "shell:toggle-drawer-bottom",
+    ]) {
+        assert.equal(allIds.has(requiredId), true, `missing built-in shell command ${requiredId}`);
+    }
+    const osFsEntry = registry.listAllActions().find((entry) => entry.id === "shell:toggle-os-fullscreen");
+    assert.deepEqual(osFsEntry?.shortcuts, ["F11", "Alt+Ctrl+F"]);
+    assert.equal(osFsEntry?.origin, "shell");
+    assert.equal(osFsEntry?.sourceKind, "command");
+    assert.equal(osFsEntry?.canExecuteGlobally, true);
+
+    // 7. startShellPerfSpan is zero-alloc frozen NOOP when trace inactive and emits duration_ms when active.
+    const perfLogs = [];
+    const inactiveSpan = startShellPerfSpan({ loggingEnabled: false, loggingLevel: "info" }, "ui", "shell.perf.test", 0);
+    assert.equal(Object.isFrozen(inactiveSpan), true);
+    assert.equal(inactiveSpan.end(), false);
+    const activeSpan = startShellPerfSpan(
+        {
+            disposed: false,
+            loggingEnabled: true,
+            loggingLevel: "trace",
+            loggingPolicySynced: true,
+            transport: {
+                async logEvent(level, tag, event, fields) {
+                    perfLogs.push({ event, fields, level, tag });
+                    return { recorded: true };
+                },
+            },
+        },
+        "ui",
+        "shell.perf.test",
+        0
+    );
+    assert.equal(activeSpan.end({ phase: "unit" }), true);
+    assert.equal(perfLogs.length, 1);
+    assert.equal(typeof perfLogs[0].fields.duration_ms, "number");
 });

@@ -290,7 +290,7 @@ export function createShellCommandRegistry(options = {}) {
  * Registers the built-in App Shell commands and workspace-pill contextual actions, returning a
  * synchronized layout-preset command updater plus a single combined disposer.
  * @param {ShellActionRegistry} commandRegistry Active shell command/action registry.
- * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: (workspaceId?: number) => void, clipboardClear?: () => boolean | void, clipboardCopy?: () => Promise<boolean> | boolean, clipboardCut?: () => Promise<boolean> | boolean, clipboardPaste?: () => Promise<unknown> | unknown, clipboardPasteAs?: () => Promise<unknown> | unknown, closeAllWindowsInWorkspace?: (workspaceId: number) => Promise<void>, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, getWorkspace?: (workspaceId: number) => { label?: string | null } | null, getWorkspaceWindowCount?: (workspaceId: number) => number, getVisibleWorkspaceCount?: () => number, handleRenameWorkspace?: (workspaceId: number, currentLabel: string | null) => void, hasActiveVault?: () => boolean, hasClipboardContent?: () => boolean, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, promptSaveLayoutPreset?: (workspaceId?: number) => void, rebuildIndex?: () => Promise<unknown> | void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, shrinkWorkspaces?: () => boolean, toggleAppFullscreenMode?: () => void, toggleHeaders: () => void, toggleMaximize: () => void, toggleOsFullscreenMode?: () => void, togglePaneFullMode?: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
+ * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: (workspaceId?: number) => void, clipboardClear?: () => boolean | void, clipboardCopy?: () => Promise<boolean> | boolean, clipboardCut?: () => Promise<boolean> | boolean, clipboardPaste?: () => Promise<unknown> | unknown, clipboardPasteAs?: () => Promise<unknown> | unknown, closeAllWindowsInWorkspace?: (workspaceId: number) => Promise<void>, closeFocused?: () => void, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, getWorkspace?: (workspaceId: number) => { label?: string | null } | null, getWorkspaceWindowCount?: (workspaceId: number) => number, getVisibleWorkspaceCount?: () => number, handleRenameWorkspace?: (workspaceId: number, currentLabel: string | null) => void, hasActiveVault?: () => boolean, hasClipboardContent?: () => boolean, openCommandPalette?: () => void, openFastSwitcher?: () => void, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, promptSaveLayoutPreset?: (workspaceId?: number) => void, rebuildIndex?: () => Promise<unknown> | void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, shrinkWorkspaces?: () => boolean, splitFocused?: (placement: "bottom" | "right") => boolean | void, toggleAppFullscreenMode?: () => void, toggleFocusedDrawer?: (side: "bottom" | "left" | "right") => void, toggleHeaders: () => void, toggleMaximize: () => void, toggleOsFullscreenMode?: () => void, togglePaneFullMode?: () => void, toggleSplitAxis?: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
  * @returns {{ dispose: () => void, syncPresetCommands: () => void }}
  */
 export function registerBuiltInShellCommands(commandRegistry, handlers) {
@@ -381,7 +381,85 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             run: () => handlers.toggleOsFullscreenMode?.(),
             shortLabel: "Screen fullscreen",
             shortcut: "F11",
+            shortcuts: ["F11", "Alt+Ctrl+F"],
             title: "Toggle true screen fullscreen",
+        },
+        {
+            category: "Layout",
+            description: "Close the currently focused tiled window.",
+            icon: "close",
+            id: "shell:close-window",
+            keywords: ["close", "quit", "tile", "window"],
+            run: () => handlers.closeFocused?.(),
+            shortLabel: "Close window",
+            shortcut: "Alt+Q",
+            title: "Close focused window",
+        },
+        {
+            category: "Layout",
+            description: "Open a new sibling window split horizontally to the right.",
+            icon: "split-row",
+            id: "shell:split-right",
+            keywords: ["horizontal", "row", "split", "tile", "window"],
+            run: () => handlers.splitFocused?.("right"),
+            shortLabel: "Split right",
+            shortcut: "Alt+\\",
+            title: "Split focused tile horizontally",
+        },
+        {
+            category: "Layout",
+            description: "Open a new sibling window split vertically below.",
+            icon: "split-column",
+            id: "shell:split-bottom",
+            keywords: ["below", "bottom", "column", "split", "tile", "vertical"],
+            run: () => handlers.splitFocused?.("bottom"),
+            shortLabel: "Split below",
+            shortcut: "Alt+Shift+\\",
+            title: "Split below",
+        },
+        {
+            category: "Layout",
+            description: "Flip the focused window's parent split orientation between row and column.",
+            icon: "swap",
+            id: "shell:toggle-split-axis",
+            keywords: ["axis", "column", "direction", "flip", "row", "split"],
+            run: () => handlers.toggleSplitAxis?.(),
+            shortLabel: "Flip split",
+            shortcut: "Alt+R",
+            title: "Flip split direction (row / column)",
+        },
+        {
+            category: "Layout",
+            description: "Show or hide the focused window's left drawer.",
+            icon: "panel-left",
+            id: "shell:toggle-drawer-left",
+            keywords: ["drawer", "left", "panel", "sidebar"],
+            run: () => handlers.toggleFocusedDrawer?.("left"),
+            shortLabel: "Left drawer",
+            shortcut: "Alt+[",
+            title: "Toggle focused window left drawer",
+        },
+        {
+            category: "Layout",
+            description: "Show or hide the focused window's right drawer.",
+            icon: "panel-right",
+            id: "shell:toggle-drawer-right",
+            keywords: ["drawer", "panel", "right", "sidebar"],
+            run: () => handlers.toggleFocusedDrawer?.("right"),
+            shortLabel: "Right drawer",
+            shortcut: "Alt+]",
+            title: "Toggle focused window right drawer",
+        },
+        {
+            category: "Layout",
+            description: "Show or hide the focused window's bottom drawer.",
+            icon: "panel-bottom",
+            id: "shell:toggle-drawer-bottom",
+            keywords: ["bottom", "drawer", "panel"],
+            run: () => handlers.toggleFocusedDrawer?.("bottom"),
+            shortLabel: "Bottom drawer",
+            shortcut: "Alt+/",
+            title: "Toggle focused window bottom drawer",
         },
         {
             category: "Layout",
@@ -436,6 +514,28 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             run: handlers.savePreset,
             shortLabel: "Save preset",
             title: "Save layout preset",
+        },
+        {
+            category: "Shell",
+            description: "Open the Fast Switcher to jump between open windows or launch plugins.",
+            icon: "search",
+            id: "shell:open-fast-switcher",
+            keywords: ["fast", "jump", "launch", "switcher", "window"],
+            run: () => handlers.openFastSwitcher?.(),
+            shortLabel: "Fast switcher",
+            shortcut: "Alt+P",
+            title: "Open fast window switcher",
+        },
+        {
+            category: "Shell",
+            description: "Open the Command Palette to search and execute shell or plugin commands.",
+            icon: "terminal",
+            id: "shell:open-command-palette",
+            keywords: ["command", "commands", "palette", "run", "search"],
+            run: () => handlers.openCommandPalette?.(),
+            shortLabel: "Command palette",
+            shortcut: "Alt+Shift+P",
+            title: "Open command palette",
         },
         {
             category: "Shell",
@@ -729,9 +829,15 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
     };
 
     syncPresetCommands();
+    if (commandRegistry && !Object.isFrozen(commandRegistry)) {
+        commandRegistry.syncPresetCommands = syncPresetCommands;
+    }
 
     return {
         dispose() {
+            if (commandRegistry?.syncPresetCommands === syncPresetCommands) {
+                delete commandRegistry.syncPresetCommands;
+            }
             clearPresetCommands();
             lastPresetSignature = "";
             for (const dispose of builtInDisposers) {

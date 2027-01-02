@@ -306,15 +306,15 @@ pub(crate) async fn settings_get(
     .await
 }
 
-/// Handles the `settings_remove` IPC command and reapplies desktop window frame mode when needed.
+/// Handles the `settings_remove` IPC command; desktop window decorations sync via the single
+/// authoritative main-thread handler on `SettingsChanged`.
 #[tauri::command]
 pub(crate) async fn settings_remove(
     request: SettingsRemoveRequestDto,
-    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let is_window_frame = is_window_frame_settings_target(&request.scope, &request.key);
-    let response = commands::run_blocking_ipc(
+    commands::run_blocking_ipc(
         state.inner(),
         "core",
         "Handled settings_remove IPC request.",
@@ -326,25 +326,18 @@ pub(crate) async fn settings_remove(
             Ok::<_, IpcError>(snapshot)
         },
     )
-    .await?;
-    if is_window_frame {
-        platform_window::apply_window_frame_mode(
-            &app_handle,
-            state.inner().cached_window_frame_mode(),
-        );
-    }
-    Ok(response)
+    .await
 }
 
-/// Handles the `settings_reset_scope` IPC command and reapplies desktop window frame mode when needed.
+/// Handles the `settings_reset_scope` IPC command; desktop window decorations sync via the single
+/// authoritative main-thread handler on `SettingsChanged`.
 #[tauri::command]
 pub(crate) async fn settings_reset_scope(
     request: SettingsResetScopeRequestDto,
-    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let is_window_frame = is_app_global_scope(&request.scope);
-    let response = commands::run_blocking_ipc(
+    commands::run_blocking_ipc(
         state.inner(),
         "core",
         "Handled settings_reset_scope IPC request.",
@@ -356,25 +349,18 @@ pub(crate) async fn settings_reset_scope(
             Ok::<_, IpcError>(snapshot)
         },
     )
-    .await?;
-    if is_window_frame {
-        platform_window::apply_window_frame_mode(
-            &app_handle,
-            state.inner().cached_window_frame_mode(),
-        );
-    }
-    Ok(response)
+    .await
 }
 
-/// Handles the `settings_set` IPC command and applies desktop window frame updates live.
+/// Handles the `settings_set` IPC command; desktop window decorations sync via the single
+/// authoritative main-thread handler on `SettingsChanged`.
 #[tauri::command]
 pub(crate) async fn settings_set(
     request: SettingsSetRequestDto,
-    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let is_window_frame = is_window_frame_settings_target(&request.scope, &request.key);
-    let response = commands::run_blocking_ipc(
+    commands::run_blocking_ipc(
         state.inner(),
         "core",
         "Handled settings_set IPC request.",
@@ -386,21 +372,14 @@ pub(crate) async fn settings_set(
             Ok::<_, IpcError>(snapshot)
         },
     )
-    .await?;
-    if is_window_frame {
-        platform_window::apply_window_frame_mode(
-            &app_handle,
-            state.inner().cached_window_frame_mode(),
-        );
-    }
-    Ok(response)
+    .await
 }
 
-/// Handles the `settings_set_batch` IPC command and applies desktop window frame updates live.
+/// Handles the `settings_set_batch` IPC command; desktop window decorations sync via the single
+/// authoritative main-thread handler on `SettingsChanged`.
 #[tauri::command]
 pub(crate) async fn settings_set_batch(
     request: SettingsSetBatchRequestDto,
-    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let is_window_frame = is_app_global_scope(&request.scope)
@@ -408,7 +387,7 @@ pub(crate) async fn settings_set_batch(
             .entries
             .iter()
             .any(|entry| entry.key == "window_frame");
-    let response = commands::run_blocking_ipc(
+    commands::run_blocking_ipc(
         state.inner(),
         "core",
         "Handled settings_set_batch IPC request.",
@@ -420,14 +399,7 @@ pub(crate) async fn settings_set_batch(
             Ok::<_, IpcError>(snapshot)
         },
     )
-    .await?;
-    if is_window_frame {
-        platform_window::apply_window_frame_mode(
-            &app_handle,
-            state.inner().cached_window_frame_mode(),
-        );
-    }
-    Ok(response)
+    .await
 }
 
 /// Returns true when `scope` targets the global `app` domain (`global:app`), matching the trimmed

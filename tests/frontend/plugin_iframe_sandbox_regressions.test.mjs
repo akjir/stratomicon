@@ -10,7 +10,10 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { mountApp } from "../../frontend/app.js";
-import { createPluginBridgeDiagnosticsCollector } from "../../frontend/plugin-host/bridge_diagnostics.js";
+import {
+    SLOW_RPC_THRESHOLD_MS,
+    createPluginBridgeDiagnosticsCollector,
+} from "../../frontend/plugin-host/bridge_diagnostics.js";
 import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
 import { createPluginLogApi } from "../../frontend/plugin-host/helpers.js";
 import { initializeSandboxSession } from "../../frontend/plugin-host/iframe_assets.js";
@@ -31,13 +34,18 @@ import {
     attachSandboxHostObservers,
     canAcceptSandboxFocus,
 } from "../../frontend/plugin-host/iframe_slots.js";
-import { disposeAllLazyPluginRuntimes } from "../../frontend/plugin-host/lazy_runtime.js";
+import {
+    disposeAllLazyPluginRuntimes,
+    trimLazyPluginRuntimes,
+} from "../../frontend/plugin-host/lazy_runtime.js";
 import { mountNomPluginElement, resolveBlockHandler, resolveEntityHandler } from "../../frontend/plugin-host/nom_views.js";
 import {
     createScopedPluginFilesApi,
     createScopedPluginSettingsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
+    getActivePluginMediaUrlPoolStats,
+    trimAllPluginMediaUrlPools,
 } from "../../frontend/plugin-host/sandbox.js";
 import {
     PLUGIN_BRIDGE_PROTOCOL,
@@ -3360,13 +3368,27 @@ test("external plugin settings iframe auto-sizes on slot:activate and dynamic co
         "dynamic content resize must update settings iframe height"
     );
 
-    // Floor and ceiling bounds clamp to [120, 2400].
+    // Floor and ceiling bounds clamp to [120, 4800] and mark data-height-clamped when exceeded.
     currentMeasuredHeight = 9_999;
     for (const notifyResize of resizeCallbacks) {
         notifyResize();
     }
-    await waitForSandboxCondition(() => iframe.style.height === "2400px");
-    assert.equal(iframe.style.height, "2400px", "reported settings height must clamp to 2400px");
+    await waitForSandboxCondition(() => iframe.style.height === "4800px");
+    assert.equal(iframe.style.height, "4800px", "reported settings height must clamp to 4800px");
+    assert.equal(
+        iframe.getAttribute("data-height-clamped"),
+        "true",
+        "clamped settings iframe must set data-height-clamped=true"
+    );
+    await waitForSandboxCondition(
+        () => harness.frames[0].frameDocument.documentElement.getAttribute("data-height-clamped") === "true"
+    );
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes('html[data-surface="settings"]') &&
+            SANDBOX_BASE_STYLES.includes("overflow-y: auto;"),
+        true,
+        "settings surface base stylesheet must enable overflow-y: auto when clamped"
+    );
 
     currentMeasuredHeight = 40;
     for (const notifyResize of resizeCallbacks) {
@@ -3374,6 +3396,11 @@ test("external plugin settings iframe auto-sizes on slot:activate and dynamic co
     }
     await waitForSandboxCondition(() => iframe.style.height === "120px");
     assert.equal(iframe.style.height, "120px", "reported settings height must clamp to 120px floor");
+    assert.equal(
+        iframe.getAttribute("data-height-clamped"),
+        null,
+        "unclamped settings iframe must clear data-height-clamped"
+    );
 
     await handle.disposeAsync();
     assert.equal(resizeObserverDisconnected, true, "ResizeObserver must disconnect on teardown");
@@ -4759,4 +4786,576 @@ test("iframe_slots revokes tracked system file grants when onOpenVaultFile, onOp
         await unmountWindow();
         activation.dispose();
     }
+});
+
+test("single ref-counted host trusted-interaction tracker caps capture listeners at 2 across 6 iframes, supports trusted window blur onto live iframe, and coalesces sandbox:focus", async (t) => {
+    const doc = createMockDocument();
+    let nowMs = 10_000;
+    const openedSystemFiles = [];
+    let focusCount = 0;
+
+    /** @type {Array<{ capture: boolean, target: string, type: string }>} */
+    const activeCaptureListeners = [];
+    const activeBlurListeners = new Set();
+
+    const trackListenerAdd = (targetLabel, type, handler, listenerOptions) => {
+        const isCapture =
+            typeof listenerOptions === "boolean"
+                ? listenerOptions
+                : Boolean(listenerOptions?.capture);
+        if (isCapture) {
+            activeCaptureListeners.push({ capture: true, target: targetLabel, type });
+        } else if (type === "blur") {
+            activeBlurListeners.add(handler);
+        }
+    };
+    const trackListenerRemove = (targetLabel, type, handler, listenerOptions) => {
+        const isCapture =
+            typeof listenerOptions === "boolean"
+                ? listenerOptions
+                : Boolean(listenerOptions?.capture);
+        if (isCapture) {
+            const idx = activeCaptureListeners.findIndex(
+                (entry) => entry.target === targetLabel && entry.type === type
+            );
+            if (idx >= 0) {
+                activeCaptureListeners.splice(idx, 1);
+            }
+        } else if (type === "blur") {
+            activeBlurListeners.delete(handler);
+        }
+    };
+
+    const origDocAdd = doc.addEventListener.bind(doc);
+    const origDocRemove = doc.removeEventListener.bind(doc);
+    doc.addEventListener = (type, handler, opts) => {
+        trackListenerAdd("document", type, handler, opts);
+        return origDocAdd(type, handler, opts);
+    };
+    doc.removeEventListener = (type, handler, opts) => {
+        trackListenerRemove("document", type, handler, opts);
+        return origDocRemove(type, handler, opts);
+    };
+
+    let capturedContext = null;
+    const harness = createSandboxTestHarness({
+        baseGlobal: {
+            addEventListener(type, handler, opts) {
+                trackListenerAdd("window", type, handler, opts);
+            },
+            navigator: {},
+            removeEventListener(type, handler, opts) {
+                trackListenerRemove("window", type, handler, opts);
+            },
+        },
+        resolveModule: (initPayload) => ({
+            activate(context) {
+                if (initPayload.plugin.id === "ext-tracker-0") {
+                    capturedContext = context;
+                }
+                return { dispose() {} };
+            },
+        }),
+        testContext: t,
+    });
+
+    const handles = [];
+    for (let index = 0; index < 6; index += 1) {
+        const container = doc.createElement("div");
+        doc.body.appendChild(container);
+        const handle = mountSandboxedPluginIframe(container, {
+            documentObject: doc,
+            entrySource: "export function activate() {}",
+            globalObject: harness.globalObject,
+            isAuthorizedInteractive: () => true,
+            now: () => nowMs,
+            onFocusFromSandbox: () => {
+                focusCount += 1;
+            },
+            onIframeMounted: harness.onSandboxIframeMounted,
+            plugin: {
+                approvedHostPermissions: ["os:launch", "system_fs:read"],
+                id: `ext-tracker-${index}`,
+                name: `Tracker ${index}`,
+                origin: "external",
+                permissions: ["os:launch", "system_fs:read"],
+            },
+            shellApi: /** @type {any} */ ({
+                openSystemFile(absolutePath) {
+                    openedSystemFiles.push(absolutePath);
+                    return Promise.resolve(true);
+                },
+            }),
+            surface: "window",
+            windowId: `win-track-${index}`,
+        });
+        handles.push(handle);
+        await handle.ready;
+    }
+    await settleSandboxMessages(30);
+
+    // 1. Exactly 2 capture listeners total across 6 mounted external iframes (never 6 * 6 = 36).
+    assert.equal(
+        activeCaptureListeners.length,
+        2,
+        `expected exactly 2 global capture listeners across 6 iframes, got ${activeCaptureListeners.length}`
+    );
+    assert.equal(
+        activeBlurListeners.size,
+        1,
+        "expected exactly 1 shared host window blur listener across 6 iframes"
+    );
+
+    // 2. Without navigator.userActivation and with no prior trusted interaction, openSystemFile fails closed.
+    await assert.rejects(
+        () => capturedContext.shell.openSystemFile("/tmp/doc-a.pdf"),
+        (error) => error?.code === "permission_denied"
+    );
+
+    // 3. Untrusted blur and blur when activeElement !== iframe must NOT unlock activation.
+    const firstIframe = handles[0].element;
+    doc.activeElement = firstIframe;
+    harness.globalObject.dispatchEvent({ isTrusted: false, type: "blur" });
+    await assert.rejects(
+        () => capturedContext.shell.openSystemFile("/tmp/doc-b.pdf"),
+        (error) => error?.code === "permission_denied"
+    );
+    doc.activeElement = doc.body;
+    harness.globalObject.dispatchEvent({ isTrusted: true, type: "blur" });
+    await assert.rejects(
+        () => capturedContext.shell.openSystemFile("/tmp/doc-c.pdf"),
+        (error) => error?.code === "permission_denied"
+    );
+
+    // 4. Trusted host window blur onto live mounted iframe records activation and unlocks openSystemFile.
+    doc.activeElement = firstIframe;
+    harness.globalObject.dispatchEvent({ isTrusted: true, type: "blur" });
+    assert.equal(await capturedContext.shell.openSystemFile("/tmp/doc-ok.pdf"), true);
+    assert.deepEqual(openedSystemFiles, ["/tmp/doc-ok.pdf"]);
+
+    // 5. Coalesced sandbox:focus deduplicates both pointerdown->focusin and focusin->pointerdown.
+    const firstFrameDoc = harness.frames[0].frameDocument;
+    focusCount = 0;
+    firstFrameDoc.dispatchEvent({ isTrusted: true, type: "focusin" });
+    firstFrameDoc.dispatchEvent({ isTrusted: true, type: "pointerdown" });
+    firstFrameDoc.dispatchEvent({ isTrusted: true, type: "focusin" });
+    await settleSandboxMessages(20);
+    assert.equal(
+        focusCount,
+        1,
+        "focusin->pointerdown->focusin click sequence must coalesce to one sandbox:focus message"
+    );
+
+    // 6. Disposing 5 of 6 keeps 2 capture listeners; disposing the 6th detaches everything cleanly.
+    for (let index = 0; index < 5; index += 1) {
+        await handles[index].disposeAsync({ immediate: true });
+    }
+    assert.equal(activeCaptureListeners.length, 2, "2 capture listeners must stay active until ref-count reaches 0");
+    assert.equal(activeBlurListeners.size, 1);
+
+    await handles[5].disposeAsync({ immediate: true });
+    assert.equal(activeCaptureListeners.length, 0, "all capture listeners must detach at 0 mounted iframes");
+    assert.equal(activeBlurListeners.size, 0, "host window blur listener must detach at 0 mounted iframes");
+});
+
+test("slim non-window iframe bootstrap omits window controllers and background surface skips uiKitStylesSource", async (t) => {
+    const windowDoc = buildSandboxFrameDocument({ surface: "window" });
+    const slimSurfaces = ["background", "file_handler", "nom_block", "nom_entity", "settings", "top_bar"];
+    const nomBlockDoc = buildSandboxFrameDocument({ surface: "nom_block" });
+
+    assert.equal(
+        windowDoc.scriptSource.includes("function createSandboxWindowController("),
+        true,
+        "window bootstrap must include createSandboxWindowController"
+    );
+    assert.equal(
+        windowDoc.scriptSource.includes("function createSandboxWindowTransferController("),
+        true,
+        "window bootstrap must include createSandboxWindowTransferController"
+    );
+    assert.equal(
+        nomBlockDoc.scriptSource.includes("function createSandboxWindowController("),
+        false,
+        "slim non-window bootstrap must omit createSandboxWindowController"
+    );
+    assert.equal(
+        nomBlockDoc.scriptSource.includes("function createSandboxWindowTransferController("),
+        false,
+        "slim non-window bootstrap must omit createSandboxWindowTransferController"
+    );
+    assert.equal(
+        windowDoc.scriptSource.length - nomBlockDoc.scriptSource.length > 50_000,
+        true,
+        "slim non-window bootstrap must slash >50 KB of script source"
+    );
+    assert.equal(
+        nomBlockDoc.csp.includes(`'sha256-${computeSha256Base64(nomBlockDoc.scriptSource)}'`),
+        true,
+        "slim bootstrap CSP digest must match exact slim scriptSource"
+    );
+    // Verify slim bootstrap script compiles cleanly in an isolated VM context.
+    assert.doesNotThrow(() => new vm.Script(nomBlockDoc.scriptSource));
+    for (const surfaceName of slimSurfaces) {
+        const docForSurface = buildSandboxFrameDocument({ surface: surfaceName });
+        assert.equal(
+            docForSurface === nomBlockDoc,
+            true,
+            `all non-window surface (${surfaceName}) docs must reuse single cached slim frame document`
+        );
+    }
+
+    // Background surface must skip fetching and injecting uiKitStylesSource.
+    const doc = createMockDocument();
+    const bgContainer = doc.createElement("div");
+    doc.body.appendChild(bgContainer);
+    const fetchedUrls = [];
+    const harness = createSandboxTestHarness({
+        baseGlobal: {
+            fetch: async (rawUrl) => {
+                fetchedUrls.push(String(rawUrl));
+                return { ok: true, text: async () => ".skit-test { color: red; }" };
+            },
+        },
+        testContext: t,
+    });
+    const bgHandle = mountSandboxedPluginIframe(bgContainer, {
+        documentObject: doc,
+        entrySource: "export function activate() { return { dispose() {} }; }",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: { id: "ext-bg-slim", name: "Bg Slim", origin: "external", permissions: [] },
+        surface: "background",
+        uiKitStylesSource: ".skit-should-not-inject { color: blue; }",
+    });
+    t.after(() => bgHandle.dispose({ immediate: true }));
+    assert.equal(await bgHandle.ready, true);
+    await settleSandboxMessages(20);
+
+    assert.equal(
+        fetchedUrls.some((url) => url.includes("stratomicon-ui.css")),
+        false,
+        "background surface must not fetch stratomicon-ui.css"
+    );
+    const bgFrameDoc = harness.frames[0].frameDocument;
+    assert.equal(
+        bgFrameDoc.head.querySelector('[data-stratomicon-ui-kit="true"]') === null,
+        true,
+        "background surface must not inject stratomicon-ui stylesheet into sandbox head"
+    );
+});
+
+test("media URL pools track active Blob URLs in sandbox diagnostics probe and revoke on memory:trim and host trim", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    let capturedContext = null;
+
+    const harness = createSandboxTestHarness({
+        resolveModule: () => ({
+            activate(context) {
+                capturedContext = context;
+                return { dispose() {} };
+            },
+        }),
+        testContext: t,
+    });
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "export function activate() {}",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: { id: "ext-media-pool", name: "Media Pool", origin: "external", permissions: ["file:read"] },
+        surface: "window",
+        transport: /** @type {any} */ ({
+            kind: "tauri",
+            async readVaultFileBase64() {
+                return {
+                    bytesBase64: "iVBORw0KGgo=",
+                    mimeType: "image/png",
+                    sizeBytes: 8,
+                };
+            },
+        }),
+        windowId: "win-media-pool",
+    });
+    t.after(() => handle.dispose({ immediate: true }));
+    assert.equal(await handle.ready, true);
+    await settleSandboxMessages(20);
+
+    const sandboxPool = capturedContext.files.createMediaUrlPool();
+    const acquired = await sandboxPool.acquire(
+        { kind: "vault", relativePath: "media/sample.png" },
+        { preferBlob: true }
+    );
+    assert.equal(acquired?.isBlob, true);
+
+    const beforeTrim = await handle.probeBlobCounts();
+    assert.equal(
+        /** @type {any} */ (beforeTrim).mediaBlobUrls,
+        1,
+        "host:diagnostics-probe must report active media Blob URLs"
+    );
+
+    handle.sendEvent("memory:trim", {});
+    await settleSandboxMessages(20);
+    const afterTrim = await handle.probeBlobCounts();
+    assert.equal(
+        /** @type {any} */ (afterTrim).mediaBlobUrls,
+        0,
+        "memory:trim must revoke active media pool Blob URLs inside sandbox"
+    );
+    assert.equal(sandboxPool.getStats().activeBlobUrls, 0);
+
+    // Host-side sandbox.js createMediaUrlPool tracking + trimAllPluginMediaUrlPools / trimLazyPluginRuntimes.
+    const hostRevoked = [];
+    let hostBlobSeq = 0;
+    const hostScopedTransport = createScopedPluginTransport(
+        /** @type {any} */ ({
+            kind: "tauri",
+            async readVaultFileBase64() {
+                return { bytesBase64: "iVBORw0KGgo=", mimeType: "image/png", sizeBytes: 8 };
+            },
+        }),
+        { id: "core-media-pool", origin: "core", permissions: ["file:read"] }
+    );
+    const hostFiles = createScopedPluginFilesApi(
+        hostScopedTransport,
+        { id: "core-media-pool", origin: "core", permissions: ["file:read"] },
+        {
+            globalObject: /** @type {any} */ ({
+                Blob,
+                URL: {
+                    createObjectURL: () => `blob:host-media-${++hostBlobSeq}`,
+                    revokeObjectURL: (url) => hostRevoked.push(url),
+                },
+                atob: globalThis.atob,
+            }),
+        }
+    );
+    const hostPool = hostFiles.createMediaUrlPool();
+    t.after(() => hostPool.dispose());
+    const hostAcquired = await hostPool.acquire(
+        { kind: "vault", relativePath: "media/host.png" },
+        { preferBlob: true }
+    );
+    assert.equal(hostAcquired?.isBlob, true);
+    assert.equal(getActivePluginMediaUrlPoolStats().activeBlobUrls >= 1, true);
+
+    trimAllPluginMediaUrlPools();
+    assert.equal(hostPool.getStats().activeBlobUrls, 0);
+    assert.equal(hostRevoked.length, 1);
+
+    const hostAcquired2 = await hostPool.acquire(
+        { kind: "vault", relativePath: "media/host2.png" },
+        { preferBlob: true }
+    );
+    assert.equal(hostAcquired2?.isBlob, true);
+    trimLazyPluginRuntimes();
+    assert.equal(hostPool.getStats().activeBlobUrls, 0);
+    assert.equal(hostRevoked.length, 2);
+
+    hostPool.dispose();
+});
+
+test("attachSandboxHostObservers coalesces host ResizeObserver resize bursts via requestAnimationFrame and cancels on cleanup", () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    const wrapper = doc.createElement("div");
+    container.appendChild(wrapper);
+
+    /** @type {Array<(entries: any[]) => void>} */
+    const observerCallbacks = [];
+    let disconnected = false;
+    /** @type {Map<number, () => void>} */
+    const pendingRaf = new Map();
+    let nextRafId = 1;
+    const cancelledRafIds = [];
+    const sentEvents = [];
+    const hostCleanups = [];
+
+    const fakeGlobal = {
+        ResizeObserver: class MockResizeObserver {
+            constructor(callback) {
+                observerCallbacks.push(callback);
+            }
+            disconnect() {
+                disconnected = true;
+            }
+            observe() {}
+        },
+        cancelAnimationFrame(id) {
+            cancelledRafIds.push(id);
+            pendingRaf.delete(id);
+        },
+        requestAnimationFrame(callback) {
+            const id = nextRafId;
+            nextRafId += 1;
+            pendingRaf.set(id, callback);
+            return id;
+        },
+    };
+
+    attachSandboxHostObservers({
+        container,
+        documentObject: doc,
+        globalObject: fakeGlobal,
+        hostCleanups,
+        plugin: { id: "ext-resize", origin: "external", permissions: [] },
+        sendEvent: (eventName, payload) => {
+            sentEvents.push({ eventName, payload });
+            return true;
+        },
+        setLastSentTheme() {},
+        surface: "window",
+        wrapper,
+    });
+
+    assert.equal(observerCallbacks.length, 1);
+    const notifyResize = observerCallbacks[0];
+    notifyResize([{ contentRect: { height: 300, width: 400 } }]);
+    notifyResize([{ contentRect: { height: 320, width: 450 } }]);
+    notifyResize([{ contentRect: { height: 360, width: 520 } }]);
+
+    assert.equal(sentEvents.length, 0, "resize burst must defer until animation frame flushes");
+    assert.equal(pendingRaf.size, 1, "multiple resizes in one frame must schedule only one rAF");
+
+    for (const [id, fn] of [...pendingRaf.entries()]) {
+        pendingRaf.delete(id);
+        fn();
+    }
+    assert.deepEqual(sentEvents, [{ eventName: "resize", payload: { height: 360, width: 520 } }]);
+
+    // Pending resize rAF must be cancelled cleanly when hostCleanups execute.
+    notifyResize([{ contentRect: { height: 420, width: 640 } }]);
+    assert.equal(pendingRaf.size, 1);
+    for (const cleanup of hostCleanups) {
+        cleanup();
+    }
+    assert.equal(disconnected, true);
+    assert.equal(cancelledRafIds.length, 1, "host cleanup must cancel pending resize rAF");
+    assert.equal(sentEvents.length, 1, "cancelled resize frame must not dispatch resize event");
+});
+
+test("bridge diagnostics and optional host trace record iframe mountMs and slow RPC >= 50ms metadata-only", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    let nowMs = 1_000;
+    const traceEvents = [];
+    const scopedTraceCalls = [];
+    const bridgeDiagnostics = createPluginBridgeDiagnosticsCollector({ now: () => nowMs });
+
+    let capturedContext = null;
+    const harness = createSandboxTestHarness({
+        resolveModule: () => ({
+            activate(context) {
+                capturedContext = context;
+                nowMs += 37;
+                return { dispose() {} };
+            },
+        }),
+        testContext: t,
+    });
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "export function activate() {}",
+        globalObject: harness.globalObject,
+        logDiagnostic: (level, tag, eventName, fields) => {
+            traceEvents.push({ eventName, fields, level, tag });
+        },
+        now: () => nowMs,
+        onBridgeDiagnostic: bridgeDiagnostics,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: { id: "ext-perf-trace", name: "Perf Trace", origin: "external", permissions: ["file:read"] },
+        scopedLog: /** @type {any} */ ({
+            batch: async () => ({ droppedCount: 0, recordedCount: 0 }),
+            debug: async () => ({ recorded: true }),
+            error: async () => ({ recorded: true }),
+            event: async () => ({ recorded: true }),
+            info: async () => ({ recorded: true }),
+            trace: async (event, fields) => {
+                scopedTraceCalls.push({ event, fields });
+                return { recorded: true };
+            },
+            warn: async () => ({ recorded: true }),
+            withContext: () => ({}),
+        }),
+        surface: "window",
+        transport: /** @type {any} */ ({
+            kind: "tauri",
+            async getEntity(entityId) {
+                if (entityId === "slow123456") {
+                    nowMs += SLOW_RPC_THRESHOLD_MS + 25;
+                    return { secretResultField: "DO_NOT_LEAK_RESULT" };
+                }
+                nowMs += 10;
+                return { ok: true };
+            },
+        }),
+        windowId: "win-perf-trace",
+    });
+    t.after(() => handle.dispose({ immediate: true }));
+    assert.equal(await handle.ready, true);
+    await waitForSandboxCondition(() => handle.isInitialized);
+
+    // 1. Mount latency recorded in bridge_diagnostics and optional trace.
+    const afterMountSnap = bridgeDiagnostics.getSnapshot();
+    const mountEntry = afterMountSnap.entries.find(
+        (entry) => entry.kind === "lifecycle" && entry.method === "frame_mounted"
+    );
+    assert.equal(mountEntry?.durationMs, 37, "frame_mounted lifecycle entry must record mountMs");
+    const mountPluginSummary = /** @type {any} */ (
+        afterMountSnap.plugins.find((entry) => entry.pluginId === "ext-perf-trace")
+    );
+    assert.equal(mountPluginSummary?.lastMountMs, 37);
+    assert.equal(mountPluginSummary?.maxMountMs, 37);
+    assert.equal(mountPluginSummary?.mountCount, 1);
+    assert.equal(
+        traceEvents.some(
+            (entry) =>
+                entry.level === "trace" &&
+                entry.eventName === "plugin_sandbox.frame_mounted" &&
+                entry.fields?.mountMs === 37
+        ),
+        true,
+        "optional host logDiagnostic must emit frame_mounted trace with mountMs"
+    );
+
+    // 2. Fast RPC (10ms) does not trigger slow_rpc; slow RPC (75ms) increments slowRpcCount and emits trace without leaking args/results.
+    await capturedContext.transport.getEntity("fast123456");
+    await capturedContext.transport.getEntity("slow123456");
+
+    const afterRpcSnap = bridgeDiagnostics.getSnapshot();
+    const rpcPluginSummary = /** @type {any} */ (
+        afterRpcSnap.plugins.find((entry) => entry.pluginId === "ext-perf-trace")
+    );
+    assert.equal(rpcPluginSummary?.slowRpcCount, 1, "only RPCs >= 50ms must increment slowRpcCount");
+    assert.equal(rpcPluginSummary?.maxRpcDurationMs, 75);
+    assert.equal(/** @type {any} */ (afterRpcSnap.totals).slowRpcCount, 1);
+
+    const slowTraceEvents = traceEvents.filter(
+        (entry) => entry.eventName === "plugin_bridge.slow_rpc"
+    );
+    assert.equal(slowTraceEvents.length, 1, "slow_rpc trace must fire only for >= 50ms calls");
+    assert.equal(slowTraceEvents[0].fields?.durationMs, 75);
+    assert.equal(slowTraceEvents[0].fields?.method, "transport.getEntity");
+
+    const serializedDiagnostics = JSON.stringify({ afterRpcSnap, traceEvents });
+    assert.equal(
+        serializedDiagnostics.includes("slow123456"),
+        false,
+        "diagnostics and slow RPC trace must never retain RPC params/args"
+    );
+    assert.equal(
+        serializedDiagnostics.includes("DO_NOT_LEAK_RESULT"),
+        false,
+        "diagnostics and slow RPC trace must never retain RPC results"
+    );
+    assert.equal(
+        scopedTraceCalls.length,
+        0,
+        "scopedLog.trace must not be invoked when host logDiagnostic handles trace or trace is inactive"
+    );
 });

@@ -189,6 +189,40 @@ export function registerAppLogSlots(options) {
             shell.registerAction({
                 category: "Diagnostics",
                 contexts: ["log-entry"],
+                icon: "copy",
+                id: "app-log:copy-selected",
+                menuGroup: "clipboard",
+                menuOrder: 5,
+                resolveLabel: (actionContext) => {
+                    const count = Number(actionContext?.data?.selectedCount ?? 0);
+                    return count > 1 ? `Copy selected (${count} lines)` : "Copy selected";
+                },
+                run: (actionContext) => {
+                    actionContext?.ownerData?.copySelected?.();
+                },
+                shortLabel: "Copy selected",
+                title: "Copy selected lines",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.copySelected === "function",
+            }),
+            shell.registerAction({
+                category: "Diagnostics",
+                contexts: ["log-entry"],
+                icon: "copy",
+                id: "app-log:copy-selected-jsonl",
+                menuGroup: "clipboard",
+                menuOrder: 6,
+                run: (actionContext) => {
+                    actionContext?.ownerData?.copySelectedJsonl?.();
+                },
+                shortLabel: "Copy JSONL",
+                title: "Copy selected as JSONL",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.copySelectedJsonl === "function",
+            }),
+            shell.registerAction({
+                category: "Diagnostics",
+                contexts: ["log-entry"],
                 icon: "eye",
                 id: "app-log:inspect-event",
                 menuGroup: "open",
@@ -270,6 +304,26 @@ export function registerAppLogSlots(options) {
                 title: "Hide source",
                 when: (actionContext) =>
                     typeof actionContext?.ownerData?.hideSource === "function",
+            }),
+            shell.registerAction({
+                category: "Diagnostics",
+                contexts: ["log-entry"],
+                icon: "search",
+                id: "app-log:filter-level",
+                menuGroup: "view",
+                menuOrder: 5,
+                resolveLabel: (actionContext) =>
+                    typeof actionContext?.data?.levelLabel === "string" &&
+                    actionContext.data.levelLabel.length > 0
+                        ? `Show ${actionContext.data.levelLabel}+ only`
+                        : "Show level+ only",
+                run: (actionContext) => {
+                    actionContext?.ownerData?.filterLevel?.();
+                },
+                shortLabel: "Level+",
+                title: "Filter by minimum level",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.filterLevel === "function",
             }),
             shell.registerAction({
                 category: "Diagnostics",

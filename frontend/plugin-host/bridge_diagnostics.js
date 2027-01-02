@@ -19,6 +19,7 @@ const MAX_TRACKED_PLUGINS = 256;
 const MAX_WINDOW_TIMESTAMPS = 512;
 const MIN_ENTRIES_LIMIT = 16;
 const RATE_WINDOW_MS = 1_000;
+export const SLOW_RPC_THRESHOLD_MS = 50;
 const VALID_RPC_STATUSES = new Set(["denied", "error", "ok", "rate_limited", "timeout"]);
 
 /**
@@ -44,9 +45,12 @@ export function createPluginBridgeDiagnosticsCollector(options = {}) {
     let totalCalls = 0;
     let totalErrors = 0;
     let totalDenials = 0;
+    let totalMaxMountMs = 0;
+    let totalMaxRpcDurationMs = 0;
     let totalRateLimitHits = 0;
+    let totalSlowRpcCount = 0;
 
-    /** @type {Map<string, { denialCount: number, errorCount: number, inflightCount: number, lastActivityMs: number, maxInflight: number, peakReqPerSec: number, pluginId: string, rateLimit: number, rateLimitHits: number, rateWindow: { count: number, head: number, timestamps: Float64Array }, totalCalls: number }>} */
+    /** @type {Map<string, { denialCount: number, errorCount: number, inflightCount: number, lastActivityMs: number, lastMountMs: number | null, maxInflight: number, maxMountMs: number, maxRpcDurationMs: number, mountCount: number, peakReqPerSec: number, pluginId: string, rateLimit: number, rateLimitHits: number, rateWindow: { count: number, head: number, timestamps: Float64Array }, slowRpcCount: number, totalCalls: number }>} */
     const pluginsById = new Map();
 
     const getOrCreatePluginMetrics = (pluginId, timestampMs) => {
@@ -73,7 +77,11 @@ export function createPluginBridgeDiagnosticsCollector(options = {}) {
             errorCount: 0,
             inflightCount: 0,
             lastActivityMs: timestampMs,
+            lastMountMs: null,
             maxInflight: DEFAULT_MAX_INFLIGHT,
+            maxMountMs: 0,
+            maxRpcDurationMs: 0,
+            mountCount: 0,
             peakReqPerSec: 0,
             pluginId,
             rateLimit: DEFAULT_RATE_LIMIT,
@@ -83,6 +91,7 @@ export function createPluginBridgeDiagnosticsCollector(options = {}) {
                 head: 0,
                 timestamps: new Float64Array(MAX_WINDOW_TIMESTAMPS),
             },
+            slowRpcCount: 0,
             totalCalls: 0,
         };
         pluginsById.set(pluginId, metrics);
@@ -107,7 +116,10 @@ export function createPluginBridgeDiagnosticsCollector(options = {}) {
         totalCalls = 0;
         totalErrors = 0;
         totalDenials = 0;
+        totalMaxMountMs = 0;
+        totalMaxRpcDurationMs = 0;
         totalRateLimitHits = 0;
+        totalSlowRpcCount = 0;
         pluginsById.clear();
     };
 
@@ -147,6 +159,16 @@ export function createPluginBridgeDiagnosticsCollector(options = {}) {
         metrics.inflightCount = inflightCount;
         metrics.totalCalls += 1;
         totalCalls += 1;
+        if (durationMs > metrics.maxRpcDurationMs) {
+            metrics.maxRpcDurationMs = durationMs;
+        }
+        if (durationMs > totalMaxRpcDurationMs) {
+            totalMaxRpcDurationMs = durationMs;
+        }
+        if (durationMs >= SLOW_RPC_THRESHOLD_MS) {
+            metrics.slowRpcCount += 1;
+            totalSlowRpcCount += 1;
+        }
 
         recordRateTimestamp(metrics.rateWindow, timestampMs);
         const liveRate =
@@ -254,6 +276,7 @@ export function createPluginBridgeDiagnosticsCollector(options = {}) {
         if (!event || typeof event !== "object") {
             return;
         }
+        const rawEvent = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (event));
         const pluginId = sanitizeLabel(event.pluginId, MAX_LABEL_CHARS) || "unknown";
         const timestampMs = normalizeTimestamp(event.timestampMs, nowFunction);
         const lifecycleEvent = sanitizeLabel(event.event, MAX_LABEL_CHARS) || "lifecycle";
@@ -261,15 +284,29 @@ export function createPluginBridgeDiagnosticsCollector(options = {}) {
         const surface = sanitizeLabel(event.surface, MAX_LABEL_CHARS) || "unknown";
         const slotId = sanitizeNullableLabel(event.slotId, MAX_LABEL_CHARS);
         const windowId = sanitizeNullableLabel(event.windowId, MAX_LABEL_CHARS);
+        const rawDuration = rawEvent.durationMs ?? rawEvent.mountMs;
+        const durationMs = normalizeNonNegativeNumber(rawDuration);
 
         const metrics = getOrCreatePluginMetrics(pluginId, timestampMs);
         metrics.lastActivityMs = Math.max(metrics.lastActivityMs, timestampMs);
+        if (lifecycleEvent === "frame_mounted") {
+            metrics.mountCount += 1;
+            if (typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration >= 0) {
+                metrics.lastMountMs = durationMs;
+                if (durationMs > metrics.maxMountMs) {
+                    metrics.maxMountMs = durationMs;
+                }
+                if (durationMs > totalMaxMountMs) {
+                    totalMaxMountMs = durationMs;
+                }
+            }
+        }
 
         const seq = nextSeq;
         nextSeq += 1;
         pushEntry(
             Object.freeze({
-                durationMs: 0,
+                durationMs,
                 errorCode: null,
                 inflightCount: metrics.inflightCount,
                 kind: /** @type {"lifecycle"} */ ("lifecycle"),
@@ -325,14 +362,19 @@ export function createPluginBridgeDiagnosticsCollector(options = {}) {
                 errorCount: metrics.errorCount,
                 inflightCount: metrics.inflightCount,
                 lastActivityMs: metrics.lastActivityMs,
+                lastMountMs: metrics.lastMountMs,
                 maxInflight: metrics.maxInflight,
+                maxMountMs: metrics.maxMountMs,
+                maxRpcDurationMs: metrics.maxRpcDurationMs,
                 moduleBlobUrls: 0,
+                mountCount: metrics.mountCount,
                 origin: "external",
                 peakReqPerSec: metrics.peakReqPerSec,
                 pluginId: metrics.pluginId,
                 rateLimit: metrics.rateLimit,
                 rateLimitHits: metrics.rateLimitHits,
                 reqPerSec,
+                slowRpcCount: metrics.slowRpcCount,
                 stateBytes: 0,
                 stateQuotaBytes: 65_536,
                 thumbnailBlobUrls: 0,
@@ -352,10 +394,13 @@ export function createPluginBridgeDiagnosticsCollector(options = {}) {
                 errorCount: totalErrors,
                 inflightCount: aggregateInflight,
                 maxEntries: capacity,
+                maxMountMs: totalMaxMountMs,
+                maxRpcDurationMs: totalMaxRpcDurationMs,
                 moduleBlobUrls: 0,
                 pluginCount: plugins.length,
                 rateLimitHits: totalRateLimitHits,
                 reqPerSec: aggregateReqPerSec,
+                slowRpcCount: totalSlowRpcCount,
                 stateBytes: 0,
                 stateQuotaBytes: 262_144,
                 thumbnailBlobUrls: 0,

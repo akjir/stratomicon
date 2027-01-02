@@ -72,6 +72,7 @@ export function createRibbonActionRegistrar(context, plugin) {
         };
         targetList.push(entry);
         renderRibbon();
+        context.emit?.("ribbon-actions:changed");
         let disposed = false;
         return () => {
             if (disposed) {
@@ -80,6 +81,7 @@ export function createRibbonActionRegistrar(context, plugin) {
             disposed = true;
             removeArrayEntry(targetList, entry);
             renderRibbon();
+            context.emit?.("ribbon-actions:changed");
         };
     };
 }

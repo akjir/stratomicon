@@ -1044,6 +1044,7 @@ export function commitCatalogDeltaUi(runtime, controllers, delta, options = null
     if (!delta || !delta.changed) {
         return;
     }
+    state.catalogRevision = (state.catalogRevision ?? 0) + 1;
     invalidateSearchCache(state);
     controllers.explorer?.invalidateUnlinkedMentions?.(delta.changedEntityId ?? null, {
         skipRefresh: Boolean(options?.skipUnlinkedMentionsRefresh),
@@ -1103,6 +1104,7 @@ export function syncCatalogIndexes(state) {
     }
     state.entityLookup = idLookup;
     state.entityPathLookup = pathLookup;
+    state.catalogRevision = (state.catalogRevision ?? 0) + 1;
 
     const cache = acquireCatalogDerivedCache(state);
     rebuildEntityIndexMap(cache, entities);

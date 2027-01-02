@@ -6,6 +6,7 @@
  * commit transitions, and post-await entity guards for `app-base`.
  */
 
+import { cancelRuntimeTimer, scheduleRuntimeTimer } from "./app_docs_runtime.js";
 import { validateNomStringControl } from "./block_ui_helpers.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, nomFilesEqual, parseTagsInput } from "./editor_model.js";
@@ -111,13 +112,13 @@ export function cancelInlineEdit(runtime, controllers, paneId) {
 export function clearPendingInlineBlur(runtime, paneId) {
     if (paneId === "all") {
         for (const pane of runtime.getVisiblePanes()) {
-            clearPaneBlurState(pane);
+            clearPaneBlurState(runtime, pane);
         }
         return;
     }
     const pane = runtime.getPane(paneId);
     if (pane !== null) {
-        clearPaneBlurState(pane);
+        clearPaneBlurState(runtime, pane);
     }
 }
 
@@ -711,12 +712,13 @@ function isBlockInlineEditable(runtime, pane, blockId) {
 
 /**
  * Clears deferred blur task and timer fields on one pane.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  */
-function clearPaneBlurState(pane) {
+function clearPaneBlurState(runtime, pane) {
     pane.inlineBlurState.pendingTask = null;
     if (pane.inlineBlurState.pendingTimerId !== null) {
-        clearTimeout(pane.inlineBlurState.pendingTimerId);
+        cancelRuntimeTimer(runtime, pane.inlineBlurState.pendingTimerId);
         pane.inlineBlurState.pendingTimerId = null;
     }
 }
@@ -781,7 +783,7 @@ async function commitPriorInlineTarget(runtime, controllers, pane) {
 function flushPendingInlineBlur(runtime, pane) {
     const { documentObject, shell } = runtime;
     const task = pane.inlineBlurState.pendingTask;
-    clearPaneBlurState(pane);
+    clearPaneBlurState(runtime, pane);
     if (task === null) {
         return;
     }
@@ -920,10 +922,14 @@ function schedulePendingInlineBlur(runtime, pane) {
         return;
     }
     if (pane.inlineBlurState.pendingTimerId !== null) {
-        clearTimeout(pane.inlineBlurState.pendingTimerId);
+        cancelRuntimeTimer(runtime, pane.inlineBlurState.pendingTimerId);
     }
-    pane.inlineBlurState.pendingTimerId = setTimeout(() => {
-        pane.inlineBlurState.pendingTimerId = null;
-        flushPendingInlineBlur(runtime, pane);
-    }, 0);
+    pane.inlineBlurState.pendingTimerId = scheduleRuntimeTimer(
+        runtime,
+        () => {
+            pane.inlineBlurState.pendingTimerId = null;
+            flushPendingInlineBlur(runtime, pane);
+        },
+        0
+    );
 }

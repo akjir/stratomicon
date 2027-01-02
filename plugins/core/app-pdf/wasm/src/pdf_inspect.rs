@@ -176,7 +176,7 @@ where
         return Ok(empty_invalid_metadata(0));
     }
 
-    let doc = match PdfDocument::load(total_size, read_slice) {
+    let doc = match PdfDocument::load_for_inspect(total_size, read_slice) {
         Ok(loaded) => loaded,
         Err(PdfLoadError::Stream(error)) => return Err(error),
     };

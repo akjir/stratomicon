@@ -763,7 +763,11 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
             "enabling hover-to-focus checkbox must persist app.window_hover_focus = true"
         );
 
-        // Pointing at firstDocs now focuses it immediately so Alt+[ toggles firstDocs' left drawer.
+        // Pointing at firstDocs focuses it after dwell so Alt+[ toggles firstDocs' left drawer.
+        const waitHoverDwell = async () => {
+            await new Promise((resolve) => setTimeout(resolve, 45));
+            await flushMicrotasks();
+        };
         const firstLeftToggle = firstDocs.querySelector(".tile-window-left-toggle");
         const secondLeftToggle = secondDocs.querySelector(".tile-window-left-toggle");
         const initialFirstLeftPressed = firstLeftToggle.getAttribute("aria-pressed");
@@ -777,7 +781,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
             pointerType: "mouse",
             type: "pointermove",
         });
-        await flushMicrotasks();
+        await waitHoverDwell();
         assert.equal(firstDocs.dataset.focused, "true");
         assert.equal(iframeWindow.dataset.focused, "false");
 
@@ -794,7 +798,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
             "unhovered sibling window drawer must stay unchanged"
         );
 
-        // Pointing into the sandboxed iframe via pointerover focuses iframeWindow so Alt+Q closes it.
+        // Redundant pointerover does not flip focus; moving pointer onto iframeWindow focuses it so Alt+Q closes it.
         sandboxIframe.dispatchEvent({
             bubbles: true,
             buttons: 0,
@@ -803,7 +807,18 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
             pointerType: "mouse",
             type: "pointerover",
         });
-        await flushMicrotasks();
+        await waitHoverDwell();
+        assert.equal(firstDocs.dataset.focused, "true");
+
+        sandboxIframe.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 1050,
+            clientY: 420,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await waitHoverDwell();
         assert.equal(iframeWindow.dataset.focused, "true");
 
         documentObject.dispatchEvent({ altKey: true, key: "q", type: "keydown" });
@@ -815,7 +830,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
             "Alt+Q must close hovered sandboxed iframe window"
         );
 
-        // Hover secondDocs, verify focus switches, then verify Alt+M Maximum Mode suppresses hover focus.
+        // Hover secondDocs, verify focus switches after dwell, then verify Alt+M Maximum Mode suppresses hover focus.
         secondDocs.dispatchEvent({
             bubbles: true,
             buttons: 0,
@@ -824,7 +839,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
             pointerType: "mouse",
             type: "pointermove",
         });
-        await flushMicrotasks();
+        await waitHoverDwell();
         assert.equal(secondDocs.dataset.focused, "true");
 
         documentObject.dispatchEvent({ altKey: true, key: "m", type: "keydown" });
@@ -1006,6 +1021,70 @@ test("production Tile Shell opens Fast Switcher anchored from Ribbon top-left tr
         assert.equal(switcherBackdrop.hidden, false);
         assert.equal(switcherBackdrop.dataset.placement, "centered");
         documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    } finally {
+        app.dispose();
+    }
+});
+
+test("always-on focus oscillation breaker damps rapid non-explicit A<->B bouncebacks, logs warn, lets explicit pointerdown win immediately, and tiled focus fast path updates top bar title in place", async () => {
+    const { createFocusOscillationBreaker } = await import("../../frontend/shell/host_observers.js");
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const logged = [];
+    const breakerState = {
+        disposed: false,
+        loggingEnabled: true,
+        loggingLevel: "warn",
+        loggingPolicySynced: true,
+        transport: {
+            async logEvent(level, _tag, event, fields) {
+                logged.push({ event, fields, level });
+                return { recorded: true };
+            },
+        },
+    };
+    const breaker = createFocusOscillationBreaker(breakerState);
+
+    // 1. Non-explicit A -> B -> A -> B within 250ms trips breaker on streak >= 2 and damps for 150ms.
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1000, targetWindowId: "win-b", trigger: "hover-pointermove" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-b", nowMs: 1000, previousWindowId: "win-a", trigger: "hover-pointermove" });
+
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1050, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-a", nowMs: 1050, previousWindowId: "win-b", trigger: "hover-pointermove" });
+
+    // Bounceback #2 triggers 150ms damp + warn diagnostic.
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1100, targetWindowId: "win-b", trigger: "hover-pointermove" }), false);
+    assert.equal(
+        logged.some((entry) => entry.level === "warn" && entry.event === "shell.window.focus_oscillation_damped"),
+        true,
+        "oscillation circuit breaker must emit warn shell.window.focus_oscillation_damped"
+    );
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1200, targetWindowId: "win-b", trigger: "focusin" }), false);
+
+    // Explicit pointerdown wins immediately and resets breaker.
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1205, targetWindowId: "win-b", trigger: "pointerdown" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-b", nowMs: 1205, previousWindowId: "win-a", trigger: "pointerdown" });
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1220, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
+
+    // 2. Tiled focus fast path preserves #tile-active-window-pill title span node in place.
+    const { app, documentObject, stage } = await createProductionTileShellHarness();
+    try {
+        documentObject.querySelector('.tile-ribbon-btn[data-type-id="mock-external:mock-panel"]').click();
+        await settleSandboxMessages();
+        await flushMicrotasks();
+
+        const docsTile = stage.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+        const extTile = stage.querySelector('.tile-window[data-type-id="mock-external:mock-panel"]');
+        assert.ok(docsTile && extTile);
+
+        const titleSpanBefore = documentObject.querySelector("#tile-active-window-pill .tile-active-window-title");
+        assert.ok(titleSpanBefore);
+
+        docsTile.dispatchEvent({ bubbles: true, button: 0, clientX: 120, clientY: 120, type: "pointerdown" });
+        await flushMicrotasks();
+        const titleSpanAfter = documentObject.querySelector("#tile-active-window-pill .tile-active-window-title");
+        assert.equal(titleSpanAfter === titleSpanBefore, true, "tiled focus fast path must update active title span in place");
+        assert.equal(docsTile.dataset.focused, "true");
+        assert.equal(extTile.dataset.focused, "false");
     } finally {
         app.dispose();
     }

@@ -17,6 +17,7 @@ use stratomicon_ruleset::CompiledRegistry;
 use crate::error::CoreError;
 use crate::fs_util::{is_symlink_or_reparse_point, remove_file_if_exists};
 use crate::index_health::INDEX_RECOVERY_LEDGER_FILE_NAME;
+use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
 use crate::nom::IndexStats;
 use crate::runtime::INTERNAL_METADATA_DIRECTORY;
 
@@ -109,6 +110,7 @@ pub struct PreparedIndexRebuild {
     content_revision: u64,
     database_path: PathBuf,
     exclusions: Arc<PathExclusionSet>,
+    log_queue: Option<DeferredLogQueue>,
     rebuild_id: Option<u64>,
     root_directory: PathBuf,
     rulesets: Arc<CompiledRegistry>,
@@ -124,6 +126,10 @@ impl PreparedIndexRebuild {
     /// Returns [`CoreError`] when scanning, parsing, building, or finalizing the staging database fails,
     /// removing any temporary staging files before returning.
     pub fn build_staging(self) -> Result<BuiltIndexRebuild, CoreError> {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         let state_dir = self
             .staging_path
             .parent()
@@ -135,6 +141,7 @@ impl PreparedIndexRebuild {
             &self.root_directory,
             self.rulesets.as_ref(),
             self.exclusions.as_ref(),
+            self.log_queue.as_ref(),
         ) {
             Ok(stats) => stats,
             Err(error) => {
@@ -146,6 +153,26 @@ impl PreparedIndexRebuild {
         if let Err(error) = staging_index.finalize_for_rename() {
             cleanup_sqlite_files(&self.staging_path);
             return Err(error);
+        }
+        if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+            let entity_count = stats.entity_count;
+            let block_count = stats.block_count;
+            let link_count = stats.link_count;
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "index.rebuild.staging",
+                    None,
+                    |fields| {
+                        fields.insert("block_count".to_owned(), block_count.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("entity_count".to_owned(), entity_count.to_string());
+                        fields.insert("link_count".to_owned(), link_count.to_string());
+                    },
+                );
+            });
         }
         Ok(BuiltIndexRebuild {
             committed: false,
@@ -195,12 +222,20 @@ impl PreparedIndexRebuild {
             content_revision,
             database_path,
             exclusions,
+            log_queue: None,
             rebuild_id,
             root_directory,
             rulesets,
             staging_path,
             vault_epoch,
         }
+    }
+
+    /// Attaches an optional deferred diagnostic log queue for off-lock rebuild tracing and warnings.
+    #[must_use]
+    pub(crate) fn with_log_queue(mut self, log_queue: Option<DeferredLogQueue>) -> Self {
+        self.log_queue = log_queue;
+        self
     }
 }
 

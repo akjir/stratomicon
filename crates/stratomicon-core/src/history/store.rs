@@ -34,6 +34,7 @@ use crate::fs_util::{
     read_regular_file_bounded_bytes, remove_file_if_exists, write_bytes_atomically_no_sync,
     FileStatSignature,
 };
+use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
 use crate::revision::{Revision, CONTENT_REVISION_PREFIX};
 use crate::runtime::HISTORY_SUBDIRECTORY;
 
@@ -93,6 +94,7 @@ pub(crate) struct HistoryStore {
     blobs_dir: PathBuf,
     cache: Mutex<Option<ManifestCache>>,
     history_dir: PathBuf,
+    log_queue: Option<DeferredLogQueue>,
     manifest_path: PathBuf,
     state_dir: PathBuf,
 }
@@ -110,9 +112,22 @@ impl HistoryStore {
             blobs_dir,
             cache: Mutex::new(None),
             history_dir,
+            log_queue: None,
             manifest_path,
             state_dir: state_dir.to_path_buf(),
         }
+    }
+
+    /// Attaches an optional deferred diagnostic log queue for `Trace` performance spans.
+    #[must_use]
+    pub(crate) fn with_log_queue(mut self, log_queue: Option<DeferredLogQueue>) -> Self {
+        self.log_queue = log_queue;
+        self
+    }
+
+    /// Releases the in-memory cached manifest to reclaim RAM without affecting on-disk snapshots.
+    pub(crate) fn trim_memory(&mut self) {
+        self.invalidate_cache();
     }
 
     /// Reads one historical snapshot by `entry_id`, verifying its on-disk SHA-256 integrity.
@@ -138,6 +153,10 @@ impl HistoryStore {
         entry_id: &str,
         exclusions: &PathExclusionSet,
     ) -> Result<HistorySnapshot, CoreError> {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         let validated_id = validate_history_entry_id(entry_id)?;
         let (entries, _) = self.load_manifest()?;
         let entry = entries
@@ -159,6 +178,22 @@ impl HistoryStore {
         let actual_revision = Revision::from_bytes(&bytes);
         if actual_revision.as_str() != entry.previous_revision {
             return Err(CoreError::HistorySnapshotCorrupt);
+        }
+        if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+            let byte_count = bytes.len();
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Core,
+                    "history.get_snapshot",
+                    None,
+                    |fields| {
+                        fields.insert("bytes".to_owned(), byte_count.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                    },
+                );
+            });
         }
         Ok(HistorySnapshot { bytes, entry })
     }
@@ -334,6 +369,10 @@ impl HistoryStore {
         now: NomUtcTimestamp,
         max_manifest_bytes: usize,
     ) -> Result<Option<HistoryEntryMeta>, CoreError> {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         if !policy.enabled || policy.is_path_excluded(&input.path) {
             return Ok(None);
         }
@@ -392,7 +431,26 @@ impl HistoryStore {
         if evicted_count > 0 {
             let _ = self.prune_orphan_blobs(&entries)?;
         }
+        let surviving_count = entries.len();
         self.update_cache_from_disk_stat(entries, next_sequence);
+        if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Core,
+                    "history.capture",
+                    None,
+                    |fields| {
+                        fields.insert("bytes".to_owned(), byte_size.to_string());
+                        fields.insert("captured".to_owned(), entry_survived.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("entries".to_owned(), surviving_count.to_string());
+                        fields.insert("evicted".to_owned(), evicted_count.to_string());
+                    },
+                );
+            });
+        }
         Ok(if entry_survived { Some(entry) } else { None })
     }
 
@@ -428,6 +486,10 @@ impl HistoryStore {
     /// Loads and validates `manifest.json`, reusing the in-memory cache when ancestors remain
     /// non-symlinked and the on-disk regular file stat/inode signature matches.
     fn load_manifest(&self) -> Result<(Vec<HistoryEntryMeta>, u64), CoreError> {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         self.ensure_ancestors_not_symlinked(false)?;
         let Some(current_sig) = self.stat_regular_manifest_signature()? else {
             self.invalidate_cache();
@@ -437,11 +499,49 @@ impl HistoryStore {
             let guard = lock_unpoisoned(&self.cache);
             if let Some(cached) = guard.as_ref() {
                 if cached.signature == current_sig {
-                    return Ok((cached.entries.clone(), cached.next_sequence));
+                    let result = (cached.entries.clone(), cached.next_sequence);
+                    drop(guard);
+                    if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+                        let count = result.0.len();
+                        span.finish_with(|duration_us, duration_ms| {
+                            queue.record_lazy(
+                                LogLevel::Trace,
+                                LogSubsystem::Core,
+                                "history.load_manifest",
+                                None,
+                                |fields| {
+                                    fields.insert("cache_hit".to_owned(), "true".to_owned());
+                                    fields.insert("duration_ms".to_owned(), duration_ms);
+                                    fields
+                                        .insert("duration_us".to_owned(), duration_us.to_string());
+                                    fields.insert("entries".to_owned(), count.to_string());
+                                },
+                            );
+                        });
+                    }
+                    return Ok(result);
                 }
             }
         }
-        self.reload_manifest_from_disk(current_sig)
+        let loaded = self.reload_manifest_from_disk(current_sig)?;
+        if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+            let count = loaded.0.len();
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Core,
+                    "history.load_manifest",
+                    None,
+                    |fields| {
+                        fields.insert("cache_hit".to_owned(), "false".to_owned());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("entries".to_owned(), count.to_string());
+                    },
+                );
+            });
+        }
+        Ok(loaded)
     }
 
     /// Loads `manifest.json` for a mutating operation, moving cached `entries` directly out of
@@ -2145,6 +2245,43 @@ mod tests {
             lock_unpoisoned(&store.cache).is_none(),
             "corrupt manifest reload must invalidate cache"
         );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn trim_memory_clears_cached_manifest_without_removing_on_disk_snapshots() {
+        let directory = unique_temp_dir("trim-memory");
+        let mut store = HistoryStore::new(&directory);
+        let policy = HistoryRetentionPolicy::default();
+        let timestamp = "2026-12-30T12:00:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("timestamp");
+
+        let recorded = store
+            .record_snapshot_at(
+                make_input("trim.nom", Some("ent0000099"), b"snap-trim"),
+                &policy,
+                timestamp,
+            )
+            .expect("record snapshot")
+            .expect("captured snapshot");
+        assert!(
+            lock_unpoisoned(&store.cache).is_some(),
+            "cache must be populated before trim_memory"
+        );
+
+        store.trim_memory();
+        assert!(
+            lock_unpoisoned(&store.cache).is_none(),
+            "trim_memory must clear in-memory cached manifest"
+        );
+
+        let (entries, total, _) = store
+            .list_entries(None, None, None, 10)
+            .expect("list entries after trim_memory");
+        assert_eq!(total, 1);
+        assert_eq!(entries[0].entry_id, recorded.entry_id);
 
         let _ = fs::remove_dir_all(&directory);
     }

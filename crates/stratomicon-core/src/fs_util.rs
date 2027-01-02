@@ -6,6 +6,7 @@
 
 use std::fs::{self, File, FileType, Metadata, OpenOptions};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
@@ -13,6 +14,7 @@ use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -952,24 +954,28 @@ where
     }
 }
 
-/// Executes `work` on a 4-thread capped `rayon` pool on Android to bound mobile RSS and CPU spikes.
-#[cfg(target_os = "android")]
+/// Executes `work` on a capped `rayon` pool (`4` threads on Android, `2..=4` threads on desktop)
+/// so parallel vault scans and indexing saturate `SQLite` without spawning dozens of idle worker
+/// threads and per-thread allocator arenas on high-core hosts.
 pub(crate) fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    use std::sync::OnceLock;
-
-    static ANDROID_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    let pool =
-        ANDROID_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok());
+    static BOUNDED_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = BOUNDED_POOL.get_or_init(|| {
+        let worker_threads = if cfg!(target_os = "android") {
+            4
+        } else {
+            thread::available_parallelism()
+                .map_or(4, NonZeroUsize::get)
+                .clamp(2, 4)
+        };
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_threads)
+            .build()
+            .ok()
+    });
     match pool {
         Some(bounded) => bounded.install(work),
         None => work(),
     }
-}
-
-/// Executes `work` on `rayon`'s global work-stealing thread pool on desktop platforms.
-#[cfg(not(target_os = "android"))]
-pub(crate) fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    work()
 }
 
 /// Compares two path segments case-insensitively without heap allocation, handling full Unicode

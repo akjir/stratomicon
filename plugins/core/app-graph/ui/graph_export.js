@@ -265,20 +265,34 @@ export function buildGraphExportFileName(extension, now = new Date()) {
  * @param {{
  *   canvasElement: HTMLCanvasElement,
  *   documentObject: Document,
+ *   edgeCount?: number,
  *   globalObject: StratomiconGlobalObject & Record<string, any>,
  *   log?: Readonly<PluginLogApi> | null,
+ *   nodeCount?: number,
+ *   onRegisterCleanup?: (cleanup: () => void) => void,
  *   palette: Readonly<GraphThemePalette>,
  *   shell: Readonly<ShellPluginApi>,
  * }} options PNG export dependencies.
  * @returns {Promise<boolean>}
  */
 export async function exportGraphAsPng(options) {
-    const { canvasElement, documentObject, globalObject, log = null, palette, shell } = options;
+    const {
+        canvasElement,
+        documentObject,
+        edgeCount = 0,
+        globalObject,
+        log = null,
+        nodeCount = 0,
+        onRegisterCleanup = null,
+        palette,
+        shell,
+    } = options;
     if (!canvasElement || canvasElement.width <= 0 || canvasElement.height <= 0) {
         shell.notify("No graph content to export.", "info");
         return false;
     }
 
+    const startedAtMs = readExportMonotonicMs(globalObject);
     const fileName = buildGraphExportFileName("png");
     const urlApi = globalObject?.URL;
     const exportCanvas = buildCompositePngCanvas(canvasElement, documentObject, palette);
@@ -300,8 +314,15 @@ export async function exportGraphAsPng(options) {
                 }
             });
             if (blob) {
-                const downloaded = triggerBlobDownload(documentObject, globalObject, blob, fileName);
+                const downloaded = triggerBlobDownload(
+                    documentObject,
+                    globalObject,
+                    blob,
+                    fileName,
+                    onRegisterCleanup
+                );
                 if (downloaded) {
+                    emitExportTrace(log, "png", startedAtMs, globalObject, nodeCount, edgeCount);
                     shell.notify(`Exported ${fileName}.`, "success");
                     return true;
                 }
@@ -315,10 +336,8 @@ export async function exportGraphAsPng(options) {
             try {
                 const dataUrl = exportCanvas.toDataURL("image/png");
                 if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/png")) {
-                    const anchor = documentObject.createElement("a");
-                    anchor.href = dataUrl;
-                    anchor.download = fileName;
-                    anchor.click?.();
+                    triggerAnchorClick(documentObject, dataUrl, fileName);
+                    emitExportTrace(log, "png", startedAtMs, globalObject, nodeCount, edgeCount);
                     shell.notify(`Exported ${fileName}.`, "success");
                     return true;
                 }
@@ -351,6 +370,7 @@ export async function exportGraphAsPng(options) {
  *   includeBackground?: boolean,
  *   layout: GraphLayoutState,
  *   log?: Readonly<PluginLogApi> | null,
+ *   onRegisterCleanup?: (cleanup: () => void) => void,
  *   palette: Readonly<GraphThemePalette>,
  *   shell: Readonly<ShellPluginApi>,
  *   showArrows: boolean,
@@ -361,12 +381,21 @@ export async function exportGraphAsPng(options) {
  * @returns {Promise<boolean>}
  */
 export async function exportGraphAsSvg(options) {
-    const { documentObject, globalObject, log = null, shell } = options;
+    const {
+        documentObject,
+        globalObject,
+        log = null,
+        onRegisterCleanup = null,
+        shell,
+    } = options;
     if (!options.viewModel || options.viewModel.nodes.length === 0) {
         shell.notify("No graph content to export.", "info");
         return false;
     }
 
+    const startedAtMs = readExportMonotonicMs(globalObject);
+    const nodeCount = options.viewModel.nodes.length;
+    const edgeCount = options.viewModel.edges.length;
     const svgText = buildGraphSvgString(options);
     const fileName = buildGraphExportFileName("svg");
     const BlobCtor = globalObject?.Blob;
@@ -375,7 +404,16 @@ export async function exportGraphAsSvg(options) {
     if (typeof BlobCtor === "function") {
         try {
             const blob = new BlobCtor([svgText], { type: "image/svg+xml;charset=utf-8" });
-            if (triggerBlobDownload(documentObject, globalObject, blob, fileName)) {
+            if (
+                triggerBlobDownload(
+                    documentObject,
+                    globalObject,
+                    blob,
+                    fileName,
+                    onRegisterCleanup
+                )
+            ) {
+                emitExportTrace(log, "svg", startedAtMs, globalObject, nodeCount, edgeCount);
                 shell.notify(`Exported ${fileName}.`, "success");
                 return true;
             }
@@ -389,6 +427,7 @@ export async function exportGraphAsSvg(options) {
         try {
             const copied = await shell.copyText(svgText);
             if (copied) {
+                emitExportTrace(log, "svg", startedAtMs, globalObject, nodeCount, edgeCount);
                 shell.notify("Copied graph SVG to clipboard.", "info");
                 return true;
             }
@@ -482,7 +521,71 @@ function sanitizeSvgFontFamily(rawFont) {
     return cleaned.length > 0 ? cleaned.slice(0, 128) : "sans-serif";
 }
 
-function triggerBlobDownload(documentObject, globalObject, blob, fileName) {
+function emitExportTrace(log, format, startedAtMs, globalObject, nodeCount, edgeCount) {
+    const trace = log?.trace;
+    if (typeof trace !== "function") {
+        return;
+    }
+    try {
+        void Promise.resolve(
+            trace.call(
+                log,
+                "graph.export",
+                {
+                    duration_ms: Math.max(0, Math.round(readExportMonotonicMs(globalObject) - startedAtMs)),
+                    edge_count: edgeCount,
+                    format,
+                    node_count: nodeCount,
+                },
+                null
+            )
+        ).catch(() => {});
+    } catch {
+        // Isolate trace logging errors from export flow.
+    }
+}
+
+function readExportMonotonicMs(globalObject) {
+    const perfNow = globalObject?.performance?.now;
+    if (typeof perfNow === "function") {
+        return perfNow.call(globalObject.performance);
+    }
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
+}
+
+function triggerAnchorClick(documentObject, href, fileName) {
+    const anchor = documentObject.createElement("a");
+    anchor.href = href;
+    anchor.download = fileName;
+    const body = documentObject.body ?? null;
+    if (body && typeof body.appendChild === "function") {
+        body.appendChild(anchor);
+    }
+    try {
+        anchor.click?.();
+    } finally {
+        if (typeof anchor.remove === "function") {
+            anchor.remove();
+        } else if (body && typeof body.removeChild === "function") {
+            try {
+                body.removeChild(anchor);
+            } catch {
+                // Anchor was not attached to body.
+            }
+        }
+    }
+}
+
+function triggerBlobDownload(
+    documentObject,
+    globalObject,
+    blob,
+    fileName,
+    onRegisterCleanup = null
+) {
     const urlApi = globalObject?.URL;
     if (
         typeof urlApi?.createObjectURL !== "function" ||
@@ -492,25 +595,57 @@ function triggerBlobDownload(documentObject, globalObject, blob, fileName) {
     }
     try {
         const blobUrl = urlApi.createObjectURL(blob);
-        const anchor = documentObject.createElement("a");
-        anchor.href = blobUrl;
-        anchor.download = fileName;
-        anchor.click?.();
+        triggerAnchorClick(documentObject, blobUrl, fileName);
+        let revoked = false;
+        /** @type {unknown} */
+        let timerId = null;
         const revokeBlobUrl = () => {
+            if (revoked) {
+                return;
+            }
+            revoked = true;
+            timerId = null;
             try {
                 urlApi.revokeObjectURL(blobUrl);
             } catch {
                 // Ignore already-revoked URLs or torn-down globals.
             }
         };
-        if (typeof globalObject?.setTimeout === "function") {
-            globalObject.setTimeout(revokeBlobUrl, BLOB_REVOKE_DELAY_MS);
-        } else if (typeof setTimeout === "function") {
-            const timerId = /** @type {{ unref?: () => void } | number} */ (
-                /** @type {unknown} */ (setTimeout(revokeBlobUrl, BLOB_REVOKE_DELAY_MS))
-            );
-            if (typeof timerId === "object" && timerId !== null && typeof timerId.unref === "function") {
-                timerId.unref();
+        const scheduleHost =
+            typeof globalObject?.setTimeout === "function"
+                ? globalObject
+                : typeof setTimeout === "function"
+                  ? globalThis
+                  : null;
+        const clearHost =
+            typeof globalObject?.clearTimeout === "function"
+                ? globalObject
+                : typeof clearTimeout === "function"
+                  ? globalThis
+                  : null;
+        if (scheduleHost !== null) {
+            timerId = scheduleHost.setTimeout(revokeBlobUrl, BLOB_REVOKE_DELAY_MS);
+            if (
+                scheduleHost === globalThis &&
+                typeof timerId === "object" &&
+                timerId !== null &&
+                typeof (/** @type {{ unref?: () => void }} */ (timerId)).unref === "function"
+            ) {
+                /** @type {{ unref: () => void }} */ (timerId).unref();
+            }
+            if (typeof onRegisterCleanup === "function") {
+                onRegisterCleanup(() => {
+                    if (timerId !== null) {
+                        const activeId = timerId;
+                        timerId = null;
+                        try {
+                            clearHost?.clearTimeout?.(/** @type {any} */ (activeId));
+                        } catch {
+                            // Ignore timer host mismatch on disposal.
+                        }
+                    }
+                    revokeBlobUrl();
+                });
             }
         } else {
             revokeBlobUrl();

@@ -363,6 +363,28 @@
                     >Appearance</button>
                     <button
                         class="settings-nav-item"
+                        id="settings-tab-vault-storage"
+                        type="button"
+                        role="tab"
+                        tabindex="-1"
+                        aria-controls="settings-pane-vault-storage"
+                        data-settings-tab="vault_storage"
+                        aria-selected="false"
+                        data-i18n="settings.tab.vault_storage"
+                    >Vault & storage</button>
+                    <button
+                        class="settings-nav-item"
+                        id="settings-tab-file-handling"
+                        type="button"
+                        role="tab"
+                        tabindex="-1"
+                        aria-controls="settings-pane-file-handling"
+                        data-settings-tab="file_handling"
+                        aria-selected="false"
+                        data-i18n="settings.tab.fileHandling"
+                    >Files & links</button>
+                    <button
+                        class="settings-nav-item"
                         id="settings-tab-context-menu"
                         type="button"
                         role="tab"
@@ -374,15 +396,15 @@
                     >Context menu</button>
                     <button
                         class="settings-nav-item"
-                        id="settings-tab-file-handling"
+                        id="settings-tab-actions"
                         type="button"
                         role="tab"
                         tabindex="-1"
-                        aria-controls="settings-pane-file-handling"
-                        data-settings-tab="file_handling"
+                        aria-controls="settings-pane-actions"
+                        data-settings-tab="actions"
                         aria-selected="false"
-                        data-i18n="settings.tab.fileHandling"
-                    >File handling</button>
+                        data-i18n="settings.tab.actions"
+                    >Actions</button>
                     <button
                         class="settings-nav-item"
                         id="settings-tab-server"
@@ -405,6 +427,11 @@
                         aria-selected="false"
                         data-i18n="settings.tab.plugins"
                     >Plugins</button>
+                </div>
+
+                <div class="settings-nav-plugin-section" id="settings-core-plugins-nav-section" hidden>
+                    <div class="settings-nav-heading settings-nav-subheading" data-i18n="settings.nav.core_plugins">Core plugins</div>
+                    <div class="settings-plugin-nav-list" id="settings-core-plugins-nav-list"></div>
                 </div>
 
                 <div class="settings-nav-plugin-section" id="settings-plugin-nav-section" hidden>
@@ -451,6 +478,20 @@
                             </select>
                         </div>
 
+                        <div class="settings-row" id="settings-window-frame-row">
+                            <div class="settings-row-info">
+                                <div class="settings-label-row">
+                                    <label class="settings-label" for="settings-window-frame-select" data-i18n="settings.appearance.windowFrame">Desktop window frame</label>
+                                    <span class="settings-scope-badge" data-settings-scope-badge="device" data-i18n="settings.scope.device">This device</span>
+                                </div>
+                                <p class="muted-note" data-i18n="settings.appearance.windowFrameDesc">Use custom frameless top bar with integrated controls or native OS frame (saved in device settings).</p>
+                            </div>
+                            <select id="settings-window-frame-select" class="select-input settings-select" aria-label="Desktop window frame" data-i18n-aria-label="settings.appearance.windowFrame">
+                                <option value="custom" data-i18n="settings.appearance.windowFrameCustom">Custom titlebar</option>
+                                <option value="native" data-i18n="settings.appearance.windowFrameNative">Native OS frame</option>
+                            </select>
+                        </div>
+
                         <div class="settings-row" id="settings-window-header-mode-row">
                             <div class="settings-row-info">
                                 <div class="settings-label-row">
@@ -473,72 +514,79 @@
                                 </div>
                                 <p class="muted-note" data-i18n="settings.appearance.windowHoverFocusDesc">Automatically focus tiled windows when moving the mouse pointer over them on desktop (ignored in maximum mode and on touch devices).</p>
                             </div>
-                            <label class="settings-checkbox-toggle" for="settings-window-hover-focus-checkbox">
-                                <input
-                                    id="settings-window-hover-focus-checkbox"
-                                    type="checkbox"
-                                >
-                                <span data-i18n="settings.appearance.enabled">Enabled</span>
-                            </label>
-                        </div>
-
-                        <div class="settings-row" id="settings-window-frame-row">
-                            <div class="settings-row-info">
-                                <div class="settings-label-row">
-                                    <label class="settings-label" for="settings-window-frame-select" data-i18n="settings.appearance.windowFrame">Desktop window frame</label>
-                                    <span class="settings-scope-badge" data-settings-scope-badge="device" data-i18n="settings.scope.device">This device</span>
-                                </div>
-                                <p class="muted-note" data-i18n="settings.appearance.windowFrameDesc">Use custom frameless top bar with integrated controls or native OS frame (saved in device settings).</p>
-                            </div>
-                            <select id="settings-window-frame-select" class="select-input settings-select" aria-label="Desktop window frame" data-i18n-aria-label="settings.appearance.windowFrame">
-                                <option value="custom" data-i18n="settings.appearance.windowFrameCustom">Custom titlebar</option>
-                                <option value="native" data-i18n="settings.appearance.windowFrameNative">Native OS frame</option>
-                            </select>
-                        </div>
-
-                        <div class="settings-row" id="settings-restore-workspace-state-row">
-                            <div class="settings-row-info">
-                                <div class="settings-label-row">
-                                    <label class="settings-label" for="settings-restore-workspace-state-checkbox" data-i18n="settings.appearance.restoreWorkspaceState">Restore workspace state</label>
-                                    <span class="settings-scope-badge" data-settings-scope-badge="vault_local" data-i18n="settings.scope.vaultLocal">This vault (local)</span>
-                                </div>
-                                <p class="muted-note" data-i18n="settings.appearance.restoreWorkspaceStateDesc">Reopen workspaces, tiled windows, per-window drawers, and plugin state for the active vault on launch. Disabling clears saved state for this vault.</p>
-                            </div>
-                            <label class="settings-checkbox-toggle" for="settings-restore-workspace-state-checkbox">
-                                <input
-                                    id="settings-restore-workspace-state-checkbox"
-                                    type="checkbox"
-                                    checked
-                                >
-                                <span data-i18n="settings.appearance.enabled">Enabled</span>
-                            </label>
-                        </div>
-
-                        <div class="settings-row" id="settings-reset-workspace-state-row">
-                            <div class="settings-row-info">
-                                <span class="settings-label" data-i18n="settings.appearance.resetWorkspaceState">Reset saved workspace state</span>
-                                <p class="muted-note" data-i18n="settings.appearance.resetWorkspaceStateDesc">Delete saved workspaces, tiled layouts, and plugin UI state for the active vault without changing vault files.</p>
-                            </div>
                             <button
-                                class="btn btn-xs"
-                                id="settings-reset-workspace-state-button"
+                                id="settings-window-hover-focus-checkbox"
                                 type="button"
-                                data-i18n="settings.appearance.resetWorkspaceStateAction"
-                            >Reset saved state</button>
+                                role="switch"
+                                aria-checked="false"
+                                class="skit-toggle"
+                                aria-label="Focus window on hover"
+                                data-i18n-aria-label="settings.appearance.windowHoverFocus"
+                            ><span class="skit-toggle-thumb" aria-hidden="true"></span></button>
                         </div>
+                    </div>
 
-                        <div class="settings-row" id="settings-rebuild-index-row">
-                            <div class="settings-row-info">
-                                <span class="settings-label" data-i18n="settings.appearance.rebuildIndex">Rebuild SQLite index</span>
-                                <p class="muted-note" data-i18n="settings.appearance.rebuildIndexDesc">Rebuild the disposable local SQLite cache from all .nom files in the active vault.</p>
+                    <div class="settings-pane" id="settings-pane-vault-storage" role="tabpanel" aria-labelledby="settings-tab-vault-storage" hidden>
+                        <section class="settings-group-section" data-section="workspace-session">
+                            <h3 class="settings-group-heading">Workspace session</h3>
+                            <div class="settings-group-card">
+                                <div class="settings-row settings-card-row" id="settings-restore-workspace-state-row">
+                                    <div class="settings-row-info">
+                                        <div class="settings-label-row">
+                                            <label class="settings-label" for="settings-restore-workspace-state-checkbox" data-i18n="settings.appearance.restoreWorkspaceState">Restore workspace state</label>
+                                            <span class="settings-scope-badge" data-settings-scope-badge="vault_local" data-i18n="settings.scope.vaultLocal">This vault (local)</span>
+                                        </div>
+                                        <p class="muted-note" data-i18n="settings.appearance.restoreWorkspaceStateDesc">Reopen workspaces, tiled windows, per-window drawers, and plugin state for the active vault on launch. Disabling clears saved state for this vault.</p>
+                                    </div>
+                                    <button
+                                        id="settings-restore-workspace-state-checkbox"
+                                        type="button"
+                                        role="switch"
+                                        aria-checked="true"
+                                        class="skit-toggle"
+                                        aria-label="Restore workspace state"
+                                        data-i18n-aria-label="settings.appearance.restoreWorkspaceState"
+                                    ><span class="skit-toggle-thumb" aria-hidden="true"></span></button>
+                                </div>
+
+                                <div class="settings-row settings-card-row" id="settings-reset-workspace-state-row">
+                                    <div class="settings-row-info">
+                                        <span class="settings-label" data-i18n="settings.appearance.resetWorkspaceState">Reset saved workspace state</span>
+                                        <p class="muted-note" data-i18n="settings.appearance.resetWorkspaceStateDesc">Delete saved workspaces, tiled layouts, and plugin UI state for the active vault without changing vault files.</p>
+                                    </div>
+                                    <button
+                                        class="btn btn-xs"
+                                        id="settings-reset-workspace-state-button"
+                                        type="button"
+                                        data-i18n="settings.appearance.resetWorkspaceStateAction"
+                                    >Reset saved state</button>
+                                </div>
                             </div>
-                            <button
-                                class="btn btn-xs"
-                                id="settings-rebuild-index-button"
-                                type="button"
-                                data-i18n="settings.appearance.rebuildIndexAction"
-                            >Rebuild index</button>
-                        </div>
+                        </section>
+
+                        <section class="settings-group-section" data-section="index-and-sync">
+                            <h3 class="settings-group-heading">Index & vault sync with disk</h3>
+                            <div class="settings-group-card">
+                                <div class="settings-row settings-card-row" id="settings-rebuild-index-row">
+                                    <div class="settings-row-info">
+                                        <span class="settings-label" data-i18n="settings.appearance.rebuildIndex">Rebuild SQLite index</span>
+                                        <p class="muted-note" data-i18n="settings.appearance.rebuildIndexDesc">Rebuild the disposable local SQLite cache from all .nom files in the active vault.</p>
+                                    </div>
+                                    <button
+                                        class="btn btn-xs"
+                                        id="settings-rebuild-index-button"
+                                        type="button"
+                                        data-i18n="settings.appearance.rebuildIndexAction"
+                                    >Rebuild index</button>
+                                </div>
+                            </div>
+                        </section>
+
+                        <div class="vault-storage-settings-scroll" id="vault-storage-settings-container"></div>
+                    </div>
+
+                    <div class="settings-pane" id="settings-pane-file-handling" role="tabpanel" aria-labelledby="settings-tab-file-handling" hidden>
+                        <div class="file-handling-list-scroll" id="file-handling-list-container"></div>
                     </div>
 
                     <div class="settings-pane" id="settings-pane-context-menu" role="tabpanel" aria-labelledby="settings-tab-context-menu" hidden>
@@ -583,21 +631,22 @@
                                 </div>
                                 <p class="muted-note" data-i18n="settings.appearance.radialMarkingModeDesc">Hold and drag through wedges and nested submenus in a single gesture stroke; quick clicks stay in point-and-click mode.</p>
                             </div>
-                            <label class="settings-checkbox-toggle" for="settings-radial-marking-mode-checkbox">
-                                <input
-                                    id="settings-radial-marking-mode-checkbox"
-                                    type="checkbox"
-                                    checked
-                                >
-                                <span data-i18n="settings.appearance.enabled">Enabled</span>
-                            </label>
+                            <button
+                                id="settings-radial-marking-mode-checkbox"
+                                type="button"
+                                role="switch"
+                                aria-checked="true"
+                                class="skit-toggle"
+                                aria-label="Radial marking mode"
+                                data-i18n-aria-label="settings.appearance.radialMarkingMode"
+                            ><span class="skit-toggle-thumb" aria-hidden="true"></span></button>
                         </div>
 
                         <div id="settings-radial-menu-editor-root"></div>
                     </div>
 
-                    <div class="settings-pane" id="settings-pane-file-handling" role="tabpanel" aria-labelledby="settings-tab-file-handling" hidden>
-                        <div class="file-handling-list-scroll" id="file-handling-list-container"></div>
+                    <div class="settings-pane" id="settings-pane-actions" role="tabpanel" aria-labelledby="settings-tab-actions" hidden>
+                        <div class="actions-overview-container" id="actions-overview-container"></div>
                     </div>
 
                     <div class="settings-pane" id="settings-pane-server" role="tabpanel" aria-labelledby="settings-tab-server" hidden>
@@ -613,11 +662,24 @@
                                     <button class="btn btn-primary btn-xs" id="server-toggle-button" type="button">Start server</button>
                                 </div>
                             </div>
-                            <div class="server-controls-row">
-                                <label class="server-checkbox-label" for="server-autostart-checkbox">
-                                    <input id="server-autostart-checkbox" type="checkbox">
-                                    <span data-i18n="settings.server.autoStart">Start automatically on launch</span>
-                                </label>
+                            <div class="settings-row">
+                                <div class="settings-row-info">
+                                    <label class="settings-label" for="server-autostart-checkbox" data-i18n="settings.server.autoStart">Start automatically on launch</label>
+                                </div>
+                                <button
+                                    id="server-autostart-checkbox"
+                                    type="button"
+                                    role="switch"
+                                    aria-checked="false"
+                                    class="skit-toggle"
+                                    aria-label="Start automatically on launch"
+                                    data-i18n-aria-label="settings.server.autoStart"
+                                ><span class="skit-toggle-thumb" aria-hidden="true"></span></button>
+                            </div>
+                            <div class="settings-row server-controls-row">
+                                <div class="settings-row-info">
+                                    <label class="settings-label" for="server-bind-input" data-i18n="settings.server.bindAddressAria">Server bind address</label>
+                                </div>
                                 <form class="server-bind-form" id="server-bind-form">
                                     <input
                                         id="server-bind-input"
@@ -630,11 +692,19 @@
                                     <button class="btn btn-xs" type="submit" data-i18n="settings.server.saveBind">Save bind</button>
                                 </form>
                             </div>
-                            <div class="server-controls-row" id="server-remote-vault-switch-row" hidden>
-                                <label class="server-checkbox-label" for="server-remote-vault-switch-checkbox">
-                                    <input id="server-remote-vault-switch-checkbox" type="checkbox">
-                                    <span data-i18n="settings.server.allowRemoteVaultSwitch">Allow remote vault switching via HTTP and MCP</span>
-                                </label>
+                            <div class="settings-row" id="server-remote-vault-switch-row" hidden>
+                                <div class="settings-row-info">
+                                    <label class="settings-label" for="server-remote-vault-switch-checkbox" data-i18n="settings.server.allowRemoteVaultSwitch">Allow remote vault switching via HTTP and MCP</label>
+                                </div>
+                                <button
+                                    id="server-remote-vault-switch-checkbox"
+                                    type="button"
+                                    role="switch"
+                                    aria-checked="false"
+                                    class="skit-toggle"
+                                    aria-label="Allow remote vault switching via HTTP and MCP"
+                                    data-i18n-aria-label="settings.server.allowRemoteVaultSwitch"
+                                ><span class="skit-toggle-thumb" aria-hidden="true"></span></button>
                             </div>
                             <span class="muted-note server-mcp-url" id="server-mcp-url-label" hidden></span>
                         </div>

@@ -5,7 +5,7 @@ Load when editing `Cargo.toml`, `.cargo/config.toml`, `ci.yml`, `stratomicon-app
 ## 1. Cargo Profiles, SQLite, WASM, and `frontendDist`
 - **Dev overrides:** Never set `[profile.dev.build-override] opt-level > 0` (`test_check_rules.py` guards cold CI). Keep `stratomicon-library`, `stratomicon-ruleset`, compression, WASM, and SQLite crates at `opt-level = 2` in `[profile.dev.package.*]`.
 - **Release vs dist:** Keep `[profile.release]` thin-LTO (`lto = "thin"`, `opt-level = "s"`, `panic = "abort"`, `strip = "symbols"`, `opt-level = 3` for `core`/`library`/`ruleset`) and `[profile.dist]` fat-LTO (`lto = "fat"`, `codegen-units = 1`).
-- **Desktop targets:** Pass `--bin stratomicon` and `--bin stratomicon-server` for desktop release/dist builds (`install-linux.sh`, `stratomicon.code-workspace`) so Cargo skips LTO-linking the mobile `cdylib`.
+- **Desktop targets:** Pass `--bin stratomicon` and `--bin stratomicon-server` for desktop release/dist builds (`build-linux.sh`, `stratomicon.code-workspace`) so Cargo skips LTO-linking the mobile `cdylib`.
 - **SQLite & isolated `-wasm` dir:** Keep `.cargo/config.toml` `LIBSQLITE3_FLAGS` with `FTS5`; keep `rusqlite` without the `cache` feature (no `prepare_cached`/`CachedStatement`, which pulls external `hashlink`). Keep `WASM_TARGET_DIR="${STRATOMICON_WASM_TARGET_DIR:-${CARGO_TARGET_DIR:+${CARGO_TARGET_DIR%/}-wasm}}"` (fallback `build/wasm`) in `verify.sh`/`build-plugin-wasm.sh`; `app-pdf/wasm` at `opt-level = "z"`.
 - **`frontendDist` & bundling:** Keep `.d.ts` in `types/frontend/` and strict config at root `jsconfig.strict.json` (never under `frontend/`). Keep `plugins/core/*/README.md` in `build.rs`, `Compression::best()` for `"release"`/`"dist"`, and `trash` `jiff` feature (Linux `DeletionDate`).
 

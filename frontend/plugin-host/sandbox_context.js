@@ -43,9 +43,11 @@
  *     activeWindowId: string | null,
  *     activeWorkspaceId: number,
  *     disposed: boolean,
+ *     getMediaPoolDiagnostics?: (() => { mediaBlobUrls: number, mediaPoolCount: number }) | null,
  *     getThumbnailDiagnostics?: (() => { thumbnailBlobUrls: number, thumbnailPoolEntries: number }) | null,
  *     stateDirty: boolean,
  *     stateSaveTimerId: any,
+ *     trimMediaPoolsMemory?: (() => void) | null,
  *     trimThumbnailsMemory?: (() => void) | null,
  *   },
  *   runtimeModules: {
@@ -292,6 +294,36 @@ export function createSandboxPluginContext(runtimeDeps) {
         watch: watchSandboxSettings,
     });
 
+    /** @type {Set<Readonly<PluginMediaUrlPool>>} */
+    const activeSandboxMediaPools = new Set();
+    const trimSandboxMediaPoolsMemory = () => {
+        for (const poolEntry of [...activeSandboxMediaPools]) {
+            try {
+                poolEntry.trimMemory();
+            } catch {
+                // Isolate individual sandbox media pool trim errors.
+            }
+        }
+    };
+    runtime.trimMediaPoolsMemory = trimSandboxMediaPoolsMemory;
+    runtime.getMediaPoolDiagnostics = () => {
+        let mediaBlobUrls = 0;
+        for (const poolEntry of activeSandboxMediaPools) {
+            try {
+                mediaBlobUrls += poolEntry.getStats().activeBlobUrls;
+            } catch {
+                // Isolate individual sandbox media pool stats errors.
+            }
+        }
+        return {
+            mediaBlobUrls,
+            mediaPoolCount: activeSandboxMediaPools.size,
+        };
+    };
+    mountedCleanups.push(() => {
+        activeSandboxMediaPools.clear();
+    });
+
     const files = Object.freeze({
         batchUpdateVaultFileTags: (relativePaths, addTags = [], removeTags = []) =>
             sendRpcRequest("files.batchUpdateVaultFileTags", {
@@ -305,8 +337,10 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("files.copyVaultFile", { sourceRelativePath, targetRelativePath }),
         createBinaryVaultFile: (relativePath, bytesBase64 = "") =>
             sendRpcRequest("files.createBinaryVaultFile", { bytesBase64, relativePath }),
-        createMediaUrlPool: (poolOptions = {}) =>
-            sandboxKit.createPluginMediaUrlPool({
+        createMediaUrlPool: (poolOptions = {}) => {
+            /** @type {Readonly<PluginMediaUrlPool> | null} */
+            let trackedPool = null;
+            const pool = sandboxKit.createPluginMediaUrlPool({
                 globalObject: windowObject,
                 isContextDisposed: () => runtime.disposed || Boolean(lifecycleSignal?.aborted),
                 lifecycleSignal,
@@ -316,12 +350,21 @@ export function createSandboxPluginContext(runtimeDeps) {
                 registerCleanup: (fn) => mountedCleanups.push(fn),
                 resolveVaultFileUrl: null,
                 unregisterCleanup: (fn) => {
+                    if (trackedPool !== null) {
+                        activeSandboxMediaPools.delete(trackedPool);
+                    }
                     const idx = mountedCleanups.indexOf(fn);
                     if (idx >= 0) {
                         mountedCleanups.splice(idx, 1);
                     }
                 },
-            }),
+            });
+            trackedPool = pool;
+            if (!runtime.disposed && !lifecycleSignal?.aborted && !poolOptions?.signal?.aborted) {
+                activeSandboxMediaPools.add(pool);
+            }
+            return pool;
+        },
         createRawTextFile: (relativePath, content = "") =>
             sendRpcRequest("files.createRawTextFile", { content, relativePath }),
         deleteFolder: (relativePath, deleteOptions = {}) =>

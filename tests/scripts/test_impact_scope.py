@@ -289,6 +289,14 @@ class ImpactScopeLiveRepoTests(unittest.TestCase):
         self.assertIn("tests/scripts/test_verify.py", wasm_sh["script_tests"])
         self.assertTrue(wasm_sh["check_full_rules"])
 
+        install_linux = run_impact(REPO_ROOT, "--mode", "task", "--paths", "scripts/install-linux.sh")
+        self.assertIn("scripts/install-linux.sh", install_linux["shell_check_files"])
+        self.assertIn("tests/scripts/test_install_linux.py", install_linux["script_tests"])
+
+        build_linux = run_impact(REPO_ROOT, "--mode", "task", "--paths", "scripts/build-linux.sh")
+        self.assertIn("scripts/build-linux.sh", build_linux["shell_check_files"])
+        self.assertIn("tests/scripts/test_install_linux.py", build_linux["script_tests"])
+
         # Synthetic paths for scripts/rules/*.py, _lib.py, _verify_helpers.py, _shell_common.sh.
         rules_sub = run_impact(REPO_ROOT, "--mode", "task", "--paths", "scripts/rules/js_rules.py")
         self.assertIn("tests/scripts/test_check_rules.py", rules_sub["script_tests"])

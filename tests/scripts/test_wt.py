@@ -180,6 +180,8 @@ class WorktreeScriptTests(unittest.TestCase):
         run_cmd(["git", "init", "-b", "main"], cwd=template_repo)
         run_cmd(["git", "config", "user.name", "Test User"], cwd=template_repo)
         run_cmd(["git", "config", "user.email", "test@example.com"], cwd=template_repo)
+        run_cmd(["git", "config", "gc.auto", "0"], cwd=template_repo)
+        run_cmd(["git", "config", "maintenance.auto", "false"], cwd=template_repo)
 
         (template_repo / ".gitignore").write_text(
             "/build\n/target\n",
@@ -210,7 +212,11 @@ class WorktreeScriptTests(unittest.TestCase):
     def _clone_template_repo(self, name: str) -> pathlib.Path:
         """Copies the initialized template Git repo into an isolated sibling directory."""
         target = self.base_dir / name
-        shutil.copytree(self._template_repo_dir, target)
+        shutil.copytree(
+            self._template_repo_dir,
+            target,
+            ignore=shutil.ignore_patterns("*.lock"),
+        )
         return target
 
     def run_wt(

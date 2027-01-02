@@ -52,9 +52,42 @@ export function createLinkAutocomplete(options) {
         lookupSeq: 0,
         selectedIndex: 0,
         trigger: null,
+        viewportListenersBound: false,
     };
 
-    const close = () => closeAutocompletePopover(popover, state);
+    const handleViewportChange = () => {
+        if (!popover.hidden && state.activeInput !== null) {
+            positionPopover(popover, state.activeInput, globalObject);
+        }
+    };
+    const bindViewportListeners = () => {
+        if (state.viewportListenersBound || state.disposed) {
+            return;
+        }
+        state.viewportListenersBound = true;
+        documentObject.addEventListener("scroll", handleViewportChange, {
+            capture: true,
+            passive: true,
+        });
+        if (typeof globalObject.addEventListener === "function") {
+            globalObject.addEventListener("resize", handleViewportChange, { passive: true });
+        }
+    };
+    const unbindViewportListeners = () => {
+        if (!state.viewportListenersBound) {
+            return;
+        }
+        state.viewportListenersBound = false;
+        documentObject.removeEventListener("scroll", handleViewportChange, true);
+        if (typeof globalObject.removeEventListener === "function") {
+            globalObject.removeEventListener("resize", handleViewportChange);
+        }
+    };
+
+    const close = () => {
+        unbindViewportListeners();
+        closeAutocompletePopover(popover, state);
+    };
     const applyCandidate = (candidate, useAliasLabel = false) =>
         applyAutocompleteCandidate(
             documentObject,
@@ -65,8 +98,19 @@ export function createLinkAutocomplete(options) {
             close,
             useAliasLabel
         );
-    const render = () =>
-        renderAutocompletePopover(documentObject, globalObject, popover, state, applyCandidate, close);
+    const render = () => {
+        renderAutocompletePopover(
+            documentObject,
+            globalObject,
+            popover,
+            state,
+            applyCandidate,
+            close
+        );
+        if (!popover.hidden) {
+            bindViewportListeners();
+        }
+    };
     const refreshForInput = (inputElement) =>
         refreshAutocompleteForInput(
             inputElement,
@@ -120,21 +164,12 @@ export function createLinkAutocomplete(options) {
             close();
         }
     };
-    const handleViewportChange = () => {
-        if (!popover.hidden && state.activeInput !== null) {
-            positionPopover(popover, state.activeInput, globalObject);
-        }
-    };
 
     documentObject.addEventListener("input", handleInput, true);
     documentObject.addEventListener("keyup", handleKeyup, true);
     documentObject.addEventListener("keydown", handleKeydown, true);
     documentObject.addEventListener("mousedown", handlePointerDown, true);
     documentObject.addEventListener("focusout", handleFocusOut, true);
-    documentObject.addEventListener("scroll", handleViewportChange, true);
-    if (typeof globalObject.addEventListener === "function") {
-        globalObject.addEventListener("resize", handleViewportChange);
-    }
 
     return {
         applyFormatToField,
@@ -152,10 +187,6 @@ export function createLinkAutocomplete(options) {
             documentObject.removeEventListener("keydown", handleKeydown, true);
             documentObject.removeEventListener("mousedown", handlePointerDown, true);
             documentObject.removeEventListener("focusout", handleFocusOut, true);
-            documentObject.removeEventListener("scroll", handleViewportChange, true);
-            if (typeof globalObject.removeEventListener === "function") {
-                globalObject.removeEventListener("resize", handleViewportChange);
-            }
             if (popover.parentNode) {
                 popover.parentNode.removeChild(popover);
             }

@@ -189,6 +189,7 @@ Full normative behavior: [`STRAT-UIKIT-007`](../specs/strat-ui-kit-spec.md#33-co
 
 | Need | Builder / Helper | Key Options & Return Handle |
 | :--- | :--- | :--- |
+| **Boolean toggle switch (`STRAT-UI-013`, `019`)** | `createToggle` | Universal pill/bubble switch (`role="switch"`, `.skit-toggle` + `.skit-toggle-thumb`, `@media (forced-colors: active)` styling) for ALL boolean toggles across Settings, toolbars, and drawers; reserve raw `<input type="checkbox">` strictly for `.nom` document task checklists. Returns `{ root, button, isChecked, setChecked, setDisabled }`. |
 | **Compact `28px` toolbar (`STRAT-UI-017`)** | `createToolbar`, `createInput`, `createSelect`, `createSearchInput` | `compact: true` on toolbars, `size: "sm"` on inputs/selects/search, `size: "xs"` buttons. |
 | **Search box (`STRAT-UI-018`)** | `createSearchInput` | `placeholder`, `size`, `debounceMs`, `onInput`, `onClear`, `signal`. Built-in clear button + `Escape` clear. Returns `{ root, input, clearButton, getValue, setValue, focus, dispose }`. |
 | **Inspector metadata (`STRAT-UI-018`)** | `createKeyValueList` | Semantic `<dl>` via `items` (`label`, `value`, `tone?`, `mono?`, `tabular?`, `onCopy?`) + `compact: true`. Returns `{ root, setItems }`. |
@@ -198,12 +199,13 @@ Full normative behavior: [`STRAT-UIKIT-007`](../specs/strat-ui-kit-spec.md#33-co
 | **Tabs / segmented strip** | `createTabs` | `variant: "tabs" \| "segmented"`, `tabs`, `activeId`, `onChange`, roving `Arrow`/`Home`/`End`. Returns `{ root, getActiveId, setActiveId, dispose }`. |
 | **Progress bar** | `createProgressBar` | `value: number \| null` (`null` = indeterminate, frozen under reduced motion), `max`, `tone`, `label`. Returns `{ root, setValue, setLabel, setTone }`. |
 | **Large grids / lists** | `createVirtualGrid`, `createVirtualList` | Windowed rAF scroll, DOM-node reuse, `ResizeObserver` columns, `onEvictItem` cleanup, `emptyState`, `dispose()`. |
+| **`.nom` elements & visibility** | `defineNomElement`, `observeTileVisibility` | `defineNomElement` forwards `trimMemory()` to `mounted.trimMemory()` and `spec.trimMemory(host, context)` (error-isolated); `observeTileVisibility` pauses hidden tiles and trims buffers after the `15_000 ms` grace timer. |
 | **Reorder vs copy drag** | `pointerDrag.createPointerDragController` | Default `enableCopyMode: false`; pass `true` for live `Ctrl` Move/Copy toggle. Use any `sourceZone` and `selection.getSelectedIds(state, visibleIds)` for order. |
 
 ## 5. Security and Lifecycle Checklist
 
 1. Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, or `new Function`; pass plain text to `textContent` or `components.create*`.
-2. Never hardcode hex/RGB/HSL UI colors in plugin CSS; use Tier 2 tokens (`UI_TOKENS`) and `.skit-*` classes.
+2. Never hardcode hex/RGB/HSL UI colors in plugin CSS; use Tier 2 tokens (`UI_TOKENS`) and `.skit-*` classes. Use `createToggle` (`.skit-toggle`, `role="switch"`) for all boolean controls outside `.nom` task checklists.
 3. Pass `windowContext.signal` or `context.signal` to every builder listener and `shortcuts.attach(...)`.
-4. Call `dispose()` on stateful handles (`overlay`, `dragController`, `search`, `configForm`, `tabs`, `virtualGrid`, `virtualList`) during cleanup.
-5. Keep custom plugin overlay `z-index <= 1200` (`UI_Z_INDEX.extensionOverlay`) below Shell modals, switcher, toasts, and context menus.
+4. Call `dispose()` on stateful handles (`overlay`, `dragController`, `search`, `configForm`, `tabs`, `virtualGrid`, `virtualList`) during cleanup, and wire `observeTileVisibility`, `trimMemory()`, `contain: layout paint`, and rAF-coalesced `ResizeObserver` for media/canvas/virtual surfaces.
+5. Keep custom plugin overlay `z-index <= 1200` (`UI_Z_INDEX.extensionOverlay`) below Shell modals, switcher, toasts, and context menus, and bound raster canvases to `8192` px per edge and `33,554,432` px area (`~128 MiB` RGBA).

@@ -33,6 +33,7 @@ const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
  *   openConflictOverview: () => Promise<void>,
  *   refreshConflicts: () => Promise<Array<SyncConflictReport>>,
  *   resetForVaultChange: () => void,
+ *   trimMemory: () => void,
  * }}
  */
 export function createSyncConflictController(options) {
@@ -259,6 +260,7 @@ export function createSyncConflictController(options) {
                         ) {
                             request.blockResolutions = choice.blockResolutions;
                         }
+                        const resolveStartedAtMs = readConflictMonotonicMs();
                         let result;
                         try {
                             result = await transport.resolveSyncConflict(request);
@@ -274,6 +276,14 @@ export function createSyncConflictController(options) {
                         if (isDisposed() || getVaultEpoch() !== capturedEpoch) {
                             return;
                         }
+                        emitSyncLog(log, "trace", "sync.conflict_resolve", {
+                            duration_ms: Math.max(
+                                0,
+                                Math.round(readConflictMonotonicMs() - resolveStartedAtMs)
+                            ),
+                            remaining_conflict_count: result.remainingConflictCount,
+                            strategy: result.strategy,
+                        });
                         emitSyncLog(log, "info", "sync.conflict_resolved", {
                             remainingConflictCount: result.remainingConflictCount,
                             strategy: result.strategy,
@@ -318,6 +328,12 @@ export function createSyncConflictController(options) {
         notifyConflictsChanged();
     };
 
+    const trimMemory = () => {
+        if (activeDialogHandle === null && cachedConflicts.length > 0) {
+            cachedConflicts = [];
+        }
+    };
+
     return {
         closeActiveDialog,
         dispose: closeActiveDialog,
@@ -326,13 +342,14 @@ export function createSyncConflictController(options) {
         openConflictOverview,
         refreshConflicts,
         resetForVaultChange,
+        trimMemory,
     };
 }
 
 /**
  * Emits a secret-free structured plugin log entry when the host log bridge is available.
  * @param {ShellPluginContext["log"] | null | undefined} log Optional plugin log API.
- * @param {"error" | "info" | "warn"} level Severity level.
+ * @param {"error" | "info" | "trace" | "warn"} level Severity level.
  * @param {string} event Structured event name.
  * @param {Record<string, boolean | number | string | null>} fields Sanitized scalar metadata.
  */
@@ -341,6 +358,13 @@ function emitSyncLog(log, level, event, fields) {
     if (typeof sink === "function") {
         void Promise.resolve(sink.call(log, event, fields)).catch(() => {});
     }
+}
+
+function readConflictMonotonicMs() {
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
 }
 
 /**

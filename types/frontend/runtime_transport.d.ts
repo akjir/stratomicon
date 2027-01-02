@@ -6,6 +6,21 @@
  * native file pickers, and frontend-to-core transport adapters.
  */
 
+/** Trace-level slow transport request telemetry event emitted to shell diagnostics. */
+interface TransportPerfTraceEvent {
+    durationMs: number;
+    method?: string;
+    ok: boolean;
+    target: string;
+    transport: "http" | "tauri";
+}
+
+/** Optional observer receiving slow transport invocations when trace diagnostics are enabled. */
+interface TransportPerfTraceObserver {
+    isEnabled: () => boolean;
+    onSlowRequest: (event: TransportPerfTraceEvent) => void;
+}
+
 /** Minimal Tauri v2 `core` bridge contract exposed on `window.__TAURI__`. */
 interface TauriCoreBridge {
     invoke: (command: string, payload?: Record<string, unknown>) => Promise<unknown>;
@@ -809,6 +824,8 @@ interface StratomiconTransport {
     /** Clear active native OS media session state (no-op in HTTP browser mode). */
     clearOsMediaSession?: () => Promise<null>;
     saveFile: (options?: FilePickerOptions) => Promise<string | null>;
+    /** Register or clear an optional trace-level slow request observer. */
+    setPerfTraceObserver?: (observer: TransportPerfTraceObserver | null) => void;
     setWindowFullscreen?: (fullscreen: boolean) => Promise<WindowState>;
     saveRawNom: (
         entityId: string,

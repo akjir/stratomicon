@@ -89,6 +89,14 @@ export async function activate(context) {
                 level,
                 "Updated diagnostic log capture level."
             ),
+        onUpdateWrapLines: (wrapLines) =>
+            runtime.handleUpdateViewerPreference(
+                "wrap_lines",
+                wrapLines,
+                wrapLines
+                    ? "Enabled line wrapping in log viewer."
+                    : "Disabled line wrapping in log viewer."
+            ),
         onVisibilityChanged: (visible, visibilityOptions) =>
             runtime.handleViewerVisibilityChanged(visible, visibilityOptions),
         shell,

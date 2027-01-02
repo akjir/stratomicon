@@ -6,7 +6,7 @@ description: Spec-Driven TDD for NOM Base, STRAT-RULESET, and STRAT-DOCUMENT spe
 # `.nom` Spec-Driven Workflow
 
 ## 1. Orientation & Boundaries
-- **Orient first:** Run `python3 -B scripts/agent-orient.py --slice nom-block` (plus `--paths <files>` or `--changed`) to locate specs, rulesets, index modules, tests, and SVG triggers.
+- **Orient first:** Run `python3 -B scripts/agent-orient.py --slice nom-block` (plus `--paths <files> --brief`, `--symbols`, `--tests`) to locate specs, rulesets, index modules, tests, and SVG triggers.
 - **Spec versioning (`P-SPEC-VERSION`):** Keep single stable `docs/specs/<nom|strat>-<topic>-spec.md` (`**Version:** X.Y.Z >= 0.10.0`, zero `-draft`). Edit directly without premature bumps; commit-time bumps follow [commit/SKILL.md](../commit/SKILL.md) Step 2.
 - **Category 1 lock:** `nom-base-spec.md` (`1.0.0`) and `nom-sync-spec.md` (`1.0.0`) require explicit user confirmation and migration review before modification.
 - **Entity-blind core:** Never hardcode entity/block names in `stratomicon-core` or `stratomicon-protocol`; schemas live in plugin `STRAT-RULESET` (`ruleset_spec 0.5.0`) `.nom` files.

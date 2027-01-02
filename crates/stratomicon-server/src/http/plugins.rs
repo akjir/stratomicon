@@ -18,7 +18,7 @@ use crate::security;
 use crate::state::{run_blocking, ServerState};
 
 use super::binary::{self, IfRangeHeader};
-use super::middleware::{self, BoundedJson, BoundedOptionalJson, EmptyJsonObject};
+use super::middleware::{BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request wrapper for `POST /api/plugins/invoke`.
 #[derive(Deserialize)]
@@ -112,14 +112,12 @@ async fn handle_invoke_plugin_command(
         )?)
     })
     .await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/invoke.");
     Ok(Json(result).into_response())
 }
 
 /// Handles `GET /api/plugins`.
 async fn handle_list_plugins(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let plugins = run_blocking(move || Ok(state.core().list_plugins()?)).await?;
-    middleware::log_debug("plugin", "Handled GET /api/plugins.");
     Ok(Json(plugins).into_response())
 }
 
@@ -174,7 +172,6 @@ async fn handle_plugin_asset(
         }
     })
     .await?;
-    middleware::log_debug("plugin", "Handled GET /api/plugins/{plugin_id}/assets.");
     Ok(binary::build_plugin_asset_binary_response(outcome))
 }
 
@@ -184,7 +181,6 @@ async fn handle_reload_external_plugins(
     BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let plugins = run_blocking(move || Ok(state.core().reload_external_plugins()?)).await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/reload.");
     Ok(Json(plugins).into_response())
 }
 
@@ -196,7 +192,6 @@ async fn handle_set_allow_external_plugins(
     state.ensure_plugin_policy_mutation_allowed("/api/plugins/external-allowed")?;
     let plugins =
         run_blocking(move || Ok(state.core().set_allow_external_plugins(payload.allowed)?)).await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/external-allowed.");
     Ok(Json(plugins).into_response())
 }
 
@@ -208,7 +203,6 @@ async fn handle_set_global_wasm_enabled(
     state.ensure_plugin_policy_mutation_allowed("/api/plugins/wasm-enabled")?;
     let plugins =
         run_blocking(move || Ok(state.core().set_global_wasm_enabled(payload.enabled)?)).await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/wasm-enabled.");
     Ok(Json(plugins).into_response())
 }
 
@@ -223,7 +217,6 @@ async fn handle_set_plugin_enabled(
             .set_plugin_enabled(&payload.plugin_id, payload.enabled)?)
     })
     .await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/enabled.");
     Ok(Json(descriptor).into_response())
 }
 
@@ -239,7 +232,6 @@ async fn handle_set_plugin_host_permissions(
             .set_plugin_host_permissions(&payload.plugin_id, &payload.permissions)?)
     })
     .await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/host-permissions.");
     Ok(Json(descriptor).into_response())
 }
 
@@ -255,6 +247,5 @@ async fn handle_set_plugin_wasm_approval(
             .set_plugin_wasm_approval(&payload.plugin_id, payload.approved)?)
     })
     .await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/wasm-approval.");
     Ok(Json(descriptor).into_response())
 }

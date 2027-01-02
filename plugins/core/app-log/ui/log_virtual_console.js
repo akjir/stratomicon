@@ -6,8 +6,9 @@
  * selected-row navigation, and auto-follow scroll synchronization for `app-log` (`0.10.0`).
  */
 
-import { formatLogTimestamp, parseLogEntry } from "./log_filter_model.js";
+import { formatDurationMs, formatLogTimestamp, parseLogEntry } from "./log_filter_model.js";
 
+const DANGER_DURATION_MS = 200;
 const DEFAULT_VIRTUAL_VIEWPORT_PX = 600;
 const DEFAULT_WRAPPED_CHARS_PER_LINE = 96;
 const LOG_ROW_STRIDE_PX = 24;
@@ -15,6 +16,7 @@ const MAX_ESTIMATED_WRAP_LINES = 8;
 const MAX_WRAPPED_WINDOW_ROWS = 120;
 const MIN_WRAPPED_CHARS_PER_LINE = 32;
 const SCROLL_END_PROXIMITY_PX = 24;
+const WARN_DURATION_MS = 50;
 /** @type {WeakMap<HTMLElement, { getComputedStyleFn: unknown, themeKey: string, verticalPaddingPx: number }>} */
 const VERTICAL_PADDING_CACHE = new WeakMap();
 const VIRTUAL_OVERSCAN_ROWS = 16;
@@ -27,9 +29,11 @@ const WRAPPED_OFFSETS_CACHE = new WeakMap();
 /**
  * @typedef {{
  *   autoFollow: boolean,
+ *   cursorLineKey?: string | null,
  *   filteredLines: Array<LogLineEntry>,
  *   lastVirtualRange: { endIndex: number, startIndex: number, totalCount: number } | null,
  *   selectedLineKey?: string | null,
+ *   selectedLineKeys?: ReadonlySet<string> | null,
  *   timestampMode?: "local" | "relative" | "utc",
  *   wrapLines?: boolean,
  * }} VirtualConsoleState
@@ -37,9 +41,9 @@ const WRAPPED_OFFSETS_CACHE = new WeakMap();
 
 /**
  * Returns the CSS class string styling a single log line row by severity, header status,
- * marker highlight, selection state, and line-wrap mode.
+ * marker highlight, selection state, cursor focus, and line-wrap mode.
  * @param {{ isHeader?: boolean, level?: string | null }} entry Parsed log line entry.
- * @param {{ isMarker?: boolean, selected?: boolean, wrapLines?: boolean }} [options] Optional presentation flags.
+ * @param {{ cursor?: boolean, isMarker?: boolean, selected?: boolean, wrapLines?: boolean }} [options] Optional presentation flags.
  * @returns {string}
  */
 export function classifyRowClassName(entry, options = {}) {
@@ -74,6 +78,9 @@ export function classifyRowClassName(entry, options = {}) {
     }
     if (options.selected) {
         baseClass += " log-line-selected";
+    }
+    if (options.cursor) {
+        baseClass += " log-line-cursor";
     }
     return baseClass;
 }
@@ -558,21 +565,42 @@ export function scrollRowIndexIntoView(
 }
 
 /**
+ * Toggles `.log-line-selected`, `.log-line-cursor`, and `aria-selected` in place across all
+ * currently rendered visible rows without rebuilding the DOM slice via `replaceChildren`.
+ * @param {HTMLElement} consoleBody Scrollable console container.
+ * @param {ReadonlySet<string>} selectedLineKeys Selected line keys.
+ * @param {string | null} cursorLineKey Focused cursor line key, or `null`.
+ */
+export function syncSelectedLogRowsInPlace(consoleBody, selectedLineKeys, cursorLineKey) {
+    const visibleRows = consoleBody.querySelectorAll?.(".log-line-row") ?? [];
+    for (const row of visibleRows) {
+        const key = row.dataset?.lineKey ?? null;
+        const isSelected = key !== null && selectedLineKeys.has(key);
+        const isCursor = key !== null && cursorLineKey !== null && key === cursorLineKey;
+        row.classList.toggle("log-line-selected", isSelected);
+        row.classList.toggle("log-line-cursor", isCursor);
+        row.setAttribute("aria-selected", String(isSelected));
+    }
+}
+
+/**
  * Toggles `.log-line-selected` and `aria-selected` in place on the affected visible log rows
  * without rebuilding the rendered console slice via `replaceChildren`.
  * @param {HTMLElement} consoleBody Scrollable console container.
  * @param {HTMLElement | null} nextSelectedRow Newly selected log row element, or `null` to clear.
  */
 export function syncSelectedLogRowInPlace(consoleBody, nextSelectedRow) {
-    const previousRows = consoleBody.querySelectorAll?.(".log-line-selected") ?? [];
+    const previousRows = consoleBody.querySelectorAll?.(".log-line-selected, .log-line-cursor") ?? [];
     for (const previousRow of previousRows) {
         if (previousRow !== nextSelectedRow) {
             previousRow.classList.remove("log-line-selected");
+            previousRow.classList.remove("log-line-cursor");
             previousRow.setAttribute("aria-selected", "false");
         }
     }
     if (nextSelectedRow !== null) {
         nextSelectedRow.classList.add("log-line-selected");
+        nextSelectedRow.classList.add("log-line-cursor");
         nextSelectedRow.setAttribute("aria-selected", "true");
     }
 }
@@ -653,18 +681,27 @@ function computeWrappedWindowLayout(
 function createLogRowElement(documentObject, entry, index, consoleState, nowMs) {
     const row = documentObject.createElement("div");
     const rowKey = computeLogLineKey(entry);
-    const selected = Boolean(consoleState.selectedLineKey && rowKey === consoleState.selectedLineKey);
+    const selected =
+        typeof consoleState.selectedLineKeys?.has === "function"
+            ? rowKey !== null && consoleState.selectedLineKeys.has(rowKey)
+            : Boolean(consoleState.selectedLineKey && rowKey === consoleState.selectedLineKey);
+    const effectiveCursorKey = consoleState.cursorLineKey ?? consoleState.selectedLineKey ?? null;
+    const isCursor = Boolean(effectiveCursorKey && rowKey === effectiveCursorKey);
     const parsed = parseLogEntry(entry);
     const isMarker = !parsed.isHeader && parsed.event === "diagnostic.marker";
     row.className = classifyRowClassName(
         { isHeader: parsed.isHeader, level: parsed.level },
         {
+            cursor: isCursor,
             isMarker,
             selected,
             wrapLines: Boolean(consoleState.wrapLines),
         }
     );
     row.dataset.lineIndex = String(index);
+    if (rowKey !== null) {
+        row.dataset.lineKey = rowKey;
+    }
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", String(selected));
 
@@ -696,6 +733,30 @@ function createLogRowElement(documentObject, entry, index, consoleState, nowMs) 
     const bodySpan = documentObject.createElement("span");
     bodySpan.className = "log-cell-body";
     bodySpan.textContent = bodyText;
+
+    if (parsed.durationMs !== null) {
+        const durationSpan = documentObject.createElement("span");
+        const durationTone =
+            parsed.durationMs >= DANGER_DURATION_MS
+                ? "log-cell-duration-danger"
+                : parsed.durationMs >= WARN_DURATION_MS
+                  ? "log-cell-duration-warn"
+                  : "log-cell-duration-normal";
+        durationSpan.className = `log-cell-duration ${durationTone}`;
+        durationSpan.textContent = formatDurationMs(parsed.durationMs);
+        row.append(
+            timeSpan,
+            documentObject.createTextNode(" "),
+            levelSpan,
+            documentObject.createTextNode(" "),
+            sourceSpan,
+            documentObject.createTextNode(" "),
+            durationSpan,
+            documentObject.createTextNode(" "),
+            bodySpan
+        );
+        return row;
+    }
 
     row.append(
         timeSpan,

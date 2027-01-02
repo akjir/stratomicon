@@ -425,7 +425,8 @@ impl<'a> PdfParser<'a> {
         Some(raw)
     }
 
-    /// Parses a signed integer, real number, or indirect object reference (`N G R`).
+    /// Parses a signed integer, real number, or indirect object reference (`N G R`), fast-pathing
+    /// plain integers whenever the next non-whitespace byte cannot start a generation number.
     fn parse_number_or_ref(&mut self) -> Option<PdfValue> {
         let token_start = self.offset;
         let token = self.read_regular_token()?;
@@ -433,14 +434,29 @@ impl<'a> PdfParser<'a> {
             if first_int >= 0 {
                 if let Ok(obj_num) = u32::try_from(first_int) {
                     let saved = self.offset;
-                    if let Some(gen_u64) = self.parse_non_negative_int() {
-                        if let Ok(gen_num) = u16::try_from(gen_u64) {
-                            if self.consume_keyword(b"R") {
-                                return Some(PdfValue::Ref(obj_num, gen_num));
+                    let mut probe = saved;
+                    while self
+                        .bytes
+                        .get(probe)
+                        .is_some_and(|&byte| is_pdf_whitespace(byte))
+                    {
+                        probe += 1;
+                    }
+                    if self
+                        .bytes
+                        .get(probe)
+                        .is_some_and(|&byte| byte.is_ascii_digit() || byte == b'%')
+                    {
+                        self.offset = probe;
+                        if let Some(gen_u64) = self.parse_non_negative_int() {
+                            if let Ok(gen_num) = u16::try_from(gen_u64) {
+                                if self.consume_keyword(b"R") {
+                                    return Some(PdfValue::Ref(obj_num, gen_num));
+                                }
                             }
                         }
+                        self.offset = saved;
                     }
-                    self.offset = saved;
                 }
             }
             return Some(PdfValue::Int(first_int));
@@ -787,5 +803,31 @@ mod tests {
 
         let mut reparsed = PdfParser::new(serialized.as_bytes(), 0);
         assert_eq!(reparsed.parse_value(), Some(parsed));
+    }
+
+    #[test]
+    fn parse_number_or_ref_fast_path_preserves_ints_arrays_and_commented_refs() {
+        let raw = b"<< /Length 4096 /Rotate 90 /Kids [1 0 R 2 % comment\n 0 R] /Coords [0 10 20 30] /Neg -5 >>";
+        let mut parser = PdfParser::new(raw, 0);
+        let parsed = parser.parse_value().expect("valid dict");
+        assert_eq!(parsed.dict_get("Length"), Some(&PdfValue::Int(4096)));
+        assert_eq!(parsed.dict_get("Rotate"), Some(&PdfValue::Int(90)));
+        assert_eq!(parsed.dict_get("Neg"), Some(&PdfValue::Int(-5)));
+        assert_eq!(
+            parsed.dict_get("Kids"),
+            Some(&PdfValue::Array(vec![
+                PdfValue::Ref(1, 0),
+                PdfValue::Ref(2, 0),
+            ]))
+        );
+        assert_eq!(
+            parsed.dict_get("Coords"),
+            Some(&PdfValue::Array(vec![
+                PdfValue::Int(0),
+                PdfValue::Int(10),
+                PdfValue::Int(20),
+                PdfValue::Int(30),
+            ]))
+        );
     }
 }

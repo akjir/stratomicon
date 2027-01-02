@@ -13,12 +13,16 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use stratomicon_core::{LogLevel, LogSubsystem};
+use stratomicon_protocol::CoreBridge;
+
 use crate::error::IpcError;
 
 use super::devices_common::{
     is_protected_windows_drive, is_windows_drive_detach_error, normalize_windows_probe_path,
     parse_windows_devices_json, parse_windows_disk_space_json, parse_windows_drive_device_id,
-    run_command_bounded_stdout, DEVICE_ACTION_TIMEOUT, MAX_SUBPROCESS_STDOUT_BYTES,
+    run_command_bounded_stdout, sanitize_powershell_stderr_diagnostic, DEVICE_ACTION_TIMEOUT,
+    MAX_SUBPROCESS_STDOUT_BYTES,
 };
 use super::dto::{SystemDeviceEntryDto, SystemDiskSpaceDto};
 use super::shared::validate_system_path;
@@ -201,14 +205,17 @@ pub(super) fn batch_disk_space_for_paths_with_devices(
 /// # Errors
 ///
 /// Returns [`IpcError`] on invalid, protected, non-removable, missing, or busy drive.
-pub(super) fn eject_device(device_id: &str) -> Result<(), IpcError> {
+pub(super) fn eject_device(
+    device_id: &str,
+    log_bridge: Option<&CoreBridge>,
+) -> Result<(), IpcError> {
     let letter = parse_windows_drive_device_id(device_id)?;
     let system_drive = current_windows_system_drive();
     if is_protected_windows_drive(letter, system_drive) {
         return Err(IpcError::SystemFsInvalidPath);
     }
 
-    let devices = list_devices()?;
+    let devices = list_devices(log_bridge)?;
     let target = devices
         .iter()
         .find(|entry| entry.device_id == device_id)
@@ -219,9 +226,10 @@ pub(super) fn eject_device(device_id: &str) -> Result<(), IpcError> {
 
     let mut command = build_powershell_command(WINDOWS_EJECT_DRIVE_SCRIPT);
     command.env("STRATOMICON_DRIVE_LETTER", letter.to_string());
-    let (success, _stdout, _stderr) =
+    let (success, _stdout, stderr) =
         run_command_bounded_stdout(&mut command, DEVICE_ACTION_TIMEOUT, 4_096)?;
     if !success {
+        log_windows_powershell_failure(log_bridge, "eject_device", &stderr);
         return Err(IpcError::SystemFsOperationFailed);
     }
 
@@ -244,7 +252,10 @@ pub(super) fn eject_device(device_id: &str) -> Result<(), IpcError> {
 /// # Errors
 ///
 /// Returns [`IpcError`] when `raw_path` is invalid, missing, or PowerShell fails.
-pub(super) fn get_disk_space(raw_path: &str) -> Result<SystemDiskSpaceDto, IpcError> {
+pub(super) fn get_disk_space(
+    raw_path: &str,
+    log_bridge: Option<&CoreBridge>,
+) -> Result<SystemDiskSpaceDto, IpcError> {
     let validated = validate_system_path(raw_path)?;
     if !validated.exists() {
         return Err(IpcError::SystemFsNotFound);
@@ -253,12 +264,13 @@ pub(super) fn get_disk_space(raw_path: &str) -> Result<SystemDiskSpaceDto, IpcEr
     let probe_path = normalize_windows_probe_path(&path_text);
     let mut command = build_powershell_command(WINDOWS_DISK_SPACE_SCRIPT);
     command.env("STRATOMICON_TARGET_PATH", &probe_path);
-    let (success, stdout, _stderr) = run_command_bounded_stdout(
+    let (success, stdout, stderr) = run_command_bounded_stdout(
         &mut command,
         WINDOWS_PROBE_TIMEOUT,
         MAX_SUBPROCESS_STDOUT_BYTES,
     )?;
     if !success {
+        log_windows_powershell_failure(log_bridge, "get_disk_space", &stderr);
         return Err(IpcError::SystemFsOperationFailed);
     }
     parse_windows_disk_space_json(&stdout, &path_text)
@@ -269,14 +281,17 @@ pub(super) fn get_disk_space(raw_path: &str) -> Result<SystemDiskSpaceDto, IpcEr
 /// # Errors
 ///
 /// Returns [`IpcError::SystemFsOperationFailed`] when PowerShell enumeration fails.
-pub(super) fn list_devices() -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
+pub(super) fn list_devices(
+    log_bridge: Option<&CoreBridge>,
+) -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
     let mut command = build_powershell_command(WINDOWS_LIST_DEVICES_SCRIPT);
-    let (success, stdout, _stderr) = run_command_bounded_stdout(
+    let (success, stdout, stderr) = run_command_bounded_stdout(
         &mut command,
         WINDOWS_PROBE_TIMEOUT,
         MAX_SUBPROCESS_STDOUT_BYTES,
     )?;
     if !success {
+        log_windows_powershell_failure(log_bridge, "list_devices", &stderr);
         return Err(IpcError::SystemFsOperationFailed);
     }
     parse_windows_devices_json(&stdout, current_windows_system_drive())
@@ -287,8 +302,11 @@ pub(super) fn list_devices() -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
 /// # Errors
 ///
 /// Returns [`IpcError`] on invalid, protected, non-removable, missing, or busy drive.
-pub(super) fn unmount_device(device_id: &str) -> Result<(), IpcError> {
-    eject_device(device_id)
+pub(super) fn unmount_device(
+    device_id: &str,
+    log_bridge: Option<&CoreBridge>,
+) -> Result<(), IpcError> {
+    eject_device(device_id, log_bridge)
 }
 
 /// Builds a hidden non-interactive `powershell.exe` command executing static `script`.
@@ -335,6 +353,31 @@ fn is_windows_drive_detached(drive_root: &Path) -> bool {
         Ok(_) => false,
         Err(error) => is_windows_drive_detach_error(&error),
     }
+}
+
+/// Logs a sanitized `Warn` diagnostic when a Windows PowerShell device probe exits non-zero,
+/// never exposing raw paths, secrets, or control/BiDi characters.
+fn log_windows_powershell_failure(
+    log_bridge: Option<&CoreBridge>,
+    operation: &'static str,
+    stderr: &[u8],
+) {
+    let Some(bridge) = log_bridge else {
+        return;
+    };
+    let sanitized_stderr = sanitize_powershell_stderr_diagnostic(stderr);
+    let _ = bridge.log_event_lazy(
+        LogLevel::Warn,
+        LogSubsystem::Transport,
+        "system_fs.devices.windows_powershell_failed",
+        None,
+        |fields| {
+            fields.insert("operation".to_owned(), operation.to_owned());
+            if let Some(excerpt) = sanitized_stderr.as_deref() {
+                fields.insert("stderr_excerpt".to_owned(), excerpt.to_owned());
+            }
+        },
+    );
 }
 
 /// Resolves the canonical built-in Windows PowerShell 5.1 binary under `%SystemRoot%`, falling

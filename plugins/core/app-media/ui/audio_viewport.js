@@ -31,6 +31,7 @@ import {
     splitStemExtension,
 } from "./media_model.js";
 import { logMediaPlayRejection } from "./media_playback_diagnostics.js";
+import { isSafeRasterArtworkMime } from "./media_security.js";
 import {
     LONG_SEEK_STEP_SECONDS,
     RESUME_REPORT_INTERVAL_MS,
@@ -526,6 +527,7 @@ export function createAudioViewportController(options) {
         void extractAudioArtworkForFile({
             file: capturedFile,
             globalObject,
+            log,
             signal: abortController.signal,
             transport: options.transport,
         })
@@ -541,7 +543,8 @@ export function createAudioViewportController(options) {
                     !prefs.audioShowEmbeddedArtwork ||
                     getMediaSourceKey(currentFile) !== capturedSourceKey ||
                     (shell?.getVaultEpoch?.() ?? null) !== capturedEpoch ||
-                    artwork === null
+                    artwork === null ||
+                    !isSafeRasterArtworkMime(artwork.mimeType)
                 ) {
                     return;
                 }

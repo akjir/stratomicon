@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -25,6 +26,7 @@ use ureq::http::{Method, Request as HttpRequest, Response as UreqResponse};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body, Error as UreqError};
 
+use crate::secret_store::SecretString;
 use crate::settings::MAX_SETTINGS_SCOPES;
 use crate::sync::credentials::WebDavAuth;
 use crate::sync::remote::{
@@ -33,15 +35,19 @@ use crate::sync::remote::{
     SHARED_VAULT_PLUGIN_SETTINGS_COLLECTION_PATH, SHARED_VAULT_SETTINGS_REMOTE_PATH,
 };
 use crate::sync::webdav_config::{
-    sanitize_webdav_error_text, validate_webdav_object_path, ValidatedWebDavEndpoint, WebDavConfig,
-    WebDavConnectionTestResult, MAX_WEBDAV_CONNECT_TIMEOUT_MS, MAX_WEBDAV_REQUEST_TIMEOUT_MS,
-    MAX_WEBDAV_RETRIES, MAX_WEBDAV_RETRY_BASE_DELAY_MS, MIN_WEBDAV_CONNECT_TIMEOUT_MS,
-    MIN_WEBDAV_REQUEST_TIMEOUT_MS,
+    sanitize_webdav_error_text_with_secrets, validate_webdav_object_path, ValidatedWebDavEndpoint,
+    WebDavConfig, WebDavConnectionTestResult, MAX_WEBDAV_CONNECT_TIMEOUT_MS,
+    MAX_WEBDAV_REQUEST_TIMEOUT_MS, MAX_WEBDAV_RETRIES, MAX_WEBDAV_RETRY_BASE_DELAY_MS,
+    MIN_WEBDAV_CONNECT_TIMEOUT_MS, MIN_WEBDAV_REQUEST_TIMEOUT_MS,
 };
 use crate::sync::webdav_xml::{
     parse_http_or_iso_timestamp, parse_propfind_multistatus, DavPropfindEntry,
     MAX_PROPFIND_XML_BYTES,
 };
+
+/// Payload threshold (`64 KiB`) above which `IfNoneMatch` `PUT` pre-creates unknown parent
+/// collections via `MKCOL` first so large uploads are not transmitted twice on `409`/`404`.
+const LARGE_PUT_MKCOL_PREFLIGHT_BYTES: usize = 64 * 1024;
 
 /// Maximum collection nesting depth traversed during `PROPFIND` `Depth: 1` BFS discovery.
 const MAX_COLLECTION_DEPTH: usize = 64;
@@ -49,8 +55,17 @@ const MAX_COLLECTION_DEPTH: usize = 64;
 /// Maximum concurrent `PROPFIND` collection requests issued per BFS level to avoid `423 Locked` storms.
 const MAX_CONCURRENT_LIST_REQUESTS: usize = 4;
 
+/// Maximum unread response body size (`8 KiB`) drained before dropping to preserve HTTP/1.1 keep-alive.
+const MAX_DRAIN_KEEPALIVE_BYTES: usize = 8 * 1024;
+
+/// Maximum number of verified remote collection URLs cached per [`WebDavRemote`] instance.
+const MAX_KNOWN_REMOTE_COLLECTIONS: usize = 4_096;
+
 /// Maximum full-BFS restarts when a child collection disappears mid-listing (`HTTP 404`).
 const MAX_LIST_DRIFT_RETRIES: usize = 1;
+
+/// Upper cap (`4 MiB`) on upfront `Vec::with_capacity` pre-allocation from untrusted `Content-Length`.
+const MAX_PREALLOC_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum total collections visited during a single `PROPFIND` `Depth: 1` BFS traversal.
 const MAX_REMOTE_COLLECTIONS: usize = 50_000;
@@ -93,13 +108,28 @@ pub struct WebDavRetryDiagnostic {
     pub status: Option<u16>,
 }
 
+impl WebDavRetryDiagnostic {
+    /// Populates structured non-secret diagnostic log fields for `sync.webdav.retry`.
+    pub fn populate_log_fields(&self, fields: &mut BTreeMap<String, String>) {
+        fields.insert("method".to_owned(), self.method.clone());
+        fields.insert("attempt".to_owned(), self.attempt.to_string());
+        fields.insert("delay_ms".to_owned(), self.delay_ms.to_string());
+        fields.insert("reason".to_owned(), self.reason.clone());
+        if let Some(status) = self.status {
+            fields.insert("status".to_owned(), status.to_string());
+        }
+    }
+}
+
 /// Production RFC 4918 `WebDAV` implementation of [`SyncRemote`].
 pub struct WebDavRemote {
     agent: Agent,
     auth: WebDavAuth,
+    auth_header: Option<SecretString>,
     config: WebDavConfig,
     endpoint: ValidatedWebDavEndpoint,
-    redaction_tokens: Vec<String>,
+    known_collections: Mutex<BTreeSet<String>>,
+    redaction_tokens: Vec<SecretString>,
     retry_events: Mutex<Vec<WebDavRetryDiagnostic>>,
     #[cfg(test)]
     sleep_recorder: Option<Mutex<Vec<u64>>>,
@@ -122,12 +152,16 @@ impl WebDavRemote {
     /// username, or interval rules.
     pub fn new(config: WebDavConfig, auth: WebDavAuth) -> Result<Self, RemoteError> {
         let endpoint = config.validate_endpoint()?;
-        if auth.is_configured() && auth.authorization_header_value().is_none() {
-            return Err(RemoteError::InvalidConfiguration {
-                reason: "WebDAV authentication credentials exceed maximum header size or contain invalid characters."
-                    .to_owned(),
-            });
-        }
+        let auth_header = if auth.is_configured() {
+            Some(auth.authorization_header_value().ok_or_else(|| {
+                RemoteError::InvalidConfiguration {
+                    reason: "WebDAV authentication credentials exceed maximum header size or contain invalid characters."
+                        .to_owned(),
+                }
+            })?)
+        } else {
+            None
+        };
         let connect_timeout = Duration::from_millis(
             config
                 .connect_timeout_ms
@@ -154,12 +188,14 @@ impl WebDavRemote {
             .user_agent(WEBDAV_USER_AGENT)
             .build();
         let agent = ureq_config.new_agent();
-        let redaction_tokens = auth.redaction_tokens();
+        let redaction_tokens = auth.redaction_secret_tokens();
         Ok(Self {
             agent,
             auth,
+            auth_header,
             config,
             endpoint,
+            known_collections: Mutex::new(BTreeSet::new()),
             redaction_tokens,
             retry_events: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -248,7 +284,7 @@ impl WebDavRemote {
 
     /// Returns secret redaction tokens bound to this remote client for error/event scrubbing.
     #[must_use]
-    pub(crate) fn redaction_tokens(&self) -> &[String] {
+    pub(crate) fn redaction_tokens(&self) -> &[SecretString] {
         &self.redaction_tokens
     }
 
@@ -283,6 +319,7 @@ impl WebDavRemote {
                 if let Ok(options_resp) = self.send_with_retry("OPTIONS", &root_url, &[], &[], true)
                 {
                     dav_header = extract_sanitized_header(&options_resp, "dav");
+                    drain_small_response_body(options_resp);
                 }
             }
             return WebDavConnectionTestResult {
@@ -299,6 +336,7 @@ impl WebDavRemote {
             };
         }
 
+        drain_small_response_body(response);
         if status == 404 && !self.endpoint.base_path().is_empty() {
             return self.probe_root_endpoint_for_missing_base(started);
         }
@@ -321,7 +359,8 @@ impl WebDavRemote {
             RemoteError::Unauthorized { .. } => "sync_auth_failed",
             _ => "sync_remote_unavailable",
         };
-        let sanitized = sanitize_webdav_error_text(&error.to_string(), &self.redaction_tokens);
+        let sanitized =
+            sanitize_webdav_error_text_with_secrets(&error.to_string(), &self.redaction_tokens);
         WebDavConnectionTestResult {
             base_collection_exists: false,
             base_path: self.endpoint.base_path().to_owned(),
@@ -336,19 +375,32 @@ impl WebDavRemote {
     }
 
     /// Ensures every missing parent collection (and `base_path` segment) exists top-down via
-    /// `MKCOL`, returning `true` when at least one parent path was created or confirmed to exist.
-    fn ensure_parent_collections(&self, normalized_path: &str) -> Result<bool, RemoteError> {
+    /// `MKCOL`, skipping already-verified collections unless `force_recheck` is set.
+    fn ensure_parent_collections(
+        &self,
+        normalized_path: &str,
+        force_recheck: bool,
+    ) -> Result<bool, RemoteError> {
         let parent_urls = self.endpoint.parent_collection_urls(normalized_path)?;
         if parent_urls.is_empty() {
             return Ok(false);
         }
+        if force_recheck {
+            self.forget_known_collections(&parent_urls);
+        }
         for collection_url in parent_urls {
+            if !force_recheck && self.is_known_collection(&collection_url) {
+                continue;
+            }
             let response = self.send_with_retry("MKCOL", &collection_url, &[], &[], true)?;
             let status = response.status().as_u16();
+            drain_small_response_body(response);
             match status {
-                // 201 Created, 200/204, 301/302 (trailing slash redirect), or 405 Method Not
-                // Allowed when the collection already exists (for example created concurrently).
-                200 | 201 | 204 | 301 | 302 | 405 => {}
+                // 201 Created, 200/204, or 405 Method Not Allowed when the collection already
+                // exists (for example created concurrently). Redirects (301/302) are rejected.
+                200 | 201 | 204 | 405 => {
+                    self.record_known_collection(collection_url);
+                }
                 409 => {
                     // Check if the collection already exists (for example concurrent MKCOL race);
                     // otherwise propagate the failure.
@@ -363,6 +415,7 @@ impl WebDavRemote {
                         true,
                     )?;
                     let probe_status = probe.status().as_u16();
+                    drain_small_response_body(probe);
                     if probe_status != 207 && probe_status != 200 {
                         let mapped_status =
                             if matches!(probe_status, 401 | 403 | 423 | 429 | 500..=599) {
@@ -372,6 +425,7 @@ impl WebDavRemote {
                             };
                         return Err(self.map_http_error_status(mapped_status, normalized_path));
                     }
+                    self.record_known_collection(collection_url);
                 }
                 other => return Err(self.map_http_error_status(other, normalized_path)),
             }
@@ -379,14 +433,67 @@ impl WebDavRemote {
         Ok(true)
     }
 
+    /// Removes `urls` from the verified remote-collection cache after an unexpected `404`/`409`.
+    fn forget_known_collections(&self, urls: &[String]) {
+        let mut guard = match self.known_collections.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for url in urls {
+            guard.remove(url);
+        }
+    }
+
+    /// Returns `true` when `collection_url` was previously confirmed to exist on the server.
+    fn is_known_collection(&self, collection_url: &str) -> bool {
+        let guard = match self.known_collections.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.contains(collection_url)
+    }
+
+    /// Records `collection_url` in the bounded verified remote-collection cache.
+    fn record_known_collection(&self, collection_url: String) {
+        let mut guard = match self.known_collections.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() < MAX_KNOWN_REMOTE_COLLECTIONS {
+            guard.insert(collection_url);
+        }
+    }
+
+    /// Records all parent collection URLs of `normalized_path` as verified after a successful `PUT`.
+    fn record_known_parent_collections(&self, normalized_path: &str) {
+        let Ok(parent_urls) = self.endpoint.parent_collection_urls(normalized_path) else {
+            return;
+        };
+        if parent_urls.is_empty() {
+            return;
+        }
+        let mut guard = match self.known_collections.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for url in parent_urls {
+            if guard.len() >= MAX_KNOWN_REMOTE_COLLECTIONS {
+                break;
+            }
+            guard.insert(url);
+        }
+    }
+
     /// Executes a lightweight `HEAD` (falling back to `PROPFIND Depth: 0`) to fetch the current
     /// server `ETag` when a `WebDAV` server omits `ETag` on `PUT` or `PROPFIND` responses.
     fn fetch_etag_fallback(&self, url: &str, path: &str) -> Result<RemoteEtag, RemoteError> {
         let head_response = self.send_with_retry("HEAD", url, &[], &[], true)?;
         let head_status = head_response.status().as_u16();
+        let head_etag = extract_response_etag(&head_response);
+        drain_small_response_body(head_response);
         match head_status {
             200..=299 => {
-                if let Some(etag) = extract_response_etag(&head_response) {
+                if let Some(etag) = head_etag {
                     return Ok(etag);
                 }
             }
@@ -407,6 +514,7 @@ impl WebDavRemote {
         )?;
         let propfind_status = propfind_response.status().as_u16();
         if propfind_status != 207 && propfind_status != 200 {
+            drain_small_response_body(propfind_response);
             return Err(self.map_http_error_status(propfind_status, path));
         }
         let entries = read_and_validate_propfind_xml(propfind_response)?;
@@ -459,7 +567,7 @@ impl WebDavRemote {
                 message: format!("WebDAV server returned HTTP {status}."),
             },
             other => RemoteError::Io {
-                message: sanitize_webdav_error_text(
+                message: sanitize_webdav_error_text_with_secrets(
                     &format!("Unexpected WebDAV HTTP status {other} for '{path}'."),
                     &self.redaction_tokens,
                 ),
@@ -474,13 +582,13 @@ impl WebDavRemote {
                 message: format!("WebDAV request timed out for '{path_hint}'."),
             },
             UreqError::HostNotFound | UreqError::ConnectionFailed => RemoteError::Unavailable {
-                message: sanitize_webdav_error_text(
+                message: sanitize_webdav_error_text_with_secrets(
                     &format!("Could not connect to WebDAV server: {error}"),
                     &self.redaction_tokens,
                 ),
             },
             UreqError::Tls(_) => RemoteError::Unavailable {
-                message: sanitize_webdav_error_text(
+                message: sanitize_webdav_error_text_with_secrets(
                     &format!("WebDAV TLS verification failed: {error}"),
                     &self.redaction_tokens,
                 ),
@@ -490,13 +598,13 @@ impl WebDavRemote {
                 path: path_hint.to_owned(),
             },
             UreqError::Io(io_error) => RemoteError::Unavailable {
-                message: sanitize_webdav_error_text(
+                message: sanitize_webdav_error_text_with_secrets(
                     &format!("WebDAV network I/O error: {io_error}"),
                     &self.redaction_tokens,
                 ),
             },
             other => RemoteError::Io {
-                message: sanitize_webdav_error_text(
+                message: sanitize_webdav_error_text_with_secrets(
                     &format!("WebDAV transport error: {other}"),
                     &self.redaction_tokens,
                 ),
@@ -513,6 +621,7 @@ impl WebDavRemote {
         };
         let status = response.status().as_u16();
         let dav_header = extract_sanitized_header(&response, "dav");
+        drain_small_response_body(response);
         if (200..300).contains(&status) && dav_header.is_some() {
             return WebDavConnectionTestResult {
                 base_collection_exists: false,
@@ -560,6 +669,7 @@ impl WebDavRemote {
                     ok: true,
                 };
             }
+            drain_small_response_body(propfind_response);
             if matches!(propfind_status, 401 | 403) {
                 let mapped = self.map_http_error_status(propfind_status, "<endpoint-root>");
                 return self.build_test_error_result(started, Some(propfind_status), &mapped);
@@ -598,13 +708,7 @@ impl WebDavRemote {
 
         for attempt in 0..total_attempts {
             let mut builder = HttpRequest::builder().method(method.clone()).uri(url);
-            if self.auth.is_configured() {
-                let auth_value = self.auth.authorization_header_value().ok_or_else(|| {
-                    RemoteError::InvalidConfiguration {
-                        reason: "WebDAV authentication credentials could not be encoded into an Authorization header."
-                            .to_owned(),
-                    }
-                })?;
+            if let Some(auth_value) = &self.auth_header {
                 builder = builder.header("Authorization", auth_value.expose_str());
             }
             for &(name, value) in headers {
@@ -621,6 +725,7 @@ impl WebDavRemote {
                         || (allow_transport_retry && matches!(status, 502 | 504));
                     if is_transient_status && attempt + 1 < total_attempts {
                         let delay = compute_retry_delay_ms(&response, base_delay_ms, attempt);
+                        drain_small_response_body(response);
                         let reason = match status {
                             423 => "http_423_locked",
                             429 => "http_429_rate_limited",
@@ -736,6 +841,7 @@ impl WebDavRemote {
         };
         let status = response.status().as_u16();
         if status == 404 {
+            drain_small_response_body(response);
             if current_collection.is_empty() {
                 let missing_path = if self.endpoint.base_path().is_empty() {
                     "/".to_owned()
@@ -749,6 +855,7 @@ impl WebDavRemote {
             return CollectionPropfindOutcome::Drift404;
         }
         if status != 207 && status != 200 {
+            drain_small_response_body(response);
             let path_label = if current_collection.is_empty() {
                 "/"
             } else {
@@ -758,25 +865,23 @@ impl WebDavRemote {
                 self.map_http_error_status(status, path_label),
             );
         }
+        self.record_known_collection(url);
         match read_and_validate_propfind_xml(response) {
             Ok(entries) => CollectionPropfindOutcome::Entries(entries),
             Err(error) => CollectionPropfindOutcome::Error(error),
         }
     }
 
-    /// Validates `Content-Length`, extracts `Last-Modified`, and reads a bounded `GET` response body.
+    /// Validates `Content-Length`, pre-allocates the body buffer, extracts `Last-Modified`, and
+    /// reads a bounded `GET` response body.
     fn read_bounded_get_body(
         &self,
         response: UreqResponse<Body>,
         normalized: &str,
     ) -> Result<(Vec<u8>, Option<NomUtcTimestamp>), RemoteError> {
         let max_read = u64::try_from(MAX_REMOTE_OBJECT_BYTES).unwrap_or(u64::MAX);
-        if let Some(content_length) = response
-            .headers()
-            .get("content-length")
-            .and_then(|val| val.to_str().ok())
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-        {
+        let validated_length = parse_content_length_header(&response);
+        if let Some(content_length) = validated_length {
             if content_length > max_read {
                 return Err(RemoteError::LimitExceeded {
                     limit: MAX_REMOTE_OBJECT_BYTES,
@@ -789,12 +894,18 @@ impl WebDavRemote {
             .get("last-modified")
             .and_then(|val| val.to_str().ok())
             .and_then(parse_http_or_iso_timestamp);
-        let bytes = response
+        let initial_capacity = validated_length
+            .and_then(|length| usize::try_from(length).ok())
+            .map_or(0, |length| length.min(MAX_PREALLOC_BODY_BYTES));
+        let mut bytes = Vec::with_capacity(initial_capacity);
+        let mut reader = response
             .into_body()
             .into_with_config()
             .limit(max_read)
-            .read_to_vec()
-            .map_err(|error| self.map_ureq_error(&error, normalized))?;
+            .reader();
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|io_error| self.map_ureq_error(&UreqError::from(io_error), normalized))?;
         if bytes.len() > MAX_REMOTE_OBJECT_BYTES {
             return Err(RemoteError::LimitExceeded {
                 limit: MAX_REMOTE_OBJECT_BYTES,
@@ -853,7 +964,8 @@ impl SyncRemote for WebDavRemote {
             let mut current_level: Vec<String> = vec![String::new()];
             let mut depth: usize = 0;
             let mut visited: BTreeSet<String> = BTreeSet::new();
-            let mut objects: BTreeMap<String, RemoteObjectMeta> = BTreeMap::new();
+            let mut objects: BTreeMap<String, (RemoteEtag, Option<NomUtcTimestamp>, u64)> =
+                BTreeMap::new();
             visited.insert(String::new());
 
             while !current_level.is_empty() {
@@ -943,7 +1055,11 @@ impl SyncRemote for WebDavRemote {
                             parsed
                         } else {
                             let file_url = self.endpoint.object_url(&normalized_file)?;
-                            self.fetch_etag_fallback(&file_url, &normalized_file)?
+                            match self.fetch_etag_fallback(&file_url, &normalized_file) {
+                                Ok(found) => found,
+                                Err(RemoteError::NotFound { .. }) => continue,
+                                Err(error) => return Err(error),
+                            }
                         };
                         if !objects.contains_key(&normalized_file)
                             && objects.len() >= MAX_REMOTE_OBJECTS
@@ -954,13 +1070,8 @@ impl SyncRemote for WebDavRemote {
                             });
                         }
                         objects.insert(
-                            normalized_file.clone(),
-                            RemoteObjectMeta {
-                                etag,
-                                modified_utc: entry.last_modified,
-                                path: normalized_file,
-                                size_bytes: entry.content_length.unwrap_or(0),
-                            },
+                            normalized_file,
+                            (etag, entry.last_modified, entry.content_length.unwrap_or(0)),
                         );
                     }
                 }
@@ -968,7 +1079,17 @@ impl SyncRemote for WebDavRemote {
                 depth += 1;
             }
 
-            return Ok(objects.into_values().collect());
+            return Ok(objects
+                .into_iter()
+                .map(
+                    |(path, (etag, modified_utc, size_bytes))| RemoteObjectMeta {
+                        etag,
+                        modified_utc,
+                        path,
+                        size_bytes,
+                    },
+                )
+                .collect());
         }
 
         Err(RemoteError::Unavailable {
@@ -977,9 +1098,17 @@ impl SyncRemote for WebDavRemote {
     }
 
     fn list_shared_settings_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
-        let mut objects: BTreeMap<String, RemoteObjectMeta> = BTreeMap::new();
+        let mut objects: BTreeMap<String, (RemoteEtag, Option<NomUtcTimestamp>, u64)> =
+            BTreeMap::new();
         if let Some(global_meta) = self.head_object(SHARED_VAULT_SETTINGS_REMOTE_PATH)? {
-            objects.insert(global_meta.path.clone(), global_meta);
+            objects.insert(
+                global_meta.path,
+                (
+                    global_meta.etag,
+                    global_meta.modified_utc,
+                    global_meta.size_bytes,
+                ),
+            );
         }
 
         let plugins_url = self.endpoint.shared_plugin_settings_collection_url();
@@ -995,13 +1124,26 @@ impl SyncRemote for WebDavRemote {
         )?;
         let status = response.status().as_u16();
         if matches!(status, 404 | 409) {
-            return Ok(objects.into_values().collect());
+            drain_small_response_body(response);
+            return Ok(objects
+                .into_iter()
+                .map(
+                    |(path, (etag, modified_utc, size_bytes))| RemoteObjectMeta {
+                        etag,
+                        modified_utc,
+                        path,
+                        size_bytes,
+                    },
+                )
+                .collect());
         }
         if status != 207 && status != 200 {
+            drain_small_response_body(response);
             return Err(
                 self.map_http_error_status(status, SHARED_VAULT_PLUGIN_SETTINGS_COLLECTION_PATH)
             );
         }
+        self.record_known_collection(plugins_url);
 
         let entries = read_and_validate_propfind_xml(response)?;
         let mut plugin_count: usize = 0;
@@ -1035,16 +1177,21 @@ impl SyncRemote for WebDavRemote {
                 plugin_count = plugin_count.saturating_add(1);
             }
             objects.insert(
-                relative_path.clone(),
-                RemoteObjectMeta {
-                    etag,
-                    modified_utc: entry.last_modified,
-                    path: relative_path,
-                    size_bytes: entry.content_length.unwrap_or(0),
-                },
+                relative_path,
+                (etag, entry.last_modified, entry.content_length.unwrap_or(0)),
             );
         }
-        Ok(objects.into_values().collect())
+        Ok(objects
+            .into_iter()
+            .map(
+                |(path, (etag, modified_utc, size_bytes))| RemoteObjectMeta {
+                    etag,
+                    modified_utc,
+                    path,
+                    size_bytes,
+                },
+            )
+            .collect())
     }
 
     fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
@@ -1053,9 +1200,11 @@ impl SyncRemote for WebDavRemote {
         let response = self.send_with_retry("GET", &url, &[], &[], true)?;
         let status = response.status().as_u16();
         if status == 404 {
+            drain_small_response_body(response);
             return Ok(None);
         }
         if status != 200 {
+            drain_small_response_body(response);
             return Err(self.map_http_error_status(status, &normalized));
         }
 
@@ -1073,9 +1222,9 @@ impl SyncRemote for WebDavRemote {
             }));
         }
 
-        // `GET` omitted `ETag`: drop the unvalidated stream, probe `ETag` via `HEAD`/`PROPFIND`,
-        // and re-issue one bounded `GET` guarded by `If-Match` so bytes match the validator.
-        drop(response);
+        // `GET` omitted `ETag`: drain small unvalidated bodies (or drop large ones), probe `ETag`
+        // via `HEAD`/`PROPFIND`, and re-issue one bounded `GET` guarded by `If-Match`.
+        drain_small_response_body(response);
         let fallback_etag = match self.fetch_etag_fallback(&url, &normalized) {
             Ok(found) => found,
             Err(RemoteError::NotFound { .. }) => return Ok(None),
@@ -1090,9 +1239,11 @@ impl SyncRemote for WebDavRemote {
         )?;
         let matched_status = matched_response.status().as_u16();
         if matched_status == 404 {
+            drain_small_response_body(matched_response);
             return Ok(None);
         }
         if matched_status == 412 {
+            drain_small_response_body(matched_response);
             return Err(RemoteError::Unavailable {
                 message: format!(
                     "WebDAV object '{normalized}' changed concurrently while validating missing GET ETag (HTTP 412)."
@@ -1100,6 +1251,7 @@ impl SyncRemote for WebDavRemote {
             });
         }
         if matched_status != 200 {
+            drain_small_response_body(matched_response);
             return Err(self.map_http_error_status(matched_status, &normalized));
         }
         let etag = extract_response_etag(&matched_response).unwrap_or(fallback_etag);
@@ -1121,21 +1273,18 @@ impl SyncRemote for WebDavRemote {
         let url = self.endpoint.object_url(&normalized)?;
         let response = self.send_with_retry("HEAD", &url, &[], &[], true)?;
         let status = response.status().as_u16();
+        let modified_utc = response
+            .headers()
+            .get("last-modified")
+            .and_then(|val| val.to_str().ok())
+            .and_then(parse_http_or_iso_timestamp);
+        let size_bytes = parse_content_length_header(&response).unwrap_or(0);
+        let head_etag = extract_response_etag(&response);
+        drain_small_response_body(response);
         match status {
             404 => return Ok(None),
             200..=299 => {
-                let modified_utc = response
-                    .headers()
-                    .get("last-modified")
-                    .and_then(|val| val.to_str().ok())
-                    .and_then(parse_http_or_iso_timestamp);
-                let size_bytes = response
-                    .headers()
-                    .get("content-length")
-                    .and_then(|val| val.to_str().ok())
-                    .and_then(|raw| raw.trim().parse::<u64>().ok())
-                    .unwrap_or(0);
-                if let Some(etag) = extract_response_etag(&response) {
+                if let Some(etag) = head_etag {
                     return Ok(Some(RemoteObjectMeta {
                         etag,
                         modified_utc,
@@ -1160,9 +1309,11 @@ impl SyncRemote for WebDavRemote {
         )?;
         let propfind_status = propfind_response.status().as_u16();
         if propfind_status == 404 {
+            drain_small_response_body(propfind_response);
             return Ok(None);
         }
         if propfind_status != 207 && propfind_status != 200 {
+            drain_small_response_body(propfind_response);
             return Err(self.map_http_error_status(propfind_status, &normalized));
         }
         let entries = read_and_validate_propfind_xml(propfind_response)?;
@@ -1207,25 +1358,63 @@ impl SyncRemote for WebDavRemote {
             PutCondition::IfNoneMatch => None,
         };
 
+        // For large first-time uploads, ensure unknown parent collections exist via MKCOL before
+        // streaming a multi-MiB body twice on 409/404.
+        if matches!(condition, PutCondition::IfNoneMatch)
+            && bytes.len() >= LARGE_PUT_MKCOL_PREFLIGHT_BYTES
+        {
+            let parent_urls = self.endpoint.parent_collection_urls(&normalized)?;
+            if parent_urls
+                .iter()
+                .any(|parent| !self.is_known_collection(parent))
+            {
+                let _ = self.ensure_parent_collections(&normalized, false)?;
+            }
+        }
+
         let mut response = self.execute_put_once(&url, bytes, &condition)?;
         let mut status = response.status().as_u16();
 
         if status == 409 || status == 404 {
-            // RFC 4918: 409 Conflict (and 404 Not Found on servers such as Nginx WebDAV) on PUT
-            // indicates missing parent collection(s). Ensure all parents exist via MKCOL and retry
-            // once; root-level paths with no parent collections fall through to status mapping.
-            let ensured_parents = self.ensure_parent_collections(&normalized)?;
+            drain_small_response_body(response);
+            // If-Match targets an already-existing object: 404/409 means the remote object was
+            // deleted or replaced concurrently, so map directly to PreconditionFailed without MKCOL.
+            if matches!(condition, PutCondition::IfMatch(_)) {
+                return Err(RemoteError::PreconditionFailed {
+                    actual: None,
+                    expected,
+                    path: normalized,
+                });
+            }
+            // RFC 4918: 409 Conflict (and 404 Not Found on servers such as Nginx WebDAV) on
+            // If-None-Match PUT indicates missing parent collection(s). Ensure parents via MKCOL
+            // and retry once; root-level paths with no parent collections fall through.
+            let ensured_parents = self.ensure_parent_collections(&normalized, true)?;
             if ensured_parents {
                 response = self.execute_put_once(&url, bytes, &condition)?;
                 status = response.status().as_u16();
+            } else {
+                return match status {
+                    409 => Err(RemoteError::PreconditionFailed {
+                        actual: None,
+                        expected,
+                        path: normalized,
+                    }),
+                    other => Err(self.map_http_error_status(other, &normalized)),
+                };
             }
         }
 
+        let response_etag = extract_response_etag(&response);
+        drain_small_response_body(response);
         match status {
-            200 | 201 | 204 => match extract_response_etag(&response) {
-                Some(etag) => Ok(etag),
-                None => self.fetch_etag_fallback(&url, &normalized),
-            },
+            200 | 201 | 204 => {
+                self.record_known_parent_collections(&normalized);
+                match response_etag {
+                    Some(etag) => Ok(etag),
+                    None => self.fetch_etag_fallback(&url, &normalized),
+                }
+            }
             412 | 409 => Err(RemoteError::PreconditionFailed {
                 actual: None,
                 expected,
@@ -1246,6 +1435,7 @@ impl SyncRemote for WebDavRemote {
             true,
         )?;
         let status = response.status().as_u16();
+        drain_small_response_body(response);
         match status {
             200 | 202 | 204 | 404 => Ok(()),
             412 | 409 => Err(RemoteError::PreconditionFailed {
@@ -1258,22 +1448,29 @@ impl SyncRemote for WebDavRemote {
     }
 }
 
-/// Normalizes a raw HTTP or `PROPFIND` `ETag` token (handling weak `W/"..."`, strong `"..."`,
-/// and unquoted tokens) into a canonical quoted strong [`RemoteEtag`].
+/// Normalizes a raw HTTP or `PROPFIND` `ETag` token (handling RFC 9110 case-sensitive weak
+/// `W/"..."`, strong `"..."`, and unquoted server tokens) into a canonical quoted strong
+/// [`RemoteEtag`].
 #[must_use]
 pub fn normalize_webdav_etag(raw: &str) -> Option<RemoteEtag> {
     let trimmed = trim_http_ows(raw);
     if trimmed.is_empty() || trimmed.chars().any(is_forbidden_control_or_bidi) {
         return None;
     }
-    let without_weak = trimmed
-        .strip_prefix("W/")
-        .or_else(|| trimmed.strip_prefix("w/"))
-        .unwrap_or(trimmed);
-    let inner = without_weak
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or(without_weak);
+    let inner = if let Some(after_weak) = trimmed.strip_prefix("W/") {
+        // RFC 9110 Section 8.8.3: weak prefix is case-sensitive `W/` and MUST be followed by quotes.
+        after_weak
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))?
+    } else if trimmed.starts_with("w/") {
+        return None;
+    } else if trimmed.starts_with('"') || trimmed.ends_with('"') {
+        trimmed
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))?
+    } else {
+        trimmed
+    };
     if inner.is_empty() || inner.contains('"') || inner.chars().any(is_forbidden_control_or_bidi) {
         return None;
     }
@@ -1298,6 +1495,27 @@ fn compute_retry_delay_ms(
             .clamp(min_delay_ms, MAX_RETRY_AFTER_MS);
     }
     exponential_backoff_ms(base_delay_ms, attempt)
+}
+
+/// Drains up to [`MAX_DRAIN_KEEPALIVE_BYTES`] from an unread HTTP response body so `ureq` can
+/// return the HTTP/1.1 keep-alive connection to its pool instead of tearing down the TLS socket.
+fn drain_small_response_body(response: UreqResponse<Body>) {
+    let max_drain = u64::try_from(MAX_DRAIN_KEEPALIVE_BYTES).unwrap_or(u64::MAX);
+    if parse_content_length_header(&response).is_some_and(|length| length > max_drain) {
+        return;
+    }
+    let mut reader = response
+        .into_body()
+        .into_with_config()
+        .limit(max_drain)
+        .reader();
+    let mut scratch = [0_u8; 1_024];
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// Returns elapsed milliseconds since `started` clamped to `u64`.
@@ -1367,17 +1585,41 @@ fn is_transient_ureq_error(error: &UreqError) -> bool {
     }
 }
 
+/// Parses an optional numeric `Content-Length` HTTP header.
+fn parse_content_length_header(response: &UreqResponse<Body>) -> Option<u64> {
+    response
+        .headers()
+        .get("content-length")
+        .and_then(|val| val.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
 /// Reads a bounded `PROPFIND` `207 Multi-Status` XML body and parses it into [`DavPropfindEntry`] records.
 fn read_and_validate_propfind_xml(
     response: UreqResponse<Body>,
 ) -> Result<Vec<DavPropfindEntry>, RemoteError> {
     let limit = u64::try_from(MAX_PROPFIND_XML_BYTES).unwrap_or(u64::MAX);
-    let xml = response
+    let validated_length = parse_content_length_header(&response);
+    if let Some(content_length) = validated_length {
+        if content_length > limit {
+            return Err(RemoteError::LimitExceeded {
+                limit: MAX_PROPFIND_XML_BYTES,
+                path: "<propfind>".to_owned(),
+            });
+        }
+    }
+    let initial_capacity = validated_length
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(MAX_PREALLOC_BODY_BYTES));
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    let mut reader = response
         .into_body()
         .into_with_config()
         .limit(limit)
-        .read_to_string()
-        .map_err(|error| match error {
+        .reader();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|io_error| match UreqError::from(io_error) {
             UreqError::BodyExceedsLimit(_) => RemoteError::LimitExceeded {
                 limit: MAX_PROPFIND_XML_BYTES,
                 path: "<propfind>".to_owned(),
@@ -1387,6 +1629,10 @@ fn read_and_validate_propfind_xml(
                 reason: format!("Failed to read PROPFIND XML body: {other}"),
             },
         })?;
+    let xml = String::from_utf8(bytes).map_err(|_| RemoteError::CorruptData {
+        path: "<propfind>".to_owned(),
+        reason: "PROPFIND XML body is not valid UTF-8.".to_owned(),
+    })?;
     parse_propfind_multistatus(&xml)
 }
 
@@ -1543,6 +1789,10 @@ mod tests {
         assert!(normalize_webdav_etag("").is_none());
         assert!(normalize_webdav_etag("\"\"").is_none());
         assert!(normalize_webdav_etag("W/\"\"").is_none());
+        assert!(normalize_webdav_etag("w/\"lowercase-weak\"").is_none());
+        assert!(normalize_webdav_etag("W/unquoted-weak").is_none());
+        assert!(normalize_webdav_etag("\"unterminated").is_none());
+        assert!(normalize_webdav_etag("unopened\"").is_none());
         assert!(normalize_webdav_etag("\"bad\nline\"").is_none());
     }
 
@@ -2489,6 +2739,154 @@ mod tests {
         assert!(
             drift_server.peak_concurrency() <= MAX_CONCURRENT_LIST_REQUESTS,
             "drift restart must preserve <= {MAX_CONCURRENT_LIST_REQUESTS} concurrency cap"
+        );
+    }
+
+    #[test]
+    fn list_objects_skips_vanished_object_when_etag_fallback_returns_not_found() {
+        let xml = concat!(
+            "<d:multistatus xmlns:d=\"DAV:\">",
+            "<d:response><d:href>/dav/Gone.nom</d:href><d:propstat><d:prop><d:getcontentlength>4</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            "<d:response><d:href>/dav/Alive.nom</d:href><d:propstat><d:prop><d:getetag>\"alive-1\"</d:getetag><d:getcontentlength>8</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            "</d:multistatus>"
+        );
+        let server = ScriptedHttpServer::start(vec![
+            http_response("207 Multi-Status", &[], xml),
+            http_response("404 Not Found", &[], ""),
+        ]);
+        let mut config = WebDavConfig::new(server.endpoint_url());
+        config.allow_insecure_local_http = true;
+        config.max_retries = 0;
+        let remote = WebDavRemote::new(config, WebDavAuth::None).expect("valid config");
+
+        let objects = remote
+            .list_objects()
+            .expect("list_objects must skip vanished file on ETag fallback 404");
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].path, "Alive.nom");
+        assert_eq!(objects[0].etag.as_str(), "\"alive-1\"");
+    }
+
+    #[test]
+    fn put_object_if_match_404_maps_directly_to_precondition_failed_and_mkcol_rejects_redirects() {
+        // 1. If-Match PUT receiving 404 maps straight to PreconditionFailed with zero MKCOL retries.
+        let server_if_match =
+            ScriptedHttpServer::start(vec![http_response("404 Not Found", &[], "")]);
+        let mut config_if_match = WebDavConfig::new(server_if_match.endpoint_url());
+        config_if_match.allow_insecure_local_http = true;
+        config_if_match.max_retries = 0;
+        let remote_if_match =
+            WebDavRemote::new(config_if_match, WebDavAuth::None).expect("valid config");
+        let if_match_result = remote_if_match.put_object(
+            "Notes/Deleted.nom",
+            b"updated",
+            PutCondition::IfMatch(RemoteEtag::new("\"v1\"").expect("etag")),
+        );
+        assert!(
+            matches!(if_match_result, Err(RemoteError::PreconditionFailed { .. })),
+            "If-Match 404 must map directly to PreconditionFailed, got {if_match_result:?}"
+        );
+        assert_eq!(server_if_match.requests().len(), 1);
+
+        // 2. MKCOL returning 301/302 redirect must fail instead of being treated as success.
+        for redirect_status in ["301 Moved Permanently", "302 Found"] {
+            let server_redirect = ScriptedHttpServer::start(vec![
+                http_response("409 Conflict", &[], ""),
+                http_response(redirect_status, &[("Location", "/dav/Notes/")], ""),
+            ]);
+            let mut config_redirect = WebDavConfig::new(server_redirect.endpoint_url());
+            config_redirect.allow_insecure_local_http = true;
+            config_redirect.max_retries = 0;
+            let remote_redirect =
+                WebDavRemote::new(config_redirect, WebDavAuth::None).expect("valid config");
+            let redirect_result =
+                remote_redirect.put_object("Notes/Item.nom", b"body", PutCondition::IfNoneMatch);
+            assert!(
+                matches!(redirect_result, Err(RemoteError::Io { .. })),
+                "MKCOL {redirect_status} must be rejected, got {redirect_result:?}"
+            );
+            assert_eq!(server_redirect.requests().len(), 2);
+        }
+    }
+
+    #[test]
+    fn large_if_none_match_put_preflights_mkcol_once_and_caches_known_collections() {
+        let large_payload = vec![b'A'; LARGE_PUT_MKCOL_PREFLIGHT_BYTES];
+        let server = ScriptedHttpServer::start(vec![
+            http_response("201 Created", &[], ""),
+            http_response("201 Created", &[("ETag", "\"big-1\"")], ""),
+            http_response("201 Created", &[("ETag", "\"big-2\"")], ""),
+        ]);
+        let mut config = WebDavConfig::new(server.endpoint_url());
+        config.allow_insecure_local_http = true;
+        config.max_retries = 0;
+        let remote = WebDavRemote::new(config, WebDavAuth::None).expect("valid config");
+
+        let etag1 = remote
+            .put_object("Assets/One.bin", &large_payload, PutCondition::IfNoneMatch)
+            .expect("first large put");
+        assert_eq!(etag1.as_str(), "\"big-1\"");
+
+        let etag2 = remote
+            .put_object("Assets/Two.bin", &large_payload, PutCondition::IfNoneMatch)
+            .expect("second large put in cached collection");
+        assert_eq!(etag2.as_str(), "\"big-2\"");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("MKCOL /dav/Assets/ "));
+        assert!(requests[1].starts_with("PUT /dav/Assets/One.bin "));
+        assert!(requests[2].starts_with("PUT /dav/Assets/Two.bin "));
+    }
+
+    #[test]
+    fn keep_alive_response_drain_reuses_single_tcp_connection_across_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keep-alive listener");
+        let port = listener.local_addr().expect("addr").port();
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted_connections);
+
+        let server_handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            accepted_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            for index in 0..2usize {
+                let request_head = read_http_request(&mut stream);
+                if request_head.is_empty() {
+                    break;
+                }
+                let body = "small-ok-body";
+                let response = format!(
+                    "HTTP/1.1 201 Created\r\nETag: \"e{index}\"\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut config = WebDavConfig::new(format!("http://127.0.0.1:{port}/dav"));
+        config.allow_insecure_local_http = true;
+        config.max_retries = 0;
+        let remote = WebDavRemote::new(config, WebDavAuth::None).expect("valid config");
+
+        let first = remote
+            .put_object("First.nom", b"a", PutCondition::IfNoneMatch)
+            .expect("first put");
+        assert_eq!(first.as_str(), "\"e0\"");
+        let second = remote
+            .put_object("Second.nom", b"b", PutCondition::IfNoneMatch)
+            .expect("second put on pooled connection");
+        assert_eq!(second.as_str(), "\"e1\"");
+
+        server_handle.join().expect("join keep-alive server");
+        assert_eq!(
+            accepted_connections.load(Ordering::SeqCst),
+            1,
+            "drained small responses must reuse the pooled HTTP/1.1 keep-alive connection"
         );
     }
 }

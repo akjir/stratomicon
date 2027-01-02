@@ -9,6 +9,7 @@
 import {
     attachInlineKeyHandlers,
     bindInlineEditTrigger,
+    createAppDocsToggle,
     resolveEntityLookup,
 } from "./block_ui_helpers.js";
 import {
@@ -95,7 +96,9 @@ export function renderHeadingBlockView(host, pluginContext) {
         return;
     }
     if (nom.isEditing && !nom.readOnly) {
-        host.replaceChildren(buildHeadingBlockEditor(documentObject, block, nom));
+        host.replaceChildren(
+            buildHeadingBlockEditor(documentObject, block, nom, pluginContext.ui ?? null)
+        );
         return;
     }
     host.replaceChildren(buildHeadingBlockResting(documentObject, block, nom));
@@ -343,12 +346,13 @@ function buildDividerBlockResting(documentObject, nom) {
  * @param {Document} documentObject DOM document factory.
  * @param {NomBlock} block Mutable heading block AST.
  * @param {NomHandlerViewContext} nom Block view context.
+ * @param {Readonly<StratomiconUiApi> | null} [ui] Optional host `STRAT-UI` kit.
  * @returns {HTMLDivElement}
  */
-function buildHeadingBlockEditor(documentObject, block, nom) {
+function buildHeadingBlockEditor(documentObject, block, nom, ui = null) {
     const wrapper = documentObject.createElement("div");
     wrapper.className = "field-stack";
-    wrapper.appendChild(buildHeadingControlsRow(documentObject, block, nom));
+    wrapper.appendChild(buildHeadingControlsRow(documentObject, block, nom, ui));
 
     const textInput = documentObject.createElement("input");
     textInput.type = "text";
@@ -419,28 +423,27 @@ function buildHeadingBlockResting(documentObject, block, nom) {
 }
 
 /**
- * Builds one checkbox control for the `heading` block editor.
+ * Builds one bubble toggle control (`role="switch"`, `.skit-toggle`) for the `heading` block editor.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host `STRAT-UI` kit.
  * @param {{ ariaLabel: string, checked: boolean, labelText: string, onChange: (checked: boolean) => void, title: string }} spec Toggle configuration.
- * @returns {{ checkbox: HTMLInputElement, label: HTMLLabelElement }}
+ * @returns {{ button: HTMLButtonElement & { checked: boolean }, root: HTMLElement, setDisabled: (disabled: boolean) => void }}
  */
-function buildHeadingCheckbox(documentObject, spec) {
-    const label = documentObject.createElement("label");
-    label.className = "heading-toggle-label";
-    label.title = spec.title;
-
-    const checkbox = documentObject.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.className = "checkbox-control";
-    checkbox.checked = spec.checked;
-    checkbox.setAttribute("aria-label", spec.ariaLabel);
-    checkbox.addEventListener("change", () => spec.onChange(checkbox.checked));
-    label.appendChild(checkbox);
-
-    const caption = documentObject.createElement("span");
-    caption.textContent = spec.labelText;
-    label.appendChild(caption);
-    return { checkbox, label };
+function buildHeadingToggle(documentObject, ui, spec) {
+    const toggle = createAppDocsToggle(documentObject, ui, {
+        ariaLabel: spec.ariaLabel,
+        checked: spec.checked,
+        className: "heading-toggle-label",
+        label: spec.labelText,
+        onChange: spec.onChange,
+        preventFocusLoss: true,
+        title: spec.title,
+    });
+    return {
+        button: toggle.button,
+        root: toggle.root,
+        setDisabled: toggle.setDisabled,
+    };
 }
 
 /**
@@ -449,9 +452,10 @@ function buildHeadingCheckbox(documentObject, spec) {
  * @param {Document} documentObject DOM document factory.
  * @param {NomBlock} block Mutable heading block AST.
  * @param {NomHandlerViewContext} nom Block view context.
+ * @param {Readonly<StratomiconUiApi> | null} [ui] Optional host `STRAT-UI` kit.
  * @returns {HTMLDivElement}
  */
-function buildHeadingControlsRow(documentObject, block, nom) {
+function buildHeadingControlsRow(documentObject, block, nom, ui = null) {
     const controlsRow = documentObject.createElement("div");
     controlsRow.className = "heading-controls-row";
 
@@ -469,7 +473,7 @@ function buildHeadingControlsRow(documentObject, block, nom) {
     levelSelect.value = String(initialLevel);
     controlsRow.appendChild(levelSelect);
 
-    const numberedControl = buildHeadingCheckbox(documentObject, {
+    const numberedControl = buildHeadingToggle(documentObject, ui, {
         ariaLabel: "Numbered heading",
         checked: getBlockFieldBool(block, "numbered", false),
         labelText: "Numbered",
@@ -484,9 +488,9 @@ function buildHeadingControlsRow(documentObject, block, nom) {
         },
         title: HEADING_NUMBERING_NOTE,
     });
-    controlsRow.appendChild(numberedControl.label);
+    controlsRow.appendChild(numberedControl.root);
 
-    const continuousControl = buildHeadingCheckbox(documentObject, {
+    const continuousControl = buildHeadingToggle(documentObject, ui, {
         ariaLabel: "Continuous numbering",
         checked: getBlockFieldBool(block, "continuous", true),
         labelText: "Continuous",
@@ -500,7 +504,7 @@ function buildHeadingControlsRow(documentObject, block, nom) {
         },
         title: "Continue numbering from previous headings, or uncheck to restart at 1.",
     });
-    controlsRow.appendChild(continuousControl.label);
+    controlsRow.appendChild(continuousControl.root);
 
     const numberingNote = documentObject.createElement("span");
     numberingNote.className = "muted-note heading-numbering-note";
@@ -511,10 +515,10 @@ function buildHeadingControlsRow(documentObject, block, nom) {
         const currentLevel = clampHeadingLevel(getBlockFieldInt(block, "level", 2));
         const supportsNumbering = currentLevel <= MAX_NUMBERED_HEADING_LEVEL;
         const isNumbered = getBlockFieldBool(block, "numbered", false);
-        numberedControl.checkbox.disabled = !supportsNumbering;
-        numberedControl.label.classList.toggle("heading-toggle-label-disabled", !supportsNumbering);
-        continuousControl.checkbox.disabled = !(supportsNumbering && isNumbered);
-        continuousControl.label.classList.toggle(
+        numberedControl.setDisabled(!supportsNumbering);
+        numberedControl.root.classList.toggle("heading-toggle-label-disabled", !supportsNumbering);
+        continuousControl.setDisabled(!(supportsNumbering && isNumbered));
+        continuousControl.root.classList.toggle(
             "heading-toggle-label-disabled",
             !(supportsNumbering && isNumbered)
         );

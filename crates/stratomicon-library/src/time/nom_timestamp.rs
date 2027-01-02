@@ -4,7 +4,7 @@
 //! Strict `NOM Base 1.0.0` second-precision UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, `0001..=9999`).
 
 use std::cmp::Ordering;
-use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::fmt::{Display, Formatter, Result as FmtResult, Write as _};
 use std::str::FromStr;
 
 use crate::time::calendar::{
@@ -65,15 +65,9 @@ impl NomUtcTimestamp {
     /// Formats this timestamp as exact 20-byte `YYYY-MM-DDTHH:MM:SSZ`.
     #[must_use]
     pub fn format_rfc3339_utc(self) -> String {
-        if let Some(buffer) = self.to_ascii_buffer() {
-            if let Ok(formatted) = std::str::from_utf8(&buffer) {
-                return formatted.to_owned();
-            }
-        }
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            self.year, self.month, self.day, self.hour, self.minute, self.second
-        )
+        let mut output = String::with_capacity(NOM_UTC_TIMESTAMP_LEN);
+        self.write_ascii_to(&mut output);
+        output
     }
 
     /// Converts signed UTC seconds relative to `1970-01-01T00:00:00Z` into a [`NomUtcTimestamp`].
@@ -149,6 +143,22 @@ impl NomUtcTimestamp {
         let time_seconds =
             i64::from(self.hour) * 3_600 + i64::from(self.minute) * 60 + i64::from(self.second);
         days * SECONDS_PER_DAY + time_seconds
+    }
+
+    /// Appends this timestamp as exact 20-byte ASCII `YYYY-MM-DDTHH:MM:SSZ` directly into
+    /// `output` without invoking `core::fmt` machinery on valid timestamps.
+    pub fn write_ascii_to(self, output: &mut String) {
+        if let Some(buffer) = self.to_ascii_buffer() {
+            if let Ok(formatted) = std::str::from_utf8(&buffer) {
+                output.push_str(formatted);
+                return;
+            }
+        }
+        let _ = write!(
+            output,
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        );
     }
 
     /// Formats standard-width fields into a stack-allocated 20-byte ASCII buffer.
@@ -454,5 +464,22 @@ mod tests {
                 "advance_one_second must reject invalid timestamp `{invalid:?}`"
             );
         }
+    }
+
+    #[test]
+    fn write_ascii_to_appends_exact_twenty_byte_timestamp_without_truncating_prefix() {
+        let timestamp =
+            NomUtcTimestamp::parse_strict("2026-04-09T07:08:09Z").expect("valid timestamp");
+        let mut output = String::from("ts=");
+        timestamp.write_ascii_to(&mut output);
+        assert_eq!(output, "ts=2026-04-09T07:08:09Z");
+
+        let min_ts = NomUtcTimestamp::parse_strict("0001-01-01T00:00:00Z").expect("min valid");
+        let max_ts = NomUtcTimestamp::parse_strict("9999-12-31T23:59:59Z").expect("max valid");
+        let mut combined = String::with_capacity(NOM_UTC_TIMESTAMP_LEN * 2 + 1);
+        min_ts.write_ascii_to(&mut combined);
+        combined.push(' ');
+        max_ts.write_ascii_to(&mut combined);
+        assert_eq!(combined, "0001-01-01T00:00:00Z 9999-12-31T23:59:59Z");
     }
 }

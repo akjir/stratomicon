@@ -71,6 +71,7 @@ export async function applySearchAndFilter(runtime, controllers, paneId = null) 
 async function applySearchForPane(runtime, controllers, pane) {
     const { state } = runtime;
     const capturedGeneration = state.vaultGeneration;
+    const capturedCacheEpoch = state.searchCacheEpoch ?? 0;
     pane.searchRequestSeq = (pane.searchRequestSeq ?? 0) + 1;
     const capturedRequestSeq = pane.searchRequestSeq;
     pane.searchLoading = true;
@@ -113,12 +114,14 @@ async function applySearchForPane(runtime, controllers, pane) {
             state.searchLoading = false;
         }
         LAST_SEARCH_CACHE_KEY.set(pane, {
+            cacheEpoch: capturedCacheEpoch,
             filterDirective,
             query: searchQuery,
             tagFilter,
             vaultGeneration: capturedGeneration,
         });
         LAST_SEARCH_CACHE_KEY.set(state, {
+            cacheEpoch: capturedCacheEpoch,
             filterDirective,
             query: searchQuery,
             tagFilter,
@@ -471,12 +474,13 @@ function openQuickSwitcherCandidate(controllers, candidate, openInNewWindow) {
  */
 export function invalidateSearchCache(state) {
     if (state && typeof state === "object") {
+        state.searchCacheEpoch = (state.searchCacheEpoch ?? 0) + 1;
         LAST_SEARCH_CACHE_KEY.delete(state);
     }
 }
 
 /**
- * Returns true when search results are already populated for the current query, filter, and vault generation.
+ * Returns true when search results are already populated for the current query, filter, cache epoch, and vault generation.
  * @param {AppBaseState | null | undefined} state Shared workspace state.
  * @param {AppBasePaneRuntime | null} [pane] Optional target window runtime.
  * @returns {boolean}
@@ -493,8 +497,10 @@ export function isSearchCacheCurrent(state, pane = null) {
     const currentQuery = String((pane ? pane.searchQuery : state.searchQuery) ?? "").trim();
     const currentDirective = (pane ? pane.filterDirective : state.filterDirective) || "all";
     const currentTag = normalizeTagString(pane?.searchTagFilter ?? "");
+    const currentCacheEpoch = state.searchCacheEpoch ?? 0;
     return (
         cached.vaultGeneration === state.vaultGeneration &&
+        cached.cacheEpoch === currentCacheEpoch &&
         cached.filterDirective === currentDirective &&
         cached.query === currentQuery &&
         (cached.tagFilter ?? "") === currentTag

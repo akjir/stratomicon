@@ -184,11 +184,13 @@ pub fn mime_type_for_path(relative_path: &str) -> &'static str {
 
     match lowered.get(..extension_bytes.len()).unwrap_or_default() {
         b".css" => "text/css; charset=utf-8",
-        b".html" => "text/html; charset=utf-8",
+        b".htm" | b".html" => "text/html; charset=utf-8",
         b".js" | b".mjs" => "text/javascript; charset=utf-8",
         b".json" => "application/json; charset=utf-8",
         b".md" | b".nom" | b".txt" => "text/plain; charset=utf-8",
         b".vtt" => "text/vtt; charset=utf-8",
+        b".xhtml" => "application/xhtml+xml",
+        b".xml" => "application/xml",
         b".xmp" => "application/rdf+xml",
         b".avif" => "image/avif",
         b".bmp" => "image/bmp",

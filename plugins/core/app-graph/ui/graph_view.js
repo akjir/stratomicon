@@ -242,12 +242,18 @@ export function createGraphWorkspaceController(options) {
                 }
             } catch (error) {
                 if (!disposed && vaultGeneration === capturedGeneration) {
-                    const reason =
+                    const notifyMessage =
                         typeof error?.message === "string" && error.message.length > 0
                             ? error.message
                             : "Could not save graph presets.";
-                    void context.log?.warn?.("graph.presets_save_failed", { reason });
-                    shell.notify(reason, "error");
+                    void Promise.resolve(
+                        context.log?.warn?.(
+                            "graph.presets_save_failed",
+                            { code: extractSafeGraphErrorCode(error) },
+                            "Could not save graph presets."
+                        )
+                    ).catch(() => {});
+                    shell.notify(notifyMessage, "error");
                 }
             } finally {
                 inFlightPresetWrites = Math.max(0, inFlightPresetWrites - 1);
@@ -535,8 +541,13 @@ export function createGraphWorkspaceController(options) {
         void exportGraphAsPng({
             canvasElement: pane.canvasController.getCanvasElement(),
             documentObject,
+            edgeCount: pane.viewModel.edges.length,
             globalObject,
             log: context.log ?? null,
+            nodeCount: pane.viewModel.nodes.length,
+            onRegisterCleanup: (cleanup) => {
+                pane.disposers.push(cleanup);
+            },
             palette: activePalette,
             shell,
         });
@@ -557,6 +568,9 @@ export function createGraphWorkspaceController(options) {
             includeBackground,
             layout: snapshot.layout,
             log: context.log ?? null,
+            onRegisterCleanup: (cleanup) => {
+                pane.disposers.push(cleanup);
+            },
             palette: activePalette,
             shell,
             showArrows: snapshot.showArrows,
@@ -957,6 +971,7 @@ export function createGraphWorkspaceController(options) {
             onToggleGroupVisibility: (groupId) => toggleGroupVisibility(pane, groupId),
             presets: savedPresets,
             searchMatchCursor: pane.searchMatchCursor,
+            ui: context.ui ?? null,
             viewModel: pane.viewModel,
             windowState: pane.state,
         });
@@ -1339,6 +1354,7 @@ export function createGraphWorkspaceController(options) {
             documentObject,
             getPalette: () => activePalette,
             globalObject,
+            log: context.log ?? null,
             onCameraChanged: () => {
                 if (pane) {
                     scheduleCameraStateSave(pane);
@@ -1480,6 +1496,10 @@ export function createGraphWorkspaceController(options) {
             canvasController.setPaused(true, { silent: true });
         }
 
+        const existingPane = openWindows.get(windowId);
+        if (existingPane !== undefined) {
+            existingPane.disposePane();
+        }
         openWindows.set(windowId, pane);
         bindToolbarEvents(pane);
         if (headerActions && typeof windowShell.setHeaderActions === "function") {
@@ -1816,10 +1836,25 @@ export function createGraphWorkspaceController(options) {
         trimMemory() {
             savedWindowStates.clear();
             for (const pane of openWindows.values()) {
-                pane.canvasController.trimMemory();
+                pane.canvasController.trimMemory(
+                    pane.isTileHidden ? { releaseBackingStore: true } : null
+                );
             }
         },
     };
+}
+
+function extractSafeGraphErrorCode(error) {
+    if (error && typeof error === "object") {
+        const candidate = /** @type {{ code?: unknown, name?: unknown }} */ (error);
+        if (typeof candidate.code === "string" && candidate.code.trim().length > 0) {
+            return candidate.code.trim().slice(0, 64);
+        }
+        if (typeof candidate.name === "string" && candidate.name.trim().length > 0) {
+            return candidate.name.trim().slice(0, 64);
+        }
+    }
+    return "unknown";
 }
 
 function registerDomListener(disposers, target, eventType, listener) {

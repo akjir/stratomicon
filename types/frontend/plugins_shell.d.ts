@@ -1160,6 +1160,16 @@ interface ClipboardTargetSpec {
     priority?: number;
 }
 
+/** Ambient augmentation adding `maxBytes` budget metadata onto `PluginThumbnailPoolOptions` / `PluginThumbnailPoolStats`. */
+interface PluginThumbnailPoolOptions {
+    maxBytes?: number;
+}
+
+interface PluginThumbnailPoolStats {
+    cachedBytes?: number;
+    maxBytes?: number;
+}
+
 /** Unified host-brokered clipboard API exposed as `context.shell.clipboard`. */
 interface ShellClipboardApi {
     clear: () => Promise<boolean> | boolean;
@@ -1185,6 +1195,19 @@ interface ShellClipboardApi {
     writeImage?: (pngBase64: string) => Promise<boolean>;
 }
 
+/** Read-only metadata snapshot for a registered clipboard `Paste as` action. */
+interface ClipboardRegisteredActionSnapshot {
+    readonly accepts: ReadonlyArray<string>;
+    readonly actionId: string;
+    readonly icon: string | null;
+    readonly id: string;
+    readonly isCore: boolean;
+    readonly label: string;
+    readonly pluginId: string;
+    readonly priority: number;
+    readonly surfaces: ReadonlyArray<string>;
+}
+
 /** Internal Shell clipboard broker controller owned by `createShellHost`. */
 interface ShellClipboardController {
     clear: () => boolean;
@@ -1204,6 +1227,7 @@ interface ShellClipboardController {
         { clipboardActions: number; clipboardTargets: number }
     >;
     getInfo: () => Readonly<ClipboardInfo>;
+    listRegisteredActions?: () => ReadonlyArray<Readonly<ClipboardRegisteredActionSnapshot>>;
     onVaultEpochChanged: (nextVaultEpoch: number) => void;
     read: (requestingPluginId?: string | null) => Promise<Readonly<ClipboardReadResult> | null>;
     registerAction: (
@@ -1578,6 +1602,7 @@ interface TileWorkspaceStore {
     switchWorkspace: (workspaceId: number) => boolean;
     toggleMaximizeMode: (workspaceId?: number) => boolean;
     toggleSplitAxis: (windowId: string) => boolean;
+    trimMemory?: () => number;
     undoLastLayoutAction: () => boolean;
     unloadPluginWindows: (pluginId: string) => number;
     unregisterWindowType: (typeId: string) => boolean;
@@ -2021,6 +2046,7 @@ interface PluginBridgeDiagnosticsCollector {
 
 /** Live `blob:` object URL and thumbnail pool counts reported by one sandboxed iframe. */
 interface SandboxBlobCounts {
+    mediaBlobUrls?: number;
     moduleBlobUrls: number;
     thumbnailBlobUrls: number;
     thumbnailPoolEntries: number;
@@ -2444,19 +2470,32 @@ interface PluginSettingsApi {
 /** Plugin-scoped vault file mutation helper attached to `pluginContext.files`. */
 /** Options accepted by `context.files.createMediaUrlPool`. */
 interface PluginMediaUrlPoolOptions {
+    maxEntries?: number;
     signal?: AbortSignal | null;
 }
 
 /** Source descriptor accepted by `PluginMediaUrlPool.acquire`. */
 type PluginMediaUrlSource =
-    | { kind: "vault"; mimeType?: string; relativePath: string }
+    | {
+          kind: "vault";
+          maxBase64Bytes?: number;
+          mimeType?: string;
+          relativePath: string;
+          validateDecodedBytes?:
+              | ((bytes: Uint8Array, payloadMimeType?: string | null) => string | null)
+              | null;
+      }
     | {
           displayPath?: string;
           fileName?: string;
           fileUrl?: string | null;
           kind: "system";
+          maxBase64Bytes?: number;
           mimeType?: string;
           readBase64?: (() => Promise<{ bytesBase64?: string; mimeType?: string } | null>) | null;
+          validateDecodedBytes?:
+              | ((bytes: Uint8Array, payloadMimeType?: string | null) => string | null)
+              | null;
       };
 
 /** Resolved direct or Blob URL handle returned by `PluginMediaUrlPool.acquire`. */
@@ -2478,7 +2517,7 @@ interface PluginMediaUrlPool {
         options?: { mimeType?: string }
     ) => Promise<Readonly<PluginMediaUrlHandle> | null>;
     dispose: () => void;
-    getStats: () => Readonly<{ activeBlobUrls: number }>;
+    getStats: () => Readonly<{ activeBlobUrls: number; maxActiveBlobUrls?: number }>;
     trimMemory: () => void;
 }
 
@@ -2664,6 +2703,7 @@ interface ShellActionSpec {
     run: (actionContext?: Readonly<ShellActionContext> | null) => Promise<unknown> | unknown;
     shortLabel?: string;
     shortcut?: string;
+    shortcuts?: ReadonlyArray<string>;
     title: string;
     when?: (actionContext?: Readonly<ShellActionContext> | null) => boolean;
     whenContext?: Readonly<Record<string, boolean | number | string>>;
@@ -2687,11 +2727,51 @@ interface ShellCommandSnapshot {
 
 /** Public read-only action catalog snapshot exposed to context menus and menu configurators. */
 interface ShellActionSnapshot extends ShellCommandSnapshot {
+    canExecuteGlobally: boolean;
     contexts: ReadonlyArray<string>;
     danger: boolean;
+    hasDynamicCondition: boolean;
+    isBuiltIn: boolean;
+    isCore: boolean;
     menuGroup: string;
     menuOrder: number;
+    origin: "core" | "external" | "shell";
+    placements: ReadonlyArray<string>;
+    routing: "focused_window" | "spawn_or_focus" | null;
     shortLabel: string;
+    shortcuts: ReadonlyArray<string>;
+    sourceKind: "command" | "context_action";
+    windowTypeId: string | null;
+}
+
+/** Unified read-only catalog entry merging commands, context actions, ribbon actions, clipboard actions, and parameterized shortcuts. */
+interface ShellActionCatalogEntry {
+    readonly canExecuteGlobally: boolean;
+    readonly category: string;
+    readonly contexts: ReadonlyArray<string>;
+    readonly danger: boolean;
+    readonly description: string;
+    readonly hasDynamicCondition: boolean;
+    readonly icon: string;
+    readonly id: string;
+    readonly keywords: ReadonlyArray<string>;
+    readonly menuGroup: string;
+    readonly menuOrder: number;
+    readonly origin: "core" | "external" | "shell";
+    readonly placements: ReadonlyArray<string>;
+    readonly pluginId: string | null;
+    readonly routing: "focused_window" | "spawn_or_focus" | null;
+    readonly shortLabel: string;
+    readonly shortcut: string;
+    readonly shortcuts: ReadonlyArray<string>;
+    readonly sourceKind:
+        | "clipboard_action"
+        | "command"
+        | "context_action"
+        | "ribbon_action"
+        | "shortcut";
+    readonly title: string;
+    readonly windowTypeId: string | null;
 }
 
 /** Filter parameters accepted by `listAllActions` and `shell.listActions`. */
@@ -2754,6 +2834,7 @@ interface InternalActionEntry {
     run: (actionContext?: Readonly<ShellActionContext> | null) => Promise<unknown> | unknown;
     shortLabel: string;
     shortcut: string;
+    shortcuts: ReadonlyArray<string>;
     title: string;
     when: ((actionContext?: Readonly<ShellActionContext> | null) => boolean) | null;
     whenContext: Readonly<Record<string, boolean | number | string>> | null;
@@ -2765,6 +2846,7 @@ interface ShellActionRegistry {
     executeAction: (actionId: string, actionContext?: ShellActionContext | null) => boolean;
     executeCommand: (commandId: string) => boolean;
     getCommands: () => ReadonlyArray<Readonly<ShellCommandSnapshot>>;
+    getVersion?: () => number;
     listAllActions: (filter?: ShellActionListFilter) => ReadonlyArray<Readonly<ShellActionSnapshot>>;
     registerAction: (
         pluginId: string | null,
@@ -2793,7 +2875,10 @@ interface ShellActionRegistry {
             includeGlobal?: boolean;
         }
     ) => ReadonlyArray<Readonly<ResolvedShellAction>>;
+    subscribe: (listener: (version: number) => void) => () => void;
+    syncPresetCommands?: () => void;
     unregisterPluginCommands: (pluginId: string) => number;
+    readonly version: number;
 }
 
 /** Backward-compatible alias for `ShellActionRegistry`. */
@@ -3132,6 +3217,7 @@ interface ShellHostState {
     openingVaultToken: symbol | null;
     osMediaSessionCommandUnsubscribe: (() => void) | null;
     pendingFocusTraceMeta: { targetClass: string; targetTag: string; trigger: string } | null;
+    pendingFocusTrigger: string | null;
     platformCapabilities: PlatformCapabilities | null;
     pluginDescriptors: Map<string, PluginDescriptor>;
     pluginRuntimeErrors: Map<string, string>;
@@ -3253,6 +3339,7 @@ interface ShellPluginManager {
             string,
             {
                 activeFrames: number;
+                mediaBlobUrls?: number;
                 moduleBlobUrls: number;
                 thumbnailBlobUrls: number;
                 thumbnailPoolEntries: number;

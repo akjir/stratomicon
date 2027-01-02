@@ -8,6 +8,7 @@
  * fault-tolerant plugin state restoration, and sandboxed `context.state` capabilities.
  */
 
+import { logShellDiagnostic, startShellPerfSpan } from "./diagnostics.js";
 import {
     captureSinglePluginPayload,
     cloneJsonValue,
@@ -135,10 +136,7 @@ export function createShellSessionStateController(options) {
     };
 
     const logUiWarning = (eventName, fields) => {
-        if (typeof state.transport?.logEvent !== "function") {
-            return;
-        }
-        void state.transport.logEvent("warn", "ui", eventName, fields, null).catch(() => {});
+        logShellDiagnostic(state, "warn", "ui", eventName, fields, null);
     };
 
     const logPluginWarning = (pluginId, eventName, fields) => {
@@ -257,12 +255,15 @@ export function createShellSessionStateController(options) {
         const activeTransport = state.transport;
         const targetEpoch = batch.expectedVaultEpoch;
         const flushGen = runtime.flushGeneration;
+        const perfSpan = startShellPerfSpan(state, "ui", "shell.perf.session_flush");
+        let savedAny = false;
         try {
             const outcome = await persistBatchToTransport(activeTransport, batch, {
                 keepalive,
                 logPluginWarning,
                 logUiWarning,
             });
+            savedAny = outcome.savedAny;
             if (
                 outcome.savedAny &&
                 !runtime.disposed &&
@@ -278,6 +279,12 @@ export function createShellSessionStateController(options) {
             }
             return outcome.savedAny;
         } finally {
+            perfSpan.end(() => ({
+                keepalive,
+                plugin_count: batch.plugins ? Object.keys(batch.plugins).length : 0,
+                saved: savedAny,
+                shell_dirty: Boolean(batch.shell),
+            }));
             for (const [pluginId, payload] of manualPayloads.entries()) {
                 if (runtime.inFlightManualPayloads.get(pluginId) === payload) {
                     runtime.inFlightManualPayloads.delete(pluginId);

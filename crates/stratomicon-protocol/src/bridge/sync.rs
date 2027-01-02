@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use stratomicon_core::{
     ConfigureWebDavSyncRequest, CoreApi, CoreError, HostSecretStore, LogLevel, LogSubsystem,
-    PreparedSyncRun, ResolveSyncConflictRequest, SyncCoreAccess, SyncCredentialProvider,
-    SyncCycleSummary, SyncEngine, SyncError, TestWebDavConnectionRequest, WebDavRemote,
+    PerfTraceSpan, PreparedSyncRun, SyncCoreAccess, SyncCredentialProvider, SyncCycleSummary,
+    SyncEngine, SyncError, TestWebDavConnectionRequest, WebDavRemote,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -59,16 +59,21 @@ impl CoreBridge {
         .map(SyncConflictDetailDto::from)
     }
 
-    /// Returns the aggregate synchronization status snapshot for the active vault.
+    /// Returns the aggregate synchronization status snapshot for the active vault, executing
+    /// manifest I/O and OS keyring availability probing off the [`CoreApi`] mutex.
     ///
     /// # Errors
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or reading `.stratomicon/sync/` fails.
     pub fn get_sync_status(&self) -> Result<SyncStatusDto, CoreBridgeError> {
-        self.read_core("get_sync_status", |api| {
-            api.get_sync_status().map_err(SyncError::into_core_error)
-        })
-        .map(SyncStatusDto::from)
+        let prepared = self.read_core("get_sync_status.prepare", |api| {
+            api.prepare_get_sync_status()
+                .map_err(SyncError::into_core_error)
+        })?;
+        let status = prepared
+            .execute_off_lock()
+            .map_err(SyncError::into_core_error)?;
+        Ok(SyncStatusDto::from(status))
     }
 
     /// Returns the sanitized vault-local `WebDAV` configuration snapshot (never exposing secrets).
@@ -114,7 +119,7 @@ impl CoreBridge {
         &self,
         request_dto: ResolveSyncConflictRequestDto,
     ) -> Result<ResolveSyncConflictResultDto, CoreBridgeError> {
-        let request = ResolveSyncConflictRequest::from(request_dto);
+        let request = request_dto.try_into_core()?;
         self.mutate_core("resolve_sync_conflict", |api| {
             api.resolve_sync_conflict(&request)
         })
@@ -184,15 +189,7 @@ impl CoreBridge {
                 LogSubsystem::Sync,
                 "sync.webdav.retry",
                 None,
-                |fields| {
-                    fields.insert("method".to_owned(), retry.method);
-                    fields.insert("attempt".to_owned(), retry.attempt.to_string());
-                    fields.insert("delay_ms".to_owned(), retry.delay_ms.to_string());
-                    fields.insert("reason".to_owned(), retry.reason);
-                    if let Some(status) = retry.status {
-                        fields.insert("status".to_owned(), status.to_string());
-                    }
-                },
+                |fields| retry.populate_log_fields(fields),
             );
         }
         let level = if result.ok {
@@ -206,27 +203,14 @@ impl CoreBridge {
             LogSubsystem::Sync,
             "sync.webdav.connection_test",
             detail,
-            |fields| {
-                fields.insert("ok".to_owned(), result.ok.to_string());
-                fields.insert("duration_ms".to_owned(), result.latency_ms.to_string());
-                fields.insert(
-                    "base_collection_exists".to_owned(),
-                    result.base_collection_exists.to_string(),
-                );
-                if let Some(status) = result.http_status {
-                    fields.insert("status".to_owned(), status.to_string());
-                }
-                if let Some(ref error_code) = result.error_code {
-                    fields.insert("error_code".to_owned(), error_code.clone());
-                }
-            },
+            |fields| result.populate_log_fields(fields),
         );
         Ok(WebDavConnectionTestResultDto::from(result))
     }
 
     /// Executes one full synchronization cycle against the configured `WebDAV` remote for the
-    /// active vault off the core writer lock, emitting lifecycle events and returning a
-    /// [`SyncCycleSummaryDto`].
+    /// active vault off the core writer lock (including OS keyring credential resolution),
+    /// emitting lifecycle events and returning a [`SyncCycleSummaryDto`].
     ///
     /// # Errors
     ///
@@ -234,12 +218,33 @@ impl CoreBridge {
     /// the vault closes/switches mid-sync, remote authentication or transport fails, or CAS publish
     /// retries are exhausted.
     pub fn trigger_sync(&self) -> Result<SyncCycleSummaryDto, CoreBridgeError> {
-        let prepared =
-            self.mutate_core("trigger_sync.prepare", |api| api.prepare_sync_run("manual"))?;
-        self.execute_prepared_sync_run(&prepared, |access, remote| {
+        let trace_span = PerfTraceSpan::start_if(self.is_trace_enabled());
+        let prepared_start = self.read_core("trigger_sync.prepare", |api| {
+            api.prepare_sync_run_off_lock("manual")
+        })?;
+        let resolved = prepared_start.execute_off_lock()?;
+        let prepared = self.mutate_core("trigger_sync.start", |api| {
+            api.finish_sync_run_prepare(resolved)
+        })?;
+        let outcome = self.execute_prepared_sync_run(&prepared, |access, remote| {
             let engine = SyncEngine::new();
             engine.sync_once_with_access(access, remote)
-        })
+        });
+        let ok = outcome.is_ok();
+        trace_span.finish_with(|duration_us, duration_ms| {
+            let _ = self.log_event_lazy(
+                LogLevel::Trace,
+                LogSubsystem::Sync,
+                "sync.bridge.off_lock",
+                None,
+                |fields| {
+                    fields.insert("duration_ms".to_owned(), duration_ms);
+                    fields.insert("duration_us".to_owned(), duration_us.to_string());
+                    fields.insert("ok".to_owned(), ok.to_string());
+                },
+            );
+        });
+        outcome
     }
 
     /// Runs a prepared off-lock sync cycle guarded by [`ActiveSyncRunGuard`] so panics or errors
@@ -313,6 +318,16 @@ impl Drop for ActiveSyncRunGuard<'_> {
         if !self.armed {
             return;
         }
+        let vault_epoch = self.prepared.vault_epoch();
+        let _ = self.bridge.log_event_lazy(
+            LogLevel::Error,
+            LogSubsystem::Sync,
+            "sync.cycle.aborted_unwind",
+            Some("Synchronization cycle aborted unexpectedly during panic unwind."),
+            |fields| {
+                fields.insert("vault_epoch".to_owned(), vault_epoch.to_string());
+            },
+        );
         let error = CoreError::SyncRemoteUnavailable {
             detail: "Synchronization cycle aborted unexpectedly.".to_owned(),
         };

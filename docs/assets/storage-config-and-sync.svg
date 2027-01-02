@@ -82,7 +82,7 @@
   <!-- Sub-card B2: LOCAL_APP_DATA -->
   <rect x="798" y="128" width="358" height="190" rx="6" class="sub-card" />
   <text x="812" y="149" class="title-sm">LOCAL_APP_DATA (XDG Data / LOCALAPPDATA)</text>
-  <text x="812" y="170" class="mono-amber">• settings.json (device) + logs/ + window_state.json</text>
+  <text x="812" y="170" class="mono-amber">• settings.json + logs/ (PerfTrace) + window_state</text>
   <text x="812" y="185" class="label-muted">  global:context-menus, plugins, vaults, server, app</text>
   <text x="812" y="204" class="mono-amber">• vaults/&lt;vault_id&gt;/settings.json (vault_local)</text>
   <text x="812" y="219" class="label-muted">  WebDAV config, history, vault watch, workspace restore</text>
@@ -223,8 +223,8 @@
   <rect x="948" y="654" width="208" height="214" rx="7" class="step-amber" />
   <text x="960" y="676" class="title-sm">Phase 1d: Baselines &amp; UI</text>
   <text x="960" y="694" class="mono-amber">vaults/&lt;id&gt;/sync/</text>
-  <text x="960" y="715" class="label-muted">• Updates baseline.json &amp;</text>
-  <text x="960" y="731" class="label-muted">  deduped SHA-256 blobs</text>
+  <text x="960" y="715" class="label-muted">• Zero-DOM store_json.rs:</text>
+  <text x="960" y="731" class="label-muted">  baseline.json &amp; SHA blobs</text>
   <text x="960" y="749" class="label-muted">• Unresolved conflicts save</text>
   <text x="960" y="764" class="label-muted">  lossless side-blobs into</text>
   <text x="960" y="780" class="mono-amber">  conflicts.json</text>

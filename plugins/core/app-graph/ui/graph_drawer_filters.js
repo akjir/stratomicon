@@ -45,6 +45,7 @@ import { ROOT_FOLDER_SENTINEL, hasActiveGraphFilters } from "./graph_state.js";
  *   onToggleGroupVisibility: (groupId: string) => void,
  *   presets: ReadonlyArray<GraphGroupPreset>,
  *   searchMatchCursor?: number,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  *   viewModel: GraphViewModel,
  *   windowState: GraphWindowState,
  * }} FiltersDrawerRenderOptions
@@ -136,7 +137,13 @@ export function renderFiltersAndGroupsDrawer(options) {
     mounted.colorByFieldHost.hidden = windowState.colorBy !== "field";
 
     mounted.dynamicHost.replaceChildren(
-        buildVisibilityTogglesSection(documentObject, viewModel, windowState, options.onPatchState),
+        buildVisibilityTogglesSection(
+            documentObject,
+            viewModel,
+            windowState,
+            options.onPatchState,
+            options.ui ?? null
+        ),
         buildFacetFiltersSection(documentObject, viewModel, windowState, options.onPatchState)
     );
     syncColorByLegend(
@@ -303,7 +310,7 @@ function buildFacetSelect(documentObject, config) {
     return select;
 }
 
-function buildVisibilityTogglesSection(documentObject, viewModel, windowState, onPatchState) {
+function buildVisibilityTogglesSection(documentObject, viewModel, windowState, onPatchState, ui = null) {
     const section = buildDrawerSection(documentObject, "Nodes and links");
     const list = documentObject.createElement("div");
     list.className = "app-graph-toggle-list";
@@ -348,32 +355,105 @@ function buildVisibilityTogglesSection(documentObject, viewModel, windowState, o
     ];
 
     for (const rowSpec of rows) {
-        const label = documentObject.createElement("label");
-        label.className = "app-graph-checkbox-row";
-
-        const checkbox = documentObject.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.checked = rowSpec.checked;
-        checkbox.addEventListener("change", () => {
-            onPatchState({ [rowSpec.key]: checkbox.checked });
+        const toggleHandle = buildFilterVisibilityToggle(documentObject, ui, {
+            checked: rowSpec.checked,
+            count: rowSpec.count,
+            key: rowSpec.key,
+            label: rowSpec.label,
+            onChange: (nextChecked) => {
+                onPatchState({ [rowSpec.key]: nextChecked });
+            },
         });
-
-        const copy = documentObject.createElement("span");
-        copy.className = "app-graph-checkbox-label";
-        copy.textContent = rowSpec.label;
-
-        label.append(checkbox, copy);
-        if (rowSpec.count !== null) {
-            const countPill = documentObject.createElement("span");
-            countPill.className = "app-graph-count-pill";
-            countPill.textContent = String(rowSpec.count);
-            label.appendChild(countPill);
-        }
-        list.appendChild(label);
+        list.appendChild(toggleHandle.root);
     }
 
     section.appendChild(list);
     return section;
+}
+
+function buildFilterVisibilityToggle(documentObject, ui, spec) {
+    /** @type {UiToggleHandle} */
+    let handle;
+    if (typeof ui?.components?.createToggle === "function") {
+        handle = ui.components.createToggle(documentObject, {
+            ariaLabel: spec.label,
+            checked: spec.checked,
+            className: "app-graph-toggle-row",
+            label: spec.label,
+            onChange: (nextChecked) => spec.onChange(nextChecked),
+        });
+    } else {
+        let checked = Boolean(spec.checked);
+        const root = documentObject.createElement("div");
+        root.className = "skit-toggle-row app-graph-toggle-row";
+        const info = documentObject.createElement("div");
+        info.className = "skit-toggle-info";
+        const labelSpan = documentObject.createElement("span");
+        labelSpan.className = "skit-toggle-label";
+        labelSpan.textContent = spec.label;
+        info.appendChild(labelSpan);
+
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.className = "skit-toggle";
+        button.setAttribute("role", "switch");
+        button.setAttribute("aria-label", spec.label);
+        button.setAttribute("aria-checked", String(checked));
+        const thumb = documentObject.createElement("span");
+        thumb.className = "skit-toggle-thumb";
+        button.appendChild(thumb);
+        const setChecked = (next) => {
+            checked = Boolean(next);
+            button.setAttribute("aria-checked", String(checked));
+        };
+        button.addEventListener("click", () => {
+            if (button.disabled) {
+                return;
+            }
+            setChecked(!checked);
+            spec.onChange(checked);
+        });
+        root.append(info, button);
+        handle = {
+            button,
+            isChecked: () => checked,
+            root,
+            setChecked,
+            setDisabled(next) {
+                button.disabled = Boolean(next);
+            },
+        };
+    }
+
+    handle.button.setAttribute("data-graph-toggle", spec.key);
+    Object.defineProperty(handle.button, "checked", {
+        configurable: true,
+        get: () => handle.isChecked(),
+        set: (next) => {
+            handle.setChecked(Boolean(next));
+        },
+    });
+    handle.button.addEventListener("change", () => {
+        if (handle.button.disabled) {
+            return;
+        }
+        spec.onChange(handle.isChecked());
+    });
+
+    if (spec.count !== null) {
+        const info = handle.root.querySelector?.(".skit-toggle-info");
+        const countPill = documentObject.createElement("span");
+        countPill.className = "app-graph-count-pill";
+        countPill.textContent = String(spec.count);
+        if (info) {
+            info.classList?.add("app-graph-toggle-info-inline");
+            info.appendChild(countPill);
+        } else {
+            handle.root.appendChild(countPill);
+        }
+    }
+
+    return handle;
 }
 
 function isLegendItemActiveFilter(item, windowState) {

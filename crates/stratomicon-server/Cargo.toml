@@ -4,7 +4,7 @@ autotests = false
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-version = "0.36.0"
+version = "0.37.0"
 
 [[test]]
 name = "integration"
@@ -26,7 +26,7 @@ serde_json.workspace = true
 stratomicon-core.workspace = true
 stratomicon-library.workspace = true
 stratomicon-protocol.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

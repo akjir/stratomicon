@@ -182,9 +182,16 @@ impl PreparedPluginCacheAccess {
 }
 
 /// Thread-safe, off-lock cache storage engine shared between [`crate::CoreApi`] and `CoreBridge`.
+///
+/// Lock acquisition strictly follows the hierarchy:
+/// `1. lifecycle_gate` -> `2. eviction_lock` -> `3. io_state` -> `4. roots`.
+/// Data reads/writes acquire `lifecycle_gate.read()` so concurrent key I/O runs in parallel off
+/// `io_state`, while destructive/epoch transitions acquire `lifecycle_gate.write()`.
 pub struct CacheRuntime {
+    eviction_lock: Mutex<()>,
     io_state: Mutex<CacheIoState>,
     last_temp_heartbeat_secs: AtomicU64,
+    lifecycle_gate: RwLock<()>,
     live_plugin_generation: Arc<AtomicU64>,
     live_vault_epoch: Arc<AtomicU64>,
     log_queue: Option<DeferredLogQueue>,
@@ -209,23 +216,30 @@ impl CacheRuntime {
         Self::create(Some(log_queue))
     }
 
-    /// Advances the live plugin generation counter under `io_state` so in-flight off-lock plugin
-    /// cache calls serialize cleanly against plugin disable, uninstall, or policy changes.
+    /// Advances the live plugin generation counter under an exclusive lifecycle barrier so
+    /// in-flight off-lock plugin cache calls serialize cleanly against plugin disable or uninstall.
     pub(crate) fn bump_plugin_generation(&self) {
-        let _state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         self.live_plugin_generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Idempotently removes this runtime's active `LOCAL_TEMP/<session_id>` directory under
-    /// `io_state` and clears tracked temp quota estimates.
+    /// Idempotently removes this runtime's active `LOCAL_TEMP/<session_id>` directory under an
+    /// exclusive lifecycle barrier and clears tracked temp quota estimates.
     pub fn cleanup_temp_session(&self) {
-        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let (_, temp_root) = self.snapshot_roots();
         if let Some(root) = temp_root {
             let session_dir = root.join(&self.session_id);
             remove_contained_subdir_best_effort(&root, &session_dir);
         }
         self.last_temp_heartbeat_secs.store(0, Ordering::Release);
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
         state.clear_scope(CacheScope::Temp, None);
     }
 
@@ -243,7 +257,10 @@ impl CacheRuntime {
         if let Some(vault_key) = vault_key_filter {
             validate_vault_partition_key(vault_key)?;
         }
-        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let (cache_root, temp_root) = self.snapshot_roots();
         let mut removed_entries: usize = 0;
         let mut removed_bytes: u64 = 0;
@@ -254,6 +271,7 @@ impl CacheRuntime {
                 removed_entries = removed_entries.saturating_add(entries);
                 removed_bytes = removed_bytes.saturating_add(bytes);
             }
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
             state.clear_scope(CacheScope::Persistent, vault_key_filter);
         }
         if matches!(scope, CacheClearScope::Temp | CacheClearScope::All) {
@@ -267,6 +285,7 @@ impl CacheRuntime {
                 removed_entries = removed_entries.saturating_add(entries);
                 removed_bytes = removed_bytes.saturating_add(bytes);
             }
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
             state.clear_scope(CacheScope::Temp, vault_key_filter);
         }
 
@@ -388,7 +407,7 @@ impl CacheRuntime {
         )
     }
 
-    /// Reads one validated cache entry after verifying `guard` under `io_state`.
+    /// Reads one validated cache entry after verifying `guard` under a shared lifecycle read lock.
     ///
     /// # Errors
     ///
@@ -402,8 +421,6 @@ impl CacheRuntime {
         max_entry_bytes: usize,
         guard: &CacheAccessGuard,
     ) -> Result<Option<CacheEntry>, CoreError> {
-        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.verify_access_guard(guard)?;
         self.get_inner(
             CacheTarget {
                 namespace,
@@ -412,7 +429,7 @@ impl CacheRuntime {
             },
             key,
             max_entry_bytes,
-            Some(&mut state),
+            Some(guard),
         )
     }
 
@@ -470,7 +487,7 @@ impl CacheRuntime {
         )
     }
 
-    /// Lists sorted metadata headers after verifying `guard` under `io_state`.
+    /// Lists sorted metadata headers after verifying `guard` under a shared lifecycle read lock.
     ///
     /// # Errors
     ///
@@ -483,8 +500,6 @@ impl CacheRuntime {
         prefix: Option<&str>,
         guard: &CacheAccessGuard,
     ) -> Result<CacheListResult, CoreError> {
-        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.verify_access_guard(guard)?;
         self.list_inner(
             CacheTarget {
                 namespace,
@@ -492,7 +507,7 @@ impl CacheRuntime {
                 vault_key,
             },
             prefix,
-            Some(&mut state),
+            Some(guard),
         )
     }
 
@@ -527,14 +542,18 @@ impl CacheRuntime {
     }
 
     /// Best-effort purges `<LOCAL_CACHE>/vaults/<vault_key>` and `<LOCAL_TEMP>/*/vaults/<vault_key>`
-    /// under `io_state` and invalidates tracked quota estimates for `vault_key`.
+    /// under an exclusive lifecycle barrier and invalidates tracked quota estimates for `vault_key`.
     pub fn purge_vault(&self, vault_key: &str) {
         if validate_vault_partition_key(vault_key).is_err() {
             return;
         }
-        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let (cache_root, temp_root) = self.snapshot_roots();
         purge_vault_under_roots(cache_root.as_deref(), temp_root.as_deref(), vault_key);
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
         state.invalidate_vault(vault_key);
     }
 
@@ -571,11 +590,14 @@ impl CacheRuntime {
         &self.session_id
     }
 
-    /// Updates `LOCAL_CACHE` and `LOCAL_TEMP` root directories under `io_state`, removes any prior
-    /// session directory safely, invalidates quota estimates, and sweeps stale dead-process temp
-    /// session directories under the new `LOCAL_TEMP` root.
+    /// Updates `LOCAL_CACHE` and `LOCAL_TEMP` root directories under an exclusive lifecycle barrier,
+    /// removes any prior session directory safely, invalidates quota estimates, and sweeps stale
+    /// dead-process temp session directories under the new `LOCAL_TEMP` root.
     pub fn set_roots(&self, cache_root: PathBuf, temp_root: PathBuf) {
-        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let sweep_root = temp_root.clone();
         let previous_session_dir = {
             let mut guard = self.roots.write().unwrap_or_else(PoisonError::into_inner);
@@ -592,12 +614,16 @@ impl CacheRuntime {
             remove_contained_subdir_best_effort(&old_temp_root, &old_session_dir);
         }
         self.last_temp_heartbeat_secs.store(0, Ordering::Release);
-        state.invalidate_all();
+        {
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.invalidate_all();
+        }
         sweep_stale_temp_sessions(&sweep_root, &self.session_id, self.log_queue.as_ref());
     }
 
     /// Collects host-wide and active-vault cache disk telemetry across `LOCAL_CACHE` and `LOCAL_TEMP`
-    /// in a single pass per scope under `io_state`, verifying non-symlink ancestors on both roots.
+    /// in a single pass per scope under a shared lifecycle read lock, verifying non-symlink
+    /// ancestors on both roots.
     ///
     /// # Errors
     ///
@@ -606,7 +632,10 @@ impl CacheRuntime {
         if let Some(vault_key) = active_vault_key {
             validate_vault_partition_key(vault_key)?;
         }
-        let _state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let (cache_root, temp_root) = self.snapshot_roots();
         let mut stats = CacheStats {
             persistent_quota_bytes: MAX_VAULT_CACHE_TOTAL_BYTES,
@@ -637,10 +666,13 @@ impl CacheRuntime {
         Ok(stats)
     }
 
-    /// Publishes the active vault lifecycle epoch under `io_state` so in-flight off-lock plugin
-    /// cache calls serialize cleanly against vault open/close transitions.
+    /// Publishes the active vault lifecycle epoch under an exclusive lifecycle barrier so in-flight
+    /// off-lock plugin cache calls serialize cleanly against vault open/close transitions.
     pub(crate) fn sync_vault_epoch(&self, epoch: u64) {
-        let _state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         self.live_vault_epoch.store(epoch, Ordering::Release);
     }
 
@@ -655,8 +687,10 @@ impl CacheRuntime {
             process::id()
         );
         Self {
+            eviction_lock: Mutex::new(()),
             io_state: Mutex::new(CacheIoState::default()),
             last_temp_heartbeat_secs: AtomicU64::new(0),
+            lifecycle_gate: RwLock::new(()),
             live_plugin_generation: Arc::new(AtomicU64::new(0)),
             live_vault_epoch: Arc::new(AtomicU64::new(0)),
             log_queue,
@@ -681,7 +715,10 @@ impl CacheRuntime {
         guard: Option<&CacheAccessGuard>,
     ) -> Result<CacheClearReport, CoreError> {
         validate_vault_partition_key(vault_key)?;
-        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(access_guard) = guard {
             self.verify_access_guard(access_guard)?;
         }
@@ -696,6 +733,7 @@ impl CacheRuntime {
                 removed_entries = removed_entries.saturating_add(entries);
                 removed_bytes = removed_bytes.saturating_add(bytes);
             }
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
             state.invalidate_namespace(vault_key, CacheScope::Persistent, namespace);
         }
         if matches!(scope, CacheClearScope::Temp | CacheClearScope::All) {
@@ -706,6 +744,7 @@ impl CacheRuntime {
                 removed_entries = removed_entries.saturating_add(entries);
                 removed_bytes = removed_bytes.saturating_add(bytes);
             }
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
             state.invalidate_namespace(vault_key, CacheScope::Temp, namespace);
         }
 
@@ -725,7 +764,10 @@ impl CacheRuntime {
     ) -> Result<CacheDeleteReport, CoreError> {
         validate_vault_partition_key(target.vault_key)?;
         validate_cache_key(key)?;
-        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(access_guard) = guard {
             self.verify_access_guard(access_guard)?;
         }
@@ -740,6 +782,7 @@ impl CacheRuntime {
         let entry_path = namespace_dir.join(entry_file_name_for_key(key));
         let removed_bytes = delete_regular_entry_file(&entry_path)?;
         if let Some(bytes) = removed_bytes {
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
             state.record_removed(target.vault_key, target.scope, target.namespace, bytes);
         }
         Ok(CacheDeleteReport {
@@ -809,19 +852,32 @@ impl CacheRuntime {
         Ok((base_root, target_vault_dir, namespace_dir))
     }
 
-    /// Streaming single-allocation reader shared by `get` and `get_checked`.
+    /// Streaming single-allocation reader shared by `get` and `get_checked`, running disk I/O
+    /// concurrently under `lifecycle_gate.read()` without holding `io_state`.
     fn get_inner(
         &self,
         target: CacheTarget<'_>,
         key: &str,
         max_entry_bytes: usize,
-        locked_state: Option<&mut CacheIoState>,
+        guard: Option<&CacheAccessGuard>,
     ) -> Result<Option<CacheEntry>, CoreError> {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         validate_vault_partition_key(target.vault_key)?;
         validate_cache_key(key)?;
+        let _lifecycle = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(access_guard) = guard {
+            self.verify_access_guard(access_guard)?;
+        }
         let Some((base_root, namespace_dir)) =
             self.resolve_existing_namespace_dir(target.vault_key, target.scope, target.namespace)?
         else {
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         };
         let file_name = entry_file_name_for_key(key);
@@ -829,14 +885,18 @@ impl CacheRuntime {
         let max_file_bytes = u64::try_from(max_envelope_bytes(max_entry_bytes)).unwrap_or(u64::MAX);
         let (mut file, file_meta) = match open_regular_file_nofollow(&entry_path) {
             Ok(opened) => opened,
-            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                self.log_cache_get_trace(trace_span, target.scope, false, 0);
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let identity = EntryFileIdentity::from_metadata(&file_meta);
         let file_len = file_meta.len();
         if file_len > max_file_bytes {
             drop(file);
-            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         }
 
@@ -844,22 +904,26 @@ impl CacheRuntime {
         let header_read = read_up_to(&mut file, &mut header_buf)?;
         let Some((meta, payload_offset)) = decode_entry_header(&header_buf[..header_read]) else {
             drop(file);
-            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         };
         if meta.key != key {
             drop(file);
-            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         }
         let Ok(payload_len) = usize::try_from(meta.size_bytes) else {
             drop(file);
-            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         };
         if payload_len > max_entry_bytes {
             drop(file);
-            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         }
         let Some(expected_total) = u64::try_from(payload_offset)
@@ -867,18 +931,21 @@ impl CacheRuntime {
             .and_then(|offset| offset.checked_add(meta.size_bytes))
         else {
             drop(file);
-            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         };
         if file_len != expected_total {
             drop(file);
-            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         }
         let already_read = header_read.saturating_sub(payload_offset);
         if already_read > payload_len {
             drop(file);
-            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         }
 
@@ -891,7 +958,8 @@ impl CacheRuntime {
             if let Err(error) = file.read_exact(&mut data[already_read..]) {
                 if error.kind() == ErrorKind::UnexpectedEof {
                     drop(file);
-                    self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+                    self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+                    self.log_cache_get_trace(trace_span, target.scope, false, 0);
                     return Ok(None);
                 }
                 return Err(CoreError::Io(error));
@@ -901,7 +969,8 @@ impl CacheRuntime {
         let trailing_read = read_up_to(&mut file, &mut trailing)?;
         if trailing_read > 0 {
             drop(file);
-            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity);
+            self.log_cache_get_trace(trace_span, target.scope, false, 0);
             return Ok(None);
         }
 
@@ -909,6 +978,7 @@ impl CacheRuntime {
         if target.scope == CacheScope::Temp {
             self.maybe_touch_session_heartbeat(&base_root);
         }
+        self.log_cache_get_trace(trace_span, target.scope, true, meta.size_bytes);
         Ok(Some(CacheEntry {
             content_type: meta.content_type,
             data,
@@ -918,16 +988,55 @@ impl CacheRuntime {
         }))
     }
 
-    /// Shared directory header scanner for `list` and `list_checked`.
+    /// Emits a `Trace` span for `cache.get` when trace logging is active.
+    fn log_cache_get_trace(
+        &self,
+        trace_span: Option<crate::logging::PerfTraceSpan>,
+        scope: CacheScope,
+        cache_hit: bool,
+        bytes: u64,
+    ) {
+        if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Core,
+                    "cache.get",
+                    None,
+                    |fields| {
+                        fields.insert("bytes".to_owned(), bytes.to_string());
+                        fields.insert("cache_hit".to_owned(), cache_hit.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("scope".to_owned(), scope.as_str().to_owned());
+                    },
+                );
+            });
+        }
+    }
+
+    /// Shared directory header scanner for `list` and `list_checked`, running disk I/O concurrently
+    /// under `lifecycle_gate.read()` without holding `io_state`.
     fn list_inner(
         &self,
         target: CacheTarget<'_>,
         prefix: Option<&str>,
-        mut locked_state: Option<&mut CacheIoState>,
+        guard: Option<&CacheAccessGuard>,
     ) -> Result<CacheListResult, CoreError> {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         validate_vault_partition_key(target.vault_key)?;
         let normalized_prefix = prefix.unwrap_or("");
         validate_cache_prefix(normalized_prefix)?;
+        let _lifecycle = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(access_guard) = guard {
+            self.verify_access_guard(access_guard)?;
+        }
         let Some((_, namespace_dir)) =
             self.resolve_existing_namespace_dir(target.vault_key, target.scope, target.namespace)?
         else {
@@ -962,12 +1071,7 @@ impl CacheRuntime {
             let meta = match read_entry_header_only(&path, name_str) {
                 HeaderReadOutcome::Valid(meta) => meta,
                 HeaderReadOutcome::Corrupt(identity) => {
-                    self.unlink_corrupt_entry_if_same(
-                        target,
-                        name_str,
-                        identity,
-                        locked_state.as_deref_mut(),
-                    );
+                    self.unlink_corrupt_entry_if_same(target, name_str, identity);
                     continue;
                 }
                 HeaderReadOutcome::IoOrSymlink => continue,
@@ -982,6 +1086,24 @@ impl CacheRuntime {
             }
         }
         entries.sort_by(|left, right| left.key.cmp(&right.key));
+        if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+            let entry_count = entries.len();
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Core,
+                    "cache.list",
+                    None,
+                    |fields| {
+                        fields.insert("bytes".to_owned(), total_bytes.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("entries".to_owned(), entry_count.to_string());
+                        fields.insert("scope".to_owned(), target.scope.as_str().to_owned());
+                    },
+                );
+            });
+        }
         Ok(CacheListResult {
             entries,
             total_bytes,
@@ -1046,7 +1168,10 @@ impl CacheRuntime {
     ) -> Result<PluginCacheStats, CoreError> {
         validate_vault_partition_key(vault_key)?;
         let namespace = CacheNamespace::plugin(plugin_id)?;
-        let _state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(access_guard) = guard {
             self.verify_access_guard(access_guard)?;
         }
@@ -1067,13 +1192,18 @@ impl CacheRuntime {
         })
     }
 
-    /// Shared atomic writer enforcing namespace and vault-wide quotas for both `Persistent` and `Temp`.
+    /// Shared atomic writer enforcing namespace and vault-wide quotas for both `Persistent` and `Temp`,
+    /// running temp-file writes and LRU directory walks off `io_state` under narrowed locks.
     fn put_with_vault_quota(
         &self,
         params: &CacheWriteParams<'_>,
         guard: Option<&CacheAccessGuard>,
         vault_quota_bytes: u64,
     ) -> Result<CacheEntryMeta, CoreError> {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         validate_vault_partition_key(params.vault_key)?;
         validate_cache_key(params.key)?;
         let normalized_content_type = match params.content_type {
@@ -1106,7 +1236,10 @@ impl CacheRuntime {
             });
         }
 
-        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lifecycle = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(access_guard) = guard {
             self.verify_access_guard(access_guard)?;
         }
@@ -1137,13 +1270,6 @@ impl CacheRuntime {
             self.maybe_touch_session_heartbeat(&base_root);
         }
 
-        if state.namespace_usage.len() > MAX_TRACKED_NAMESPACES {
-            state.namespace_usage.clear();
-        }
-        if state.vault_usage.len() > MAX_TRACKED_VAULTS {
-            state.vault_usage.clear();
-        }
-
         let ns_key = (
             params.vault_key.to_owned(),
             params.scope,
@@ -1152,6 +1278,13 @@ impl CacheRuntime {
         let vault_scope_key = (params.vault_key.to_owned(), params.scope);
 
         let ns_needs_reconcile = {
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.namespace_usage.len() > MAX_TRACKED_NAMESPACES {
+                state.namespace_usage.clear();
+            }
+            if state.vault_usage.len() > MAX_TRACKED_VAULTS {
+                state.vault_usage.clear();
+            }
             let ns_est = state.namespace_usage.entry(ns_key.clone()).or_default();
             if let Some(old_bytes) = previous_entry_bytes {
                 ns_est.bytes = ns_est
@@ -1175,6 +1308,10 @@ impl CacheRuntime {
 
         let mut namespace_evicted_bytes: u64 = 0;
         if ns_needs_reconcile {
+            let _eviction = self
+                .eviction_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             #[cfg(test)]
             self.namespace_reconcile_walks
                 .fetch_add(1, Ordering::Relaxed);
@@ -1186,6 +1323,7 @@ impl CacheRuntime {
                 self.log_queue.as_ref(),
             );
             namespace_evicted_bytes = evicted_bytes;
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
             state.namespace_usage.insert(
                 ns_key,
                 PartitionUsageEstimate {
@@ -1198,6 +1336,7 @@ impl CacheRuntime {
         }
 
         let vault_needs_reconcile = {
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
             let vault_est = state
                 .vault_usage
                 .entry(vault_scope_key.clone())
@@ -1220,6 +1359,10 @@ impl CacheRuntime {
         };
 
         if vault_needs_reconcile {
+            let _eviction = self
+                .eviction_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             #[cfg(test)]
             self.vault_reconcile_walks.fetch_add(1, Ordering::Relaxed);
             let (remaining_entries, remaining_bytes, evicted_count) = evict_vault_tree_lru(
@@ -1228,6 +1371,7 @@ impl CacheRuntime {
                 &entry_path,
                 self.log_queue.as_ref(),
             );
+            let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
             state.vault_usage.insert(
                 vault_scope_key,
                 PartitionUsageEstimate {
@@ -1242,10 +1386,33 @@ impl CacheRuntime {
             }
         }
 
+        let payload_bytes = u64::try_from(params.data.len()).unwrap_or(u64::MAX);
+        if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+            let scope = params.scope.as_str();
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Core,
+                    "cache.put",
+                    None,
+                    |fields| {
+                        fields.insert("bytes".to_owned(), payload_bytes.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("reconciled_ns".to_owned(), ns_needs_reconcile.to_string());
+                        fields.insert(
+                            "reconciled_vault".to_owned(),
+                            vault_needs_reconcile.to_string(),
+                        );
+                        fields.insert("scope".to_owned(), scope.to_owned());
+                    },
+                );
+            });
+        }
         Ok(CacheEntryMeta {
             content_type: normalized_content_type,
             key: params.key.to_owned(),
-            size_bytes: u64::try_from(params.data.len()).unwrap_or(u64::MAX),
+            size_bytes: payload_bytes,
             updated_at_ms: params.updated_at_ms,
         })
     }
@@ -1321,15 +1488,8 @@ impl CacheRuntime {
         target: CacheTarget<'_>,
         file_name: &str,
         expected_identity: EntryFileIdentity,
-        locked_state: Option<&mut CacheIoState>,
     ) {
-        let mut local_guard;
-        let state = if let Some(existing) = locked_state {
-            existing
-        } else {
-            local_guard = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
-            &mut *local_guard
-        };
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
         let Ok(Some((_, namespace_dir))) =
             self.resolve_existing_namespace_dir(target.vault_key, target.scope, target.namespace)
         else {
@@ -2833,6 +2993,85 @@ mod tests {
             refreshed > backdated,
             "stale cache hit (>60s) must refresh mtime for true LRU"
         );
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_puts_and_gets_preserve_quota_accounting_and_epoch_fences() {
+        let root = temp_cache_workspace("parallel-narrow-locks");
+        let runtime = Arc::new(CacheRuntime::new());
+        runtime.set_roots(root.join("cache"), root.join("temp"));
+        runtime.sync_vault_epoch(1);
+        let guard = CacheAccessGuard {
+            expected_vault_epoch: Some(1),
+            plugin_id: "alpha-plugin".to_owned(),
+            prepared_plugin_generation: runtime.current_plugin_generation(),
+            prepared_vault_epoch: 1,
+        };
+
+        std::thread::scope(|scope| {
+            for worker in 0..4_usize {
+                let runtime_ref = Arc::clone(&runtime);
+                let guard_ref = &guard;
+                scope.spawn(move || {
+                    let ns = CacheNamespace::plugin("alpha-plugin").expect("ns");
+                    for idx in 0..16_usize {
+                        let key = format!("w{worker}:k{idx}");
+                        let payload = format!("payload-{worker}-{idx}");
+                        runtime_ref
+                            .put_checked(
+                                &CacheWriteParams {
+                                    content_type: Some("text/plain"),
+                                    data: payload.as_bytes(),
+                                    key: &key,
+                                    max_entry_bytes: 1024,
+                                    namespace: &ns,
+                                    namespace_quota_bytes: 64 * 1024,
+                                    scope: CacheScope::Persistent,
+                                    updated_at_ms: 100,
+                                    vault_key: "VaultId006",
+                                },
+                                guard_ref,
+                            )
+                            .expect("parallel put_checked");
+                        let loaded = runtime_ref
+                            .get_checked(
+                                "VaultId006",
+                                CacheScope::Persistent,
+                                &ns,
+                                &key,
+                                1024,
+                                guard_ref,
+                            )
+                            .expect("parallel get_checked")
+                            .expect("written entry present");
+                        assert_eq!(loaded.data, payload.as_bytes());
+                    }
+                });
+            }
+        });
+
+        let ns = CacheNamespace::plugin("alpha-plugin").expect("ns");
+        let listed = runtime
+            .list("VaultId006", CacheScope::Persistent, &ns, None)
+            .expect("list parallel entries");
+        assert_eq!(listed.entries.len(), 64);
+
+        // Epoch bump via exclusive lifecycle_gate blocks stale guard immediately.
+        runtime.sync_vault_epoch(2);
+        assert!(matches!(
+            runtime.get_checked(
+                "VaultId006",
+                CacheScope::Persistent,
+                &ns,
+                "w0:k0",
+                1024,
+                &guard,
+            ),
+            Err(CoreError::StaleVaultEpoch)
+        ));
 
         drop(runtime);
         let _ = fs::remove_dir_all(&root);

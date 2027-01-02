@@ -1542,6 +1542,7 @@ mod tests {
             1,
             open_vault.files_arc(),
             open_vault.index().read_pool_arc(),
+            None,
         );
 
         let expected_canonical = open_vault

@@ -276,6 +276,7 @@ export async function mountDisplayBlockCard(parameters) {
         resolveChildBlockHandler: embeddedChildApi.resolveChildBlockHandler,
         resolveInactiveChildBlockHandler: embeddedChildApi.resolveInactiveChildBlockHandler,
         theme: getCurrentTheme(),
+        ui: viewState.ui ?? null,
         vaultEpoch: viewState.vaultEpoch ?? null,
     };
 

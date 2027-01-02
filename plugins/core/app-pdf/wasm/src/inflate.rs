@@ -6,11 +6,23 @@
 
 #![forbid(unsafe_code)]
 
+/// Maximum bytes accumulated before reducing Adler-32 sums modulo `65_521` without `u32` overflow.
+const ADLER32_NMAX: usize = 5_552;
+
 /// Maximum Huffman code bit length permitted by RFC 1951.
 const MAX_HUFFMAN_BITS: usize = 15;
 
 /// Maximum decompressed size of a single PDF metadata stream (`1 MiB`).
 pub(crate) const MAX_INFLATED_STREAM_BYTES: usize = 1024 * 1024;
+
+/// Bit width of the `O(1)` primary Huffman lookup table (covers 100% of fixed codes and >98% of dynamic codes).
+const PRIMARY_LOOKUP_BITS: usize = 9;
+
+/// Byte-typed [`PRIMARY_LOOKUP_BITS`] constant for bit-buffer operations.
+const PRIMARY_LOOKUP_BITS_U8: u8 = 9;
+
+/// Entry count of the primary Huffman lookup table (`2^9 = 512`).
+const PRIMARY_LOOKUP_SIZE: usize = 1 << PRIMARY_LOOKUP_BITS;
 
 /// Extra bits for RFC 1951 length codes `257..=285`.
 const LENGTH_EXTRA_BITS: [u8; 29] = [
@@ -99,6 +111,26 @@ impl<'a> BitReader<'a> {
         self.offset.saturating_sub(usize::from(self.bit_count / 8))
     }
 
+    /// Discards `count` previously peeked bits (`count <= self.bit_count`).
+    fn consume_bits(&mut self, count: u8) {
+        self.bit_buffer >>= count;
+        self.bit_count -= count;
+    }
+
+    /// Fills up to `target_bits` (`<= 24`) without failing at EOF, returning `(low_bits, available)`.
+    fn peek_bits_available(&mut self, target_bits: u8) -> (u32, u8) {
+        while self.bit_count < target_bits {
+            let Some(&next_byte) = self.bytes.get(self.offset) else {
+                break;
+            };
+            self.offset += 1;
+            self.bit_buffer |= u32::from(next_byte) << self.bit_count;
+            self.bit_count += 8;
+        }
+        let mask = (1_u32 << target_bits) - 1;
+        (self.bit_buffer & mask, self.bit_count.min(target_bits))
+    }
+
     /// Ensures at least `needed` bits (up to `24`) are available in `bit_buffer`.
     fn fill_bits(&mut self, needed: u8) -> Result<(), InflateError> {
         while self.bit_count < needed {
@@ -182,14 +214,16 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// Compact canonical Huffman decoding table for RFC 1951 alphabets.
+/// Compact canonical Huffman decoding table with a 9-bit `O(1)` primary lookup table and
+/// canonical fallback for rare `10..=15`-bit RFC 1951 codes.
 struct HuffmanTable {
     counts: [u16; MAX_HUFFMAN_BITS + 1],
+    primary: [u16; PRIMARY_LOOKUP_SIZE],
     symbols: Vec<u16>,
 }
 
 impl HuffmanTable {
-    /// Builds a canonical Huffman table from per-symbol bit lengths.
+    /// Builds a canonical Huffman table and its 9-bit primary lookup table from per-symbol bit lengths.
     fn from_lengths(lengths: &[u8]) -> Result<Self, InflateError> {
         let mut counts = [0_u16; MAX_HUFFMAN_BITS + 1];
         for &length in lengths {
@@ -234,11 +268,60 @@ impl HuffmanTable {
             }
         }
 
-        Ok(Self { counts, symbols })
+        let mut primary = [0_u16; PRIMARY_LOOKUP_SIZE];
+        let mut canonical_code: u32 = 0;
+        let mut sym_offset: usize = 0;
+        for (bits, &bit_count) in counts
+            .iter()
+            .enumerate()
+            .take(PRIMARY_LOOKUP_BITS + 1)
+            .skip(1)
+        {
+            let count = usize::from(bit_count);
+            let step = 1_usize << bits;
+            let bits_tag = u16::try_from(bits).unwrap_or(0) << 12;
+            for &symbol in &symbols[sym_offset..sym_offset + count] {
+                let reversed = reverse_low_bits(canonical_code, bits);
+                let packed = bits_tag | symbol;
+                let mut slot = reversed;
+                while slot < PRIMARY_LOOKUP_SIZE {
+                    primary[slot] = packed;
+                    slot += step;
+                }
+                canonical_code += 1;
+            }
+            sym_offset += count;
+            canonical_code <<= 1;
+        }
+
+        Ok(Self {
+            counts,
+            primary,
+            symbols,
+        })
     }
 
-    /// Decodes one Huffman symbol from `reader`.
+    /// Decodes one Huffman symbol from `reader` using the 9-bit primary table with canonical fallback.
     fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, InflateError> {
+        let (peeked, available) = reader.peek_bits_available(PRIMARY_LOOKUP_BITS_U8);
+        if available == 0 {
+            return Err(InflateError::InvalidData);
+        }
+        let lookup_index = usize::try_from(peeked).unwrap_or(0);
+        let entry = self.primary[lookup_index];
+        let code_len = u8::try_from(entry >> 12).unwrap_or(0);
+        if code_len != 0 {
+            if code_len <= available {
+                reader.consume_bits(code_len);
+                return Ok(entry & 0x0FFF);
+            }
+            return Err(InflateError::InvalidData);
+        }
+        self.decode_slow(reader)
+    }
+
+    /// Canonical bit-by-bit decoder used only for `10..=15`-bit codes outside the primary table.
+    fn decode_slow(&self, reader: &mut BitReader<'_>) -> Result<u16, InflateError> {
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: i32 = 0;
@@ -337,14 +420,18 @@ fn build_fixed_tables() -> Result<(HuffmanTable, HuffmanTable), InflateError> {
     ))
 }
 
-/// Computes the RFC 1950 Adler-32 checksum over `bytes`.
+/// Computes the RFC 1950 Adler-32 checksum over `bytes` using batched `5_552`-byte reductions.
 fn compute_adler32(bytes: &[u8]) -> u32 {
     const ADLER32_MOD: u32 = 65_521;
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
-    for &byte in bytes {
-        s1 = (s1 + u32::from(byte)) % ADLER32_MOD;
-        s2 = (s2 + s1) % ADLER32_MOD;
+    for chunk in bytes.chunks(ADLER32_NMAX) {
+        for &byte in chunk {
+            s1 += u32::from(byte);
+            s2 += s1;
+        }
+        s1 %= ADLER32_MOD;
+        s2 %= ADLER32_MOD;
     }
     (s2 << 16) | s1
 }
@@ -466,10 +553,20 @@ fn decode_huffman_block(
         {
             return Err(InflateError::OutputLimitExceeded);
         }
-        for _ in 0..copy_length {
-            let source_index = output.len() - distance;
-            let byte = output[source_index];
-            output.push(byte);
+        if distance == 1 {
+            let repeated = output[output.len() - 1];
+            output.resize(output.len() + copy_length, repeated);
+        } else if distance >= copy_length {
+            let src_start = output.len() - distance;
+            output.extend_from_within(src_start..src_start + copy_length);
+        } else {
+            let mut remaining = copy_length;
+            while remaining > 0 {
+                let chunk_len = remaining.min(distance);
+                let src_start = output.len() - distance;
+                output.extend_from_within(src_start..src_start + chunk_len);
+                remaining -= chunk_len;
+            }
         }
     }
 }
@@ -513,6 +610,7 @@ fn inflate_raw_deflate_with_consumed(
 ) -> Result<(Vec<u8>, usize), InflateError> {
     let mut reader = BitReader::new(input);
     let mut output = Vec::with_capacity(input.len().saturating_mul(2).min(max_output_bytes));
+    let mut fixed_tables: Option<(HuffmanTable, HuffmanTable)> = None;
 
     loop {
         let is_final = reader.read_bit()? != 0;
@@ -520,11 +618,14 @@ fn inflate_raw_deflate_with_consumed(
         match block_type {
             0 => decode_stored_block(&mut reader, &mut output, max_output_bytes)?,
             1 => {
-                let (lit_table, dist_table) = build_fixed_tables()?;
+                let (lit_table, dist_table) = match fixed_tables.as_ref() {
+                    Some(tables) => tables,
+                    None => fixed_tables.insert(build_fixed_tables()?),
+                };
                 decode_huffman_block(
                     &mut reader,
-                    &lit_table,
-                    Some(&dist_table),
+                    lit_table,
+                    Some(dist_table),
                     &mut output,
                     max_output_bytes,
                 )?;
@@ -546,6 +647,16 @@ fn inflate_raw_deflate_with_consumed(
         }
     }
     Ok((output, reader.aligned_byte_offset()))
+}
+
+/// Reverses the lowest `bits` bits of `code` to map MSB-first canonical codes to LSB-first lookup slots.
+fn reverse_low_bits(mut code: u32, bits: usize) -> usize {
+    let mut reversed: usize = 0;
+    for _ in 0..bits {
+        reversed = (reversed << 1) | usize::from((code & 1) != 0);
+        code >>= 1;
+    }
+    reversed
 }
 
 /// Computes the PNG Paeth predictor byte per RFC 2083 Section 6.6.
@@ -771,5 +882,167 @@ mod tests {
         let unfiltered =
             apply_pdf_predictor(filtered, parms, 64).expect("PNG Up predictor must unfilter");
         assert_eq!(unfiltered, vec![1, 0, 10, 1, 0, 15]);
+    }
+
+    struct TestBitWriter {
+        bit_buffer: u32,
+        bit_count: u8,
+        bytes: Vec<u8>,
+    }
+
+    impl TestBitWriter {
+        fn new() -> Self {
+            Self {
+                bit_buffer: 0,
+                bit_count: 0,
+                bytes: Vec::new(),
+            }
+        }
+
+        fn write_lsb(&mut self, value: u32, bits: u8) {
+            self.bit_buffer |= value << self.bit_count;
+            self.bit_count += bits;
+            while self.bit_count >= 8 {
+                self.bytes
+                    .push(u8::try_from(self.bit_buffer & 0xFF).expect("byte"));
+                self.bit_buffer >>= 8;
+                self.bit_count -= 8;
+            }
+        }
+
+        fn write_msb(&mut self, value: u32, bits: u8) {
+            for shift in (0..bits).rev() {
+                self.write_lsb((value >> shift) & 1, 1);
+            }
+        }
+
+        fn align_byte(&mut self) {
+            if self.bit_count > 0 {
+                self.bytes
+                    .push(u8::try_from(self.bit_buffer & 0xFF).expect("byte"));
+                self.bit_buffer = 0;
+                self.bit_count = 0;
+            }
+        }
+
+        fn write_fixed_literal(&mut self, byte: u8) {
+            let sym = u32::from(byte);
+            if sym <= 143 {
+                self.write_msb(0x30 + sym, 8);
+            } else {
+                self.write_msb(0x190 + (sym - 144), 9);
+            }
+        }
+
+        fn write_fixed_eob(&mut self) {
+            self.write_msb(0, 7);
+        }
+
+        fn write_fixed_length_and_distance(
+            &mut self,
+            len_sym: u16,
+            extra_len: u32,
+            dist_sym: u8,
+            extra_dist: u32,
+        ) {
+            let sym = u32::from(len_sym);
+            if sym <= 279 {
+                self.write_msb(sym - 256, 7);
+            } else {
+                self.write_msb(0xC0 + (sym - 280), 8);
+            }
+            let extra_len_bits = LENGTH_EXTRA_BITS[usize::from(len_sym - 257)];
+            if extra_len_bits > 0 {
+                self.write_lsb(extra_len, extra_len_bits);
+            }
+            self.write_msb(u32::from(dist_sym), 5);
+            let extra_dist_bits = DISTANCE_EXTRA_BITS[usize::from(dist_sym)];
+            if extra_dist_bits > 0 {
+                self.write_lsb(extra_dist, extra_dist_bits);
+            }
+        }
+
+        fn into_zlib(mut self, expected_plain: &[u8]) -> Vec<u8> {
+            self.align_byte();
+            let mut out = Vec::with_capacity(self.bytes.len() + 6);
+            out.extend_from_slice(&[0x78, 0x9C]);
+            out.extend_from_slice(&self.bytes);
+            out.extend_from_slice(&compute_adler32(expected_plain).to_be_bytes());
+            out
+        }
+    }
+
+    #[test]
+    fn inflate_handles_overlapping_rle_non_overlapping_lz77_multi_block_and_large_adler32() {
+        // 1. Batched Adler-32 over > 2 * 5_552 bytes must match naive 1-byte reference exactly.
+        let large_plain: Vec<u8> = (0_usize..12_345)
+            .map(|idx| u8::try_from((idx * 131 + 17) & 0xFF).expect("u8"))
+            .collect();
+        let mut ref_s1: u32 = 1;
+        let mut ref_s2: u32 = 0;
+        for &byte in &large_plain {
+            ref_s1 = (ref_s1 + u32::from(byte)) % 65_521;
+            ref_s2 = (ref_s2 + ref_s1) % 65_521;
+        }
+        assert_eq!(compute_adler32(&large_plain), (ref_s2 << 16) | ref_s1);
+
+        // 2. Multi-block stream: fixed block (RLE dist=1 + overlapping dist=3) + stored block (>5552 bytes) + fixed block (non-overlapping copy).
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[b'A'; 21]);
+        expected.extend_from_slice(b"XYZXYZXYZXYZXYZXY");
+        expected.extend_from_slice(&large_plain);
+        expected.extend_from_slice(b"ABCDEFGHABCD");
+
+        let mut writer = TestBitWriter::new();
+        // Block 1: non-final fixed Huffman with distance==1 RLE (len=20 -> sym 269 base=19 + 2 extra bits = 1)
+        // and overlapping distance==3 (len=14 -> sym 266 base=13 + 1 extra bit = 1).
+        writer.write_lsb(0, 1); // BFINAL=0
+        writer.write_lsb(1, 2); // BTYPE=1 (fixed)
+        writer.write_fixed_literal(b'A');
+        writer.write_fixed_length_and_distance(269, 1, 0, 0); // copy 20 from dist 1 -> 21 'A's
+        writer.write_fixed_literal(b'X');
+        writer.write_fixed_literal(b'Y');
+        writer.write_fixed_literal(b'Z');
+        writer.write_fixed_length_and_distance(266, 1, 2, 0); // copy 14 from dist 3 -> "XYZ"*5 + "XY"
+        writer.write_fixed_eob();
+
+        // Block 2: non-final stored block containing `large_plain` (12,345 bytes > 2 * ADLER32_NMAX).
+        writer.write_lsb(0, 1); // BFINAL=0
+        writer.write_lsb(0, 2); // BTYPE=0 (stored)
+        writer.align_byte();
+        let stored_len = u16::try_from(large_plain.len()).expect("len fits u16");
+        writer.bytes.extend_from_slice(&stored_len.to_le_bytes());
+        writer.bytes.extend_from_slice(&(!stored_len).to_le_bytes());
+        writer.bytes.extend_from_slice(&large_plain);
+
+        // Block 3: final fixed Huffman (exercises hoisted fixed_tables reuse + non-overlapping dist=8, len=4).
+        writer.write_lsb(1, 1); // BFINAL=1
+        writer.write_lsb(1, 2); // BTYPE=1 (fixed)
+        for &ch in b"ABCDEFGH" {
+            writer.write_fixed_literal(ch);
+        }
+        // len=4 -> sym 258 (base 4, 0 extra); dist=8 -> dist_sym 5 (base 7, 1 extra bit = 1).
+        writer.write_fixed_length_and_distance(258, 0, 5, 1);
+        writer.write_fixed_eob();
+
+        let zlib = writer.into_zlib(&expected);
+        let decoded = inflate_zlib(&zlib, 64 * 1024).expect("multi-block zlib must inflate");
+        assert_eq!(decoded, expected);
+
+        // 3. 10-bit canonical Huffman codes (> 9-bit primary lookup table) decode accurately via slow path.
+        let deep_lengths: [u8; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10];
+        let table = HuffmanTable::from_lengths(&deep_lengths).expect("valid 10-bit tree");
+        let mut bit_writer = TestBitWriter::new();
+        bit_writer.write_msb(0b11_1111_1110, 10); // symbol 9
+        bit_writer.write_msb(0b11_1111_1111, 10); // symbol 10
+        bit_writer.write_msb(0b1_1111_1110, 9); // symbol 8
+        bit_writer.write_msb(0b0, 1); // symbol 0 (short code near EOF)
+        bit_writer.align_byte();
+
+        let mut reader = BitReader::new(&bit_writer.bytes);
+        assert_eq!(table.decode(&mut reader).expect("10-bit sym 9"), 9);
+        assert_eq!(table.decode(&mut reader).expect("10-bit sym 10"), 10);
+        assert_eq!(table.decode(&mut reader).expect("9-bit sym 8"), 8);
+        assert_eq!(table.decode(&mut reader).expect("1-bit sym 0"), 0);
     }
 }

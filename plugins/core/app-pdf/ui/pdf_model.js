@@ -346,6 +346,52 @@ export function formatPageDimensions(widthPt, heightPt, rotation = 0) {
 }
 
 /**
+ * Extracts a bounded, privacy-safe diagnostic error code without leaking paths, URLs, or messages.
+ * @param {unknown} error Caught error object or value.
+ * @param {string} [fallbackCode] Semantic fallback token.
+ * @returns {string}
+ */
+export function extractSafePdfErrorCode(error, fallbackCode = "pdf_error") {
+    if (error && typeof error === "object") {
+        const record = /** @type {Record<string, unknown>} */ (error);
+        if (typeof record.code === "string") {
+            const cleaned = record.code.trim().replace(/[^A-Za-z0-9_.:-]/g, "_");
+            if (cleaned.length > 0) {
+                return cleaned.slice(0, 64);
+            }
+        }
+        if (typeof record.status === "number" && Number.isSafeInteger(record.status)) {
+            return `http_${record.status}`;
+        }
+        if (typeof record.name === "string") {
+            const cleanedName = record.name.trim().replace(/[^A-Za-z0-9_.:-]/g, "_");
+            if (cleanedName.length > 0 && cleanedName !== "Error") {
+                return cleanedName.slice(0, 64);
+            }
+        }
+    }
+    return fallbackCode;
+}
+
+/**
+ * Verifies leading `%PDF-` magic header bytes (`0x25 0x50 0x44 0x46 0x2D`) before creating a
+ * same-origin `blob:` URL for PDF rendering.
+ * @param {Uint8Array | null | undefined} bytes Decoded binary bytes.
+ * @returns {boolean}
+ */
+export function hasPdfMagicHeader(bytes) {
+    return (
+        bytes instanceof Uint8Array &&
+        bytes.byteLength >= 5 &&
+        bytes[0] === 0x25 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x44 &&
+        bytes[3] === 0x46 &&
+        bytes[4] === 0x2d
+    );
+}
+
+/**
  * Returns false when the host WebView explicitly disables built-in PDF iframe rendering
  * (for example Linux WebKitGTK or Android WebView).
  * @param {StratomiconGlobalObject} [globalObject] Optional window/global scope.
@@ -371,6 +417,50 @@ export function isPdfRelativePath(relativePath) {
         return false;
     }
     return relativePath.trim().toLowerCase().endsWith(".pdf");
+}
+
+/**
+ * Checks whether a Base64 string fits within `maxBytes` BEFORE decoding, preventing oversized
+ * IPC or system-grant payloads from spiking memory.
+ * @param {unknown} rawBase64 Candidate Base64 payload.
+ * @param {number} [maxBytes] Maximum decoded binary byte ceiling.
+ * @returns {boolean}
+ */
+export function isWithinPdfBase64Cap(rawBase64, maxBytes = MAX_VAULT_BINARY_BYTES) {
+    if (typeof rawBase64 !== "string" || !Number.isFinite(maxBytes) || maxBytes < 0) {
+        return false;
+    }
+    const maxBase64Chars = Math.ceil((maxBytes * 4) / 3) + 4;
+    return rawBase64.length <= maxBase64Chars;
+}
+
+/**
+ * Computes a non-negative elapsed duration in milliseconds rounded to two decimal places.
+ * @param {number} startedAtMs Start timestamp from `readPdfPerfNow`.
+ * @param {StratomiconGlobalObject | null | undefined} [globalObject] Optional realm providing `performance`.
+ * @returns {number}
+ */
+export function measurePdfDurationMs(startedAtMs, globalObject = globalThis) {
+    const elapsed = readPdfPerfNow(globalObject) - startedAtMs;
+    if (!Number.isFinite(elapsed) || elapsed <= 0) {
+        return 0;
+    }
+    return Math.round(elapsed * 100) / 100;
+}
+
+/**
+ * Reads a monotonic high-resolution timestamp in milliseconds for `trace` performance metrics.
+ * @param {StratomiconGlobalObject | null | undefined} [globalObject] Optional realm providing `performance`.
+ * @returns {number}
+ */
+export function readPdfPerfNow(globalObject = globalThis) {
+    const perf = /** @type {{ now?: () => number } | null | undefined} */ (
+        globalObject?.performance ?? globalThis.performance
+    );
+    if (typeof perf?.now === "function") {
+        return perf.now();
+    }
+    return Date.now();
 }
 
 /**

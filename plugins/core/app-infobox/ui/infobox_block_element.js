@@ -9,11 +9,15 @@
  */
 
 import {
+    SLOW_EMBEDDED_MOUNT_WARN_MS,
     appendInlineText,
     buildDisabledEmbeddedNotice,
     classifyInfoboxError,
+    logInfoboxTrace,
     logInfoboxWarning,
+    measureInfoboxDurationMs,
     mountInfoboxEditorView,
+    nowInfoboxPerformanceMs,
 } from "./infobox_editor_view.js";
 import { serializeInfoboxMarkdown } from "./infobox_markdown.js";
 import {
@@ -41,6 +45,8 @@ const HOST_CONTROLLERS = new WeakMap();
  * Lifecycle controller bound to one `<stratomicon-infobox-block>` host element.
  */
 class InfoboxBlockController {
+    /** @type {string | null} */
+    #collapsedBlockId = null;
     /** @type {Set<string>} */
     #collapsedSections = new Set();
     /** @type {NomPluginContext | null} */
@@ -91,6 +97,7 @@ class InfoboxBlockController {
         }
         this.#context = null;
         this.#latestBlock = null;
+        this.#collapsedBlockId = null;
         this.#collapsedSections.clear();
         this.#initializedSectionCollapse = false;
     }
@@ -302,12 +309,25 @@ class InfoboxBlockController {
         const model = parseInfoboxBlock(block);
         this.#restingSignature = `${block.id}:${block.modified ?? ""}`;
 
-        if (!this.#initializedSectionCollapse) {
-            this.#initializedSectionCollapse = true;
-            for (const item of model.items) {
-                if (item.kind === "section" && item.collapsed) {
+        if (this.#collapsedBlockId !== block.id) {
+            this.#collapsedBlockId = block.id;
+            this.#collapsedSections.clear();
+            this.#initializedSectionCollapse = false;
+        }
+        /** @type {Set<string>} */
+        const activeSectionIds = new Set();
+        for (const item of model.items) {
+            if (item.kind === "section") {
+                activeSectionIds.add(item.id);
+                if (!this.#initializedSectionCollapse && item.collapsed) {
                     this.#collapsedSections.add(item.id);
                 }
+            }
+        }
+        this.#initializedSectionCollapse = true;
+        for (const trackedSectionId of [...this.#collapsedSections]) {
+            if (!activeSectionIds.has(trackedSectionId)) {
+                this.#collapsedSections.delete(trackedSectionId);
             }
         }
 
@@ -604,6 +624,7 @@ class InfoboxBlockController {
                     : null;
 
             if (typeof nom.mountChildBlock === "function") {
+                const mountStartMs = nowInfoboxPerformanceMs();
                 void nom
                     .mountChildBlock(childHost, childBlock, {
                         diagnosticsAddress,
@@ -615,7 +636,34 @@ class InfoboxBlockController {
                             handle?.dispose();
                             return;
                         }
+                        const durationMs = measureInfoboxDurationMs(mountStartMs);
+                        logInfoboxTrace(
+                            this.#context?.log,
+                            "infobox.embedded_child_mount",
+                            {
+                                directive: childBlock.directive,
+                                duration_ms: durationMs,
+                                mode: "resting",
+                                status: handle !== null ? "ok" : "disabled",
+                            },
+                            durationMs >= SLOW_EMBEDDED_MOUNT_WARN_MS
+                                ? "Slow resting embedded infobox child mount"
+                                : null
+                        );
                         if (handle !== null) {
+                            const existingHandle = this.#restingChildHandles.get(childKey);
+                            if (existingHandle && existingHandle !== handle) {
+                                try {
+                                    existingHandle.dispose();
+                                } catch (error) {
+                                    logInfoboxWarning(
+                                        this.#context?.log,
+                                        "embedded_child_dispose_failed",
+                                        { childKey, reason: classifyInfoboxError(error) },
+                                        "Embedded infobox child disposal failed before overwrite"
+                                    );
+                                }
+                            }
                             this.#restingChildHandles.set(childKey, handle);
                         } else {
                             const inactive =
@@ -634,6 +682,7 @@ class InfoboxBlockController {
                             "embedded_child_mount_failed",
                             {
                                 directive: childBlock.directive,
+                                duration_ms: measureInfoboxDurationMs(mountStartMs),
                                 mode: "resting",
                                 reason: classifyInfoboxError(error),
                             },

@@ -29,7 +29,6 @@ import {
     extractValidRequestId,
     inspectUntrustedPayloadBounds,
 } from "./iframe_rpc.js";
-import { recordHostTrustedInteraction } from "./iframe_rpc_methods.js";
 import {
     SANDBOX_IFRAME_ATTRIBUTE,
     activateSandboxedExternalPluginWithMount,
@@ -72,6 +71,7 @@ const MAX_CAPTURED_CLOSE_STATE_BYTES = 65_536;
 const MAX_PLUGIN_ERRORS_PER_SECOND = 20;
 const MAX_QUEUED_PRE_MOUNT_EVENTS = 16;
 const MAX_REPORTED_FRAME_HEIGHT_PX = 2_400;
+const MAX_REPORTED_SETTINGS_FRAME_HEIGHT_PX = 4_800;
 const DEFAULT_STATE_FLUSH_TIMEOUT_MS = 250;
 const MAX_SANDBOX_FOCUS_PER_SECOND = 20;
 const MAX_SECURITY_WARN_LOGS_PER_SECOND = 10;
@@ -135,9 +135,12 @@ export function activateSandboxedExternalPlugin(
  * @param {HTMLElement} container Host DOM mount container.
  * @param {MountSandboxedPluginIframeOptions & {
  *   frameId?: string | null,
+ *   isTraceEnabled?: (() => boolean) | null,
+ *   logDiagnostic?: ((level: string, tag: string, eventName: string, fields?: Record<string, unknown> | null, message?: string | null) => void) | null,
  *   scopedWindowState?: { clear: (expectedVaultEpoch?: number | null) => Promise<boolean>, load: () => Promise<WorkspaceStateEntry | null>, save: (data: unknown, options?: { expectedVaultEpoch?: number | null, immediate?: boolean, version?: number }) => Promise<boolean> } | null,
  *   sharedClipboardActionState?: { activeCount: number, owners: Map<string, () => void> } | null,
  *   sharedCommandState?: Record<string, any> | null,
+ *   traceEnabled?: boolean,
  *   windowShellCallbacks?: (NonNullable<MountSandboxedPluginIframeOptions["windowShellCallbacks"]> & {
  *     setCaptureCloseStateActive?: (active: boolean) => void,
  *     setCapturedCloseState?: (state: unknown) => void,
@@ -216,7 +219,7 @@ export function mountSandboxedPluginIframe(container, options) {
         options.scopedThumbnailRpc ??
         createSandboxThumbnailRpcHandler(options.transport, plugin, getPluginDescriptor);
 
-    const frameDocument = buildSandboxFrameDocument();
+    const frameDocument = buildSandboxFrameDocument({ surface });
     const initialElements = buildSandboxHostElements(documentObject, {
         csp: frameDocument.csp,
         pluginId,
@@ -236,8 +239,8 @@ export function mountSandboxedPluginIframe(container, options) {
     let latestCapturedCloseState = null;
     let unmounting = false;
     let initialized = false;
-    let lastTrustedInteractionMs = -Infinity;
     let sessionGeneration = 0;
+    let sessionStartMs = -Infinity;
     /** @type {Record<string, unknown> | null} */
     let latestNomContext = options.nomContext
         ? serializeNomContextSnapshot(options.nomContext, surface)
@@ -290,11 +293,6 @@ export function mountSandboxedPluginIframe(container, options) {
     const clipboardTargetTracker = createPendingBridgeRequestTracker({ isModalOpen });
     const transferOverTracker = createPendingBridgeRequestTracker({ isModalOpen });
     const transferDropTracker = createPendingBridgeRequestTracker({ isModalOpen });
-    const recordTrustedInteraction = () => {
-        const nowMs = nowFunction();
-        lastTrustedInteractionMs = nowMs;
-        recordHostTrustedInteraction(globalObject, nowMs);
-    };
     /** @type {MessagePort | null} */
     let activePort = null;
     /** @type {string | null} */
@@ -341,11 +339,19 @@ export function mountSandboxedPluginIframe(container, options) {
         surface === "settings"
             ? {
                   onReportHeight(heightPx) {
+                      const rounded = Math.round(heightPx);
                       const clamped = Math.min(
-                          MAX_REPORTED_FRAME_HEIGHT_PX,
-                          Math.max(MIN_REPORTED_SETTINGS_FRAME_HEIGHT_PX, Math.round(heightPx))
+                          MAX_REPORTED_SETTINGS_FRAME_HEIGHT_PX,
+                          Math.max(MIN_REPORTED_SETTINGS_FRAME_HEIGHT_PX, rounded)
                       );
+                      const isClamped = rounded > MAX_REPORTED_SETTINGS_FRAME_HEIGHT_PX;
                       currentIframe.style.height = `${clamped}px`;
+                      if (isClamped) {
+                          currentIframe.setAttribute("data-height-clamped", "true");
+                      } else {
+                          currentIframe.removeAttribute?.("data-height-clamped");
+                      }
+                      sendEvent("surface:height-clamped", { clamped: isClamped });
                   },
               }
             : null;
@@ -403,37 +409,57 @@ export function mountSandboxedPluginIframe(container, options) {
     /**
      * @param {string} eventName
      * @param {string | null} [detail]
+     * @param {number | null} [durationMs]
      */
-    const recordLifecycleDiagnostic = (eventName, detail = null) => {
+    const recordLifecycleDiagnostic = (eventName, detail = null, durationMs = null) => {
         const sink = options.onBridgeDiagnostic ?? null;
         if (!sink) {
             return;
         }
+        const lifecyclePayload = {
+            detail,
+            ...(typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
+                ? { durationMs, mountMs: durationMs }
+                : {}),
+            event: eventName,
+            pluginId,
+            slotId,
+            surface,
+            timestampMs: nowFunction(),
+            windowId,
+        };
         try {
             if (typeof sink === "function") {
                 /** @type {any} */ (sink)({
-                    detail,
-                    event: eventName,
+                    ...lifecyclePayload,
                     kind: "lifecycle",
-                    pluginId,
-                    slotId,
-                    surface,
-                    timestampMs: nowFunction(),
-                    windowId,
                 });
             } else if (typeof sink.recordLifecycle === "function") {
-                sink.recordLifecycle({
-                    detail,
-                    event: eventName,
-                    pluginId,
-                    slotId,
-                    surface,
-                    timestampMs: nowFunction(),
-                    windowId,
-                });
+                sink.recordLifecycle(lifecyclePayload);
             }
         } catch {
             // Isolate diagnostics observer failures from iframe lifecycle.
+        }
+    };
+
+    const emitHostTraceDiagnostic = (eventName, fields) => {
+        const hasHostDiagnostic = typeof options.logDiagnostic === "function";
+        const isScopedTraceActive =
+            (options.traceEnabled === true ||
+                (typeof options.isTraceEnabled === "function" &&
+                    Boolean(options.isTraceEnabled()))) &&
+            typeof scopedLog?.trace === "function";
+        if (!hasHostDiagnostic && !isScopedTraceActive) {
+            return;
+        }
+        try {
+            if (hasHostDiagnostic) {
+                options.logDiagnostic?.("trace", "plugin", eventName, fields, null);
+            } else if (isScopedTraceActive) {
+                void Promise.resolve(scopedLog.trace(eventName, fields, null)).catch(() => {});
+            }
+        } catch {
+            // Isolate trace diagnostic failures from iframe lifecycle.
         }
     };
 
@@ -530,16 +556,20 @@ export function mountSandboxedPluginIframe(container, options) {
         };
     };
 
-    const createSessionRpcDispatcher = (sessionId, loadPluginModule) =>
+    const createSessionRpcDispatcher = (sessionId, sessionIframe, loadPluginModule) =>
         createPluginBridgeRpcDispatcher({
+            documentObject,
             fileCallbacks: options.fileCallbacks ?? null,
             frameId: options.frameId ?? null,
             getFrameClientRect: () =>
                 typeof currentIframe?.getBoundingClientRect === "function"
                     ? currentIframe.getBoundingClientRect()
                     : null,
-            getLastTrustedInteractionMs: () => lastTrustedInteractionMs,
             getPluginDescriptor,
+            getSessionIframe: () =>
+                sessionId === sessionGeneration && !disposed && !unmounting
+                    ? sessionIframe
+                    : null,
             globalObject,
             isAlive: () =>
                 sessionId === sessionGeneration &&
@@ -550,7 +580,9 @@ export function mountSandboxedPluginIframe(container, options) {
             isCurrentEpoch: options.isCurrentEpoch,
             isModalOpen,
             isPluginActive: options.isPluginActive,
+            isTraceEnabled: options.isTraceEnabled ?? null,
             loadPluginModule,
+            logDiagnostic: options.logDiagnostic ?? null,
             maxInflight: options.maxInflight,
             maxPayloadBytes: options.maxPayloadBytes,
             maxRequestsPerSecond: options.maxRequestsPerSecond,
@@ -584,6 +616,7 @@ export function mountSandboxedPluginIframe(container, options) {
             slotId,
             surface,
             surfaceCallbacks,
+            traceEnabled: options.traceEnabled === true,
             windowId,
             windowShellCallbacks: resolvedWindowShellCallbacks,
         });
@@ -642,7 +675,6 @@ export function mountSandboxedPluginIframe(container, options) {
         hasCaptureCloseStateHandler = false;
         latestCapturedCloseState = null;
         initialized = false;
-        lastTrustedInteractionMs = -Infinity;
         pendingPreMountEvents.length = 0;
         errorLogRateLimiter.reset();
         focusRateLimiter.reset();
@@ -1016,25 +1048,6 @@ export function mountSandboxedPluginIframe(container, options) {
     };
 
     const attachHostObservers = () => {
-        if (typeof documentObject?.addEventListener === "function") {
-            const onHostTrustedEvent = (event) => {
-                if (event?.isTrusted === true) {
-                    recordTrustedInteraction();
-                }
-            };
-            documentObject.addEventListener("pointerdown", onHostTrustedEvent, {
-                capture: true,
-                passive: true,
-            });
-            documentObject.addEventListener("keydown", onHostTrustedEvent, {
-                capture: true,
-                passive: true,
-            });
-            hostCleanups.push(() => {
-                documentObject.removeEventListener?.("pointerdown", onHostTrustedEvent, true);
-                documentObject.removeEventListener?.("keydown", onHostTrustedEvent, true);
-            });
-        }
         attachSandboxHostObservers({
             container,
             documentObject,
@@ -1185,6 +1198,12 @@ export function mountSandboxedPluginIframe(container, options) {
                 payload.type === "sandbox:diagnostics-report"
             ) {
                 diagnosticsProbeTracker.resolve(payload.requestId, () => ({
+                    mediaBlobUrls:
+                        typeof payload.mediaBlobUrls === "number" &&
+                        Number.isSafeInteger(payload.mediaBlobUrls) &&
+                        payload.mediaBlobUrls >= 0
+                            ? payload.mediaBlobUrls
+                            : 0,
                     moduleBlobUrls:
                         typeof payload.moduleBlobUrls === "number" &&
                         Number.isSafeInteger(payload.moduleBlobUrls) &&
@@ -1339,7 +1358,17 @@ export function mountSandboxedPluginIframe(container, options) {
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:mounted") {
                 initialized = true;
-                recordLifecycleDiagnostic("frame_mounted");
+                const mountMs = Number.isFinite(sessionStartMs)
+                    ? Math.max(0, Math.round((nowFunction() - sessionStartMs) * 100) / 100)
+                    : 0;
+                recordLifecycleDiagnostic("frame_mounted", null, mountMs);
+                emitHostTraceDiagnostic("plugin_sandbox.frame_mounted", {
+                    mountMs,
+                    pluginId,
+                    slotId,
+                    surface,
+                    windowId,
+                });
                 if (pendingNomSync && latestNomContext !== null) {
                     pendingNomSync = false;
                     sendEvent("nom:update", latestNomContext);
@@ -1383,6 +1412,7 @@ export function mountSandboxedPluginIframe(container, options) {
         }
         sessionGeneration += 1;
         const sessionId = sessionGeneration;
+        sessionStartMs = nowFunction();
         initialized = false;
         hasBeforeCloseGuard = false;
         hasCaptureCloseStateHandler = false;
@@ -1435,7 +1465,11 @@ export function mountSandboxedPluginIframe(container, options) {
                 signal: sessionFetchController.signal,
             });
         };
-        const sessionRpcDispatcher = createSessionRpcDispatcher(sessionId, loadPluginModule);
+        const sessionRpcDispatcher = createSessionRpcDispatcher(
+            sessionId,
+            sessionIframe,
+            loadPluginModule
+        );
         currentFetchAbortController = sessionFetchController;
         currentRpcDispatcher = sessionRpcDispatcher;
         currentReady = initializeSandboxSession({
@@ -1534,7 +1568,12 @@ export function mountSandboxedPluginIframe(container, options) {
     };
 
     const probeBlobCounts = (explicitTimeoutMs = DEFAULT_DIAGNOSTICS_PROBE_TIMEOUT_MS) => {
-        const empty = () => ({ moduleBlobUrls: 0, thumbnailBlobUrls: 0, thumbnailPoolEntries: 0 });
+        const empty = () => ({
+            mediaBlobUrls: 0,
+            moduleBlobUrls: 0,
+            thumbnailBlobUrls: 0,
+            thumbnailPoolEntries: 0,
+        });
         const port = activePort;
         if (disposed || unmounting || !initialized || port === null) {
             return Promise.resolve(empty());

@@ -121,16 +121,19 @@ export async function activate(context) {
                 shell.notify(successMessage, "success");
             } catch (error) {
                 if (scope.isAlive()) {
-                    const reason =
+                    const notifyMessage =
                         typeof error?.message === "string" && error.message.length > 0
                             ? error.message
                             : "Could not save graph preference.";
-                    void context.log?.warn?.("graph.preference_save_failed", {
-                        key,
-                        reason,
-                    });
+                    void Promise.resolve(
+                        context.log?.warn?.(
+                            "graph.preference_save_failed",
+                            { code: extractSafeErrorCode(error), key },
+                            "Could not save graph preference."
+                        )
+                    ).catch(() => {});
                     settingsController.sync();
-                    shell.notify(reason, "error");
+                    shell.notify(notifyMessage, "error");
                 }
             }
         },
@@ -532,6 +535,24 @@ function createFallbackDisposableScope(parentSignal) {
         dispose,
         isAlive: () => !disposed,
     };
+}
+
+/**
+ * Extracts a safe sanitized error code token without exposing raw OS paths or error text.
+ * @param {unknown} error Caught error object.
+ * @returns {string}
+ */
+function extractSafeErrorCode(error) {
+    if (error && typeof error === "object") {
+        const candidate = /** @type {{ code?: unknown, name?: unknown }} */ (error);
+        if (typeof candidate.code === "string" && candidate.code.trim().length > 0) {
+            return candidate.code.trim().slice(0, 64);
+        }
+        if (typeof candidate.name === "string" && candidate.name.trim().length > 0) {
+            return candidate.name.trim().slice(0, 64);
+        }
+    }
+    return "unknown";
 }
 
 /**

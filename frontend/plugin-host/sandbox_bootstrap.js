@@ -21,48 +21,67 @@ import { createSandboxDomBootstrap, createSandboxUiAdapter } from "./sandbox_ui_
 import { createSandboxWindowController } from "./sandbox_window_shell.js";
 
 /** @type {Readonly<{ csp: string, html: string, scriptSha256Base64: string, scriptSource: string }> | null} */
-let cachedSandboxFrameDocument = null;
+let cachedSlimSandboxFrameDocument = null;
+/** @type {Readonly<{ csp: string, html: string, scriptSha256Base64: string, scriptSource: string }> | null} */
+let cachedWindowSandboxFrameDocument = null;
 
 export { PLUGIN_BRIDGE_PROTOCOL, computeSha256Base64 };
 
 /**
- * Returns the static, host-owned inline bootstrap script executed inside every external plugin
- * sandbox `<iframe>`. Concatenates each self-contained factory function inside one IIFE without
- * interpolating untrusted or plugin-controlled content.
+ * Returns the static, host-owned inline bootstrap script executed inside an external plugin
+ * sandbox `<iframe>`. Omits Tile Window drawer and transfer controllers for non-`"window"`
+ * surfaces (`top_bar`, `settings`, `nom_block`, `nom_entity`, `file_handler`, `background`)
+ * to minimize per-iframe parse time and JS heap usage.
+ * @param {string | { includeWindowShell?: boolean, surface?: string | null } | null} [options] Optional surface or explicit window-shell inclusion toggle (defaults to `"window"`).
  * @returns {string}
  */
-export function buildSandboxBootstrapScriptSource() {
+export function buildSandboxBootstrapScriptSource(options = {}) {
+    const includeWindowShell = resolveIncludeWindowShell(options);
     const serializedShellIcons = JSON.stringify(Object.fromEntries(ICON_DEFINITIONS));
-    return [
+    const lines = [
         "(() => {",
         '"use strict";',
         createSandboxDomBootstrap.toString(),
         createSandboxUiAdapter.toString(),
-        createSandboxWindowTransferController.toString(),
-        createSandboxWindowController.toString(),
+    ];
+    if (includeWindowShell) {
+        lines.push(
+            createSandboxWindowTransferController.toString(),
+            createSandboxWindowController.toString()
+        );
+    }
+    lines.push(
         createSandboxPluginContext.toString(),
         `(${runSandboxBootstrap.toString()})(window, document, undefined, {`,
         "    createSandboxDomBootstrap,",
         "    createSandboxPluginContext,",
-        "    createSandboxUiAdapter,",
-        "    createSandboxWindowController,",
-        "    createSandboxWindowTransferController,",
-        `    shellIcons: ${serializedShellIcons},`,
-        "});",
-        "})();",
-    ].join("\n");
+        "    createSandboxUiAdapter,"
+    );
+    if (includeWindowShell) {
+        lines.push(
+            "    createSandboxWindowController,",
+            "    createSandboxWindowTransferController,"
+        );
+    }
+    lines.push(`    shellIcons: ${serializedShellIcons},`, "});", "})();");
+    return lines.join("\n");
 }
 
 /**
  * Returns the cached immutable sandbox `<iframe>` HTML document paired with its exact CSP and
- * bootstrap script SHA-256 digest.
+ * bootstrap script SHA-256 digest (`window` full variant vs slim non-`window` variant).
+ * @param {string | { includeWindowShell?: boolean, surface?: string | null } | null} [options] Optional surface or explicit window-shell inclusion toggle (defaults to `"window"`).
  * @returns {Readonly<{ csp: string, html: string, scriptSha256Base64: string, scriptSource: string }>}
  */
-export function buildSandboxFrameDocument() {
-    if (cachedSandboxFrameDocument !== null) {
-        return cachedSandboxFrameDocument;
+export function buildSandboxFrameDocument(options = {}) {
+    const includeWindowShell = resolveIncludeWindowShell(options);
+    const existing = includeWindowShell
+        ? cachedWindowSandboxFrameDocument
+        : cachedSlimSandboxFrameDocument;
+    if (existing !== null) {
+        return existing;
     }
-    const scriptSource = buildSandboxBootstrapScriptSource();
+    const scriptSource = buildSandboxBootstrapScriptSource({ includeWindowShell });
     const scriptSha256Base64 = computeSha256Base64(scriptSource);
     const csp = buildSandboxFrameCsp(scriptSha256Base64);
     const html = [
@@ -77,8 +96,13 @@ export function buildSandboxFrameDocument() {
         `<body><div id="plugin-root"></div><script>${scriptSource}</script></body>`,
         "</html>",
     ].join("\n");
-    cachedSandboxFrameDocument = Object.freeze({ csp, html, scriptSha256Base64, scriptSource });
-    return cachedSandboxFrameDocument;
+    const frozenDocument = Object.freeze({ csp, html, scriptSha256Base64, scriptSource });
+    if (includeWindowShell) {
+        cachedWindowSandboxFrameDocument = frozenDocument;
+    } else {
+        cachedSlimSandboxFrameDocument = frozenDocument;
+    }
+    return frozenDocument;
 }
 
 /**
@@ -106,7 +130,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     const NONCE_REGEX = /^[0-9a-f]{32,64}$/;
     const RPC_CLIENT_TIMEOUT_MS = 16_000;
     const STATE_SAVE_DEBOUNCE_MS = 150;
-    const FOCUS_DEDUP_WINDOW_MS = 50;
+    const FOCUS_DEDUP_WINDOW_MS = 150;
     const MAX_ERROR_CHARS = 512;
     const MAX_PENDING_RPC_REQUESTS = 128;
     const INTERACTIVE_MODAL_RPC_METHODS = new Set(["shell.showConfirm", "shell.showPrompt"]);
@@ -220,6 +244,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         activeWindowId: null,
         activeWorkspaceId: 1,
         disposed: false,
+        /** @type {(() => { mediaBlobUrls: number, mediaPoolCount: number }) | null} */
+        getMediaPoolDiagnostics: null,
         /** @type {(() => { thumbnailBlobUrls: number, thumbnailPoolEntries: number }) | null} */
         getThumbnailDiagnostics: null,
         lastFocusNotifyMs: -Infinity,
@@ -234,6 +260,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         stateSaveDebounceMs: STATE_SAVE_DEBOUNCE_MS,
         /** @type {ReturnType<typeof setTimeout> | null} */
         stateSaveTimerId: null,
+        /** @type {(() => void) | null} */
+        trimMediaPoolsMemory: null,
         /** @type {(() => void) | null} */
         trimThumbnailsMemory: null,
     };
@@ -451,8 +479,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             : Promise.resolve();
     };
 
-    const buildWindowController = (rootElement, initialDrawerState) =>
-        resolvedModules.createSandboxWindowController({
+    const buildWindowController = (rootElement, initialDrawerState) => {
+        if (typeof resolvedModules.createSandboxWindowController !== "function") {
+            return null;
+        }
+        return resolvedModules.createSandboxWindowController({
             createWindowTransferController: resolvedModules.createSandboxWindowTransferController,
             documentObject,
             getDimensions: () => ({ height: runtime.activeHeightPx, width: runtime.activeWidthPx }),
@@ -468,6 +499,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             stateSaveDebounceMs: runtime.stateSaveDebounceMs,
             windowObject,
         });
+    };
 
     const onWindowError = (errorEvent) =>
         reportPluginError(errorEvent?.error ?? errorEvent?.message, false);
@@ -478,15 +510,24 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             return;
         }
         const nowMs = Date.now();
-        if (
-            event.type === "focusin" &&
-            runtime.lastFocusNotifyType === "pointerdown" &&
-            nowMs - runtime.lastFocusNotifyMs < FOCUS_DEDUP_WINDOW_MS
-        ) {
-            return;
+        const eventType = String(event.type ?? "");
+        const withinDedupWindow = nowMs - runtime.lastFocusNotifyMs < FOCUS_DEDUP_WINDOW_MS;
+        if (withinDedupWindow) {
+            if (
+                eventType === "focusin" &&
+                (runtime.lastFocusNotifyType === "pointerdown" ||
+                    runtime.lastFocusNotifyType === "focusin")
+            ) {
+                return;
+            }
+            if (eventType === "pointerdown" && runtime.lastFocusNotifyType === "focusin") {
+                runtime.lastFocusNotifyMs = nowMs;
+                runtime.lastFocusNotifyType = "pointerdown";
+                return;
+            }
         }
         runtime.lastFocusNotifyMs = nowMs;
-        runtime.lastFocusNotifyType = String(event.type ?? "");
+        runtime.lastFocusNotifyType = eventType;
         postBridgeMessage({ type: "sandbox:focus", windowId: runtime.activeWindowId });
     };
     const postShortcut = (key, code, altKey, shiftKey) =>
@@ -609,7 +650,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         runtime.activeNomBaseContext = null;
         runtime.activeNomContextBuilder = null;
         runtime.remeasureAutoHeight = null;
+        runtime.getMediaPoolDiagnostics = null;
         runtime.getThumbnailDiagnostics = null;
+        runtime.trimMediaPoolsMemory = null;
         runtime.trimThumbnailsMemory = null;
         const wasConnected = Boolean(elementToDisconnect?.isConnected);
         const resolvedTagName =
@@ -700,6 +743,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         },
         "memory:trim": () => {
             runIsolated(() => runtime.trimThumbnailsMemory?.());
+            runIsolated(() => runtime.trimMediaPoolsMemory?.());
             runIsolated(() => runtime.mountedElement?.trimMemory?.());
             emitLocalEvent("memory:trim", {});
         },
@@ -892,6 +936,20 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             emitLocalEvent("slot:activate", payload);
             runtime.remeasureAutoHeight?.();
         },
+        "surface:height-clamped": (payload) => {
+            const rootElement = documentObject?.documentElement;
+            if (!rootElement) {
+                return;
+            }
+            if (payload?.clamped === true) {
+                applyRootDataset(rootElement, "heightClamped", "data-height-clamped", "true");
+            } else {
+                if (rootElement.dataset) {
+                    delete rootElement.dataset.heightClamped;
+                }
+                rootElement.removeAttribute?.("data-height-clamped");
+            }
+        },
         "theme:changed": (payload) => {
             applyThemeSnapshot(payload);
             emitLocalEvent("theme:changed", {
@@ -1030,7 +1088,19 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 typeof runtime.getThumbnailDiagnostics === "function"
                     ? runtime.getThumbnailDiagnostics()
                     : null;
+            const mediaDiagnostics =
+                typeof runtime.getMediaPoolDiagnostics === "function"
+                    ? runtime.getMediaPoolDiagnostics()
+                    : null;
             postBridgeMessage({
+                mediaBlobUrls:
+                    mediaDiagnostics !== null && Number.isSafeInteger(mediaDiagnostics.mediaBlobUrls)
+                        ? mediaDiagnostics.mediaBlobUrls
+                        : 0,
+                mediaPoolCount:
+                    mediaDiagnostics !== null && Number.isSafeInteger(mediaDiagnostics.mediaPoolCount)
+                        ? mediaDiagnostics.mediaPoolCount
+                        : 0,
                 moduleBlobUrls: activeModuleBlobUrls.size,
                 requestId: message.requestId,
                 thumbnailBlobUrls:
@@ -1456,7 +1526,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         }
         runtime.activeRestoreWorkspaceState = initPayload.restoreWorkspaceState !== false;
         applyThemeSnapshot(initPayload.themeSnapshot);
-        domBootstrap.appendInlineStyle("data-stratomicon-ui-kit", "true", initPayload.uiKitStylesSource);
+        if (runtime.activeSurface !== "background") {
+            domBootstrap.appendInlineStyle(
+                "data-stratomicon-ui-kit",
+                "true",
+                initPayload.uiKitStylesSource
+            );
+        }
         domBootstrap.appendInlineStyle(
             "data-plugin-sandbox-style",
             String(initPayload.plugin?.id ?? ""),
@@ -1635,4 +1711,19 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         { nonce: expectedNonce, protocol: PROTOCOL, type: "sandbox:ready" },
         "*"
     );
+}
+
+function resolveIncludeWindowShell(options) {
+    if (typeof options === "string") {
+        return options === "window";
+    }
+    if (options && typeof options === "object") {
+        if (typeof options.includeWindowShell === "boolean") {
+            return options.includeWindowShell;
+        }
+        if (typeof options.surface === "string" && options.surface.length > 0) {
+            return options.surface === "window";
+        }
+    }
+    return true;
 }

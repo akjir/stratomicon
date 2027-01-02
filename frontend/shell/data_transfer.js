@@ -50,6 +50,7 @@ const HARD_CANCEL_STORE_REASONS = new Set(["hydrate", "mode", "plugin-unloaded",
  *   globalObject: StratomiconGlobalObject,
  *   hoverProbeTimeoutMs?: number,
  *   isModalOpen: () => boolean,
+ *   onError?: ((topic: string, error: unknown) => void) | null,
  *   workspaceHoverSwitchDelayMs?: number,
  *   workspaceStore: TileWorkspaceStore,
  * }} options Broker dependencies.
@@ -64,8 +65,20 @@ export function createShellDataTransferController(options) {
         getVaultEpoch,
         globalObject,
         isModalOpen,
+        onError = null,
         workspaceStore,
     } = options;
+
+    const reportError = (topic, error) => {
+        if (typeof onError !== "function") {
+            return;
+        }
+        try {
+            onError(topic, error);
+        } catch {
+            // Isolate diagnostic reporter failures from transfer stability.
+        }
+    };
 
     const hoverProbeTimeoutMs = resolvePositiveNumber(
         options.hoverProbeTimeoutMs,
@@ -220,8 +233,8 @@ export function createShellDataTransferController(options) {
             if (typeof target.onDragLeave === "function") {
                 try {
                     target.onDragLeave();
-                } catch {
-                    // Isolate plugin onDragLeave failures.
+                } catch (error) {
+                    reportError(`data_transfer.drag_leave:${previousWindowId}`, error);
                 }
             }
         }
@@ -416,8 +429,11 @@ export function createShellDataTransferController(options) {
                 if (typeof previous.onDragLeave === "function") {
                     try {
                         previous.onDragLeave();
-                    } catch {
-                        // Isolate plugin onDragLeave failures.
+                    } catch (error) {
+                        reportError(
+                            `data_transfer.drag_leave:${session.hoveredWindowId ?? ""}`,
+                            error
+                        );
                     }
                 }
             }
@@ -429,7 +445,11 @@ export function createShellDataTransferController(options) {
                 let rawResult;
                 try {
                     rawResult = target.onDragOver(offer);
-                } catch {
+                } catch (error) {
+                    reportError(
+                        `data_transfer.drag_over:${session.hoveredWindowId ?? ""}`,
+                        error
+                    );
                     continue;
                 }
                 if (isThenable(rawResult)) {
@@ -561,8 +581,9 @@ export function createShellDataTransferController(options) {
                     }
                 }
             })
-            .catch(() => {
+            .catch((error) => {
                 session.externalOverInFlight = false;
+                reportError(`data_transfer.external_over:${targetWindowId}`, error);
             });
     };
 
@@ -813,7 +834,8 @@ export function createShellDataTransferController(options) {
                               effect: "none",
                           })
                         : pendingDrop;
-                } catch {
+                } catch (error) {
+                    reportError(`data_transfer.drop:${targetWindowId}`, error);
                     rawCommitResult = { accepted: false, effect: "none" };
                 }
             }
@@ -841,8 +863,8 @@ export function createShellDataTransferController(options) {
                 session,
                 createRejectedTransferResult({ cancelled: false, targetWindowId: null })
             );
-        } catch {
-            // Fail closed in finally so unexpected rejections never deadlock activeSession.
+        } catch (error) {
+            reportError(`data_transfer.commit:${session.sourceWindowId}`, error);
         } finally {
             if (!session.settled) {
                 settleSession(session, createRejectedTransferResult({ cancelled: false }));

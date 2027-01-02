@@ -49,7 +49,7 @@ Dragging a window header grip (or `Alt+Drag` anywhere inside) reveals six live d
 ![Tile 6-zone drag-and-drop, window cardinality, and entity-blind routing](../assets/tile-interactions-and-window-modes.svg)
 
 - **Resize & history:** Drag split gutters, resize by keyboard (`Alt+Ctrl+Arrow`), duplicate (`Alt+D`), double-click a gutter or press `Alt+B` (**Balance**) to reset `50/50`, and undo/redo layout with `Alt+Z` / `Alt+Shift+Z`.
-- **Optional hover-to-focus:** Enable **Focus window on hover** (`app.window_hover_focus`, off by default) in `Settings -> Appearance` to focus tiled windows on pointer entry without interrupting drags, open overlays, stationary shifts, or Maximum Mode.
+- **Optional hover-to-focus & anti-flicker focus invariants:** Enable **Focus window on hover** (`app.window_hover_focus`, off by default) in `Settings -> Appearance` to focus tiled windows on desktop mouse entry (using a `2 px` deadband, `28 ms` dwell, and rAF commit without interrupting drags, overlays, stationary shifts, or Maximum Mode). Across all focus modes, `WindowShell` excludes `<iframe>` nodes from `lastFocusedDescendant`, suppresses recursive focus callbacks during programmatic focus changes, transfers focus to the next tile before blurring the outgoing tile, and runs an always-on `150 ms` oscillation damper (`shell.window.focus_oscillation_damped`) for rapid non-explicit bouncebacks while explicit clicks and shortcuts always win immediately.
 
 ## 4. Zero-Reparent Flat DOM Projection (No Iframe Reloads)
 
@@ -85,7 +85,7 @@ flowchart LR
 
 - **Opt-in drawers:** Toggle icons (`[L]`, `[R]`, `[B]`) appear only when views are registered on that side. New windows inherit the latest Shell-toggled open/closed state per side for their window type; multi-view tab bars adapt between labels and icon grids (`Arrow`/`Home`/`End`) while keeping mounted views alive.
 - **Window headers (`6B`):** Desktop defaults to always-visible `31px` `pinned` headers (`Alt+H` or Top Bar eye icon switches to `auto` hover-reveal via a `14px` top sensor). Touch devices and Android always use a `40px` `touch-bar`.
-- **Overlays, focus, radial editor & cut dimming:** Modals/scrims use `--backdrop`/`--scrim`, controls render `:focus-visible` rings, `Settings -> Context menu` offers a container-responsive radial pie editor (`<= 620px` single-column + `"Discard changes"`), and `app-docs` dims cut items with `.is-clipboard-cut` (`opacity: 0.5`).
+- **Overlays, Settings, Actions, radial editor & cut dimming:** Modals/scrims use `--backdrop`/`--scrim`, all boolean UI toggles use `.skit-toggle` pill switches (`role="switch"`, `@media (forced-colors: active)`), and controls render `:focus-visible` rings. The Settings modal (`min(920px, 92vw) x min(680px, 88vh)`, scrollable `.settings-nav` with `scrollbar-gutter: stable`) organizes into 3 sidebar groups: **General** (`Appearance`, `Vault & storage`, `Files & links`, `Context menu`, `Actions`, `Local server`, `Plugins`), **Core plugins**, and **Plugin options**. `Vault & storage` hosts `Rebuild SQLite index`, workspace session, vault watcher, vault exclusions, image tag storage, thumbnails, and disposable caches; `Actions` provides a searchable, filterable catalog of built-in and plugin actions with shortcut collision badges, close-before-run global execution, and expandable copyable metadata. `Settings -> Context menu` offers a container-responsive radial pie editor (`<= 620px` single-column + `"Discard changes"`), and `app-docs` dims cut items with `.is-clipboard-cut` (`opacity: 0.5`).
 
 ## 6. Responsive Layout: Desktop, Tablet, and Mobile (`< 640px`)
 
@@ -106,7 +106,7 @@ Guiding rule: **"as isolated as necessary, with as much freedom as possible."** 
 
 | Execution Model | Isolation Boundary | Runtime Capabilities |
 | :--- | :--- | :--- |
-| **External JS UI** | `<iframe sandbox="allow-scripts">` (opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`) | `stratomicon-ui.css`, all 7 `context.ui` namespaces (25 builders), theme/motion sync, Command Palette actions, `windowShell` drawers via `plugin-bridge/1`, in-place crash-card `"Retry plugin"`. |
+| **External JS UI** | `<iframe sandbox="allow-scripts">` (opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`) | `stratomicon-ui.css`, all 7 `context.ui` namespaces (25 builders), slim non-window bootstrap for `top_bar`/`settings`/handler iframes, `8 MiB` `ByteBoundedLruMap` asset/graph caches, theme/motion sync, Command Palette actions, `windowShell` drawers via `plugin-bridge/1`, in-place crash-card `"Retry plugin"`. |
 | **Declarative-only** (`task-tracker`) | Zero JS, zero WASM | Native multi-window `.nom` views with Kanban drag-and-drop, keyboard navigation, and persisted filter/sort state. |
 | **Sandboxed WASM** (`app-pdf`, external) | Fuel-metered, memory-capped `wasmi` ABI v2 | Streaming host file slices; hash-pinned user approval for external binaries. |
 | **Verified Core** (3 mandatory + 5 optional) | Build-time SHA-256 whitelist (`crates/stratomicon-app/build.rs`) | Shell-realm speed using identical `context.shell`, `windowShell`, `context.ui`, and `context.state` APIs with zero hardcoded hooks in `frontend/`. |

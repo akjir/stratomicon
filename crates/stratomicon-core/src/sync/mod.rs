@@ -20,6 +20,7 @@ pub(crate) mod resolution;
 mod simulated_remote;
 mod simulator;
 pub(crate) mod store;
+mod store_json;
 mod verify;
 pub(crate) mod webdav_config;
 pub(crate) mod webdav_remote;

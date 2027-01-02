@@ -6,6 +6,7 @@
 
 pub(crate) mod archive;
 pub(crate) mod directory;
+pub(crate) mod path_tracker;
 pub(crate) mod safe_fs;
 pub(crate) mod version;
 pub(crate) mod whitelist;

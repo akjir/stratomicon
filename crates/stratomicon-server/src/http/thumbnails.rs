@@ -20,6 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use stratomicon_core::{CoreError, ThumbnailArtifact};
+use stratomicon_library::http::{self, ACTIVE_DOCUMENT_SANDBOX_CSP};
 use stratomicon_protocol::ConditionalThumbnailResponse;
 
 use crate::error::ServerError;
@@ -27,12 +28,13 @@ use crate::security;
 use crate::state::{run_blocking, ServerState};
 
 use super::binary;
-use super::middleware::{
-    self, BoundedJson, BoundedOptionalJson, EmptyJsonObject, RelativePathBody,
-};
+use super::middleware::{BoundedJson, BoundedOptionalJson, EmptyJsonObject, RelativePathBody};
 
 /// Response headers exposed on `/api/thumbnails/vault/*` responses (metadata and strict error codes).
 const CORS_THUMBNAIL_EXPOSE_HEADERS: &str = "ETag, Accept-Ranges, Content-Range, Content-Length, X-Stratomicon-Error-Code, X-Stratomicon-Thumbnail-Animated, X-Stratomicon-Thumbnail-Width, X-Stratomicon-Thumbnail-Height, X-Stratomicon-Thumbnail-Source-Width, X-Stratomicon-Thumbnail-Source-Height, X-Stratomicon-Thumbnail-Provider, X-Stratomicon-Thumbnail-Cache-Hit";
+
+/// Security header applying strict sandbox CSP when thumbnail payloads carry active document MIME types.
+const CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
 
 /// Header reporting structured wire error codes even on bodyless `HEAD` thumbnail probes.
 const ERROR_CODE_HEADER: HeaderName = HeaderName::from_static("x-stratomicon-error-code");
@@ -138,7 +140,6 @@ async fn handle_clear_thumbnail_cache(
     BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let report = run_blocking(move || Ok(state.core().clear_thumbnail_cache()?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/thumbnails/clear.");
     Ok(Json(report).into_response())
 }
 
@@ -147,7 +148,6 @@ async fn handle_get_thumbnail_cache_stats(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let cache_stats = run_blocking(move || Ok(state.core().get_thumbnail_cache_stats()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/thumbnails/stats.");
     Ok(Json(cache_stats).into_response())
 }
 
@@ -162,7 +162,6 @@ async fn handle_get_vault_thumbnail(
             .get_vault_thumbnail(&payload.relative_path, &payload.size)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/thumbnails/vault.");
     Ok(Json(resolved).into_response())
 }
 
@@ -177,7 +176,6 @@ async fn handle_inspect_vault_file_preview(
             .inspect_vault_file_preview(&payload.relative_path)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/previews/vault.");
     Ok(Json(preview).into_response())
 }
 
@@ -194,7 +192,6 @@ async fn handle_plugin_get_vault_thumbnail(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/thumbnails/vault.");
     Ok(Json(resolved).into_response())
 }
 
@@ -209,7 +206,6 @@ async fn handle_plugin_inspect_vault_file_preview(
             .plugin_inspect_vault_file_preview(&payload.plugin_id, &payload.relative_path)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/previews/vault.");
     Ok(Json(preview).into_response())
 }
 
@@ -263,7 +259,6 @@ async fn handle_raw_vault_thumbnail(
         Ok(value) => value,
         Err(error) => return Ok(build_thumbnail_error_response(error, None, is_head)),
     };
-    middleware::log_debug("transport", "Handled GET /api/thumbnails/vault.");
 
     match outcome {
         ConditionalThumbnailResponse::Head {
@@ -300,6 +295,7 @@ async fn handle_raw_vault_thumbnail(
                 HeaderValue::from_static(CORS_THUMBNAIL_EXPOSE_HEADERS),
             );
             response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            response_headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
             if let Ok(etag_value) = HeaderValue::from_str(&etag) {
                 response_headers.insert(ETAG, etag_value);
             }
@@ -422,5 +418,54 @@ fn build_thumbnail_metadata_response(
     if let Ok(provider_value) = HeaderValue::from_str(metadata.provider_id) {
         headers.insert(THUMB_PROVIDER_HEADER, provider_value);
     }
+    if http::is_active_document_mime(metadata.content_type) {
+        headers.insert(
+            CSP_HEADER,
+            HeaderValue::from_static(ACTIVE_DOCUMENT_SANDBOX_CSP),
+        );
+    }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_metadata_response_applies_sandbox_csp_only_for_active_document_mimes() {
+        let svg_headers = ThumbnailHttpHeaders {
+            animated: false,
+            cache_hit: true,
+            content_length: 11,
+            content_type: "image/svg+xml",
+            etag: "\"svgthumb\"",
+            height: 64,
+            provider_id: "plugin:test",
+            source_height: Some(64),
+            source_width: Some(64),
+            width: 64,
+        };
+        let svg_response = build_thumbnail_metadata_response(&svg_headers, None);
+        assert_eq!(
+            svg_response
+                .headers()
+                .get(&CSP_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(ACTIVE_DOCUMENT_SANDBOX_CSP)
+        );
+        assert_eq!(
+            svg_response
+                .headers()
+                .get(&NOSNIFF_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+
+        let png_headers = ThumbnailHttpHeaders {
+            content_type: "image/png",
+            ..svg_headers
+        };
+        let png_response = build_thumbnail_metadata_response(&png_headers, None);
+        assert!(png_response.headers().get(&CSP_HEADER).is_none());
+    }
 }

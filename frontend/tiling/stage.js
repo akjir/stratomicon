@@ -35,6 +35,8 @@ const DROP_PREVIEW_LABELS = Object.freeze({
     top: "Split top",
 });
 
+const HOVER_FOCUS_DEADBAND_PX = 2;
+const HOVER_FOCUS_DWELL_MS = 28;
 const MAX_CLOSE_GUARD_ITERATIONS = MAX_TOTAL_WINDOWS * 4;
 
 /**
@@ -69,7 +71,7 @@ export function createTilingStage(options) {
         store,
     } = options;
 
-    /** @type {Map<string, MountedWindowShell & { focusTile?: () => void }>} */
+    /** @type {Map<string, MountedWindowShell & { blurIfFocusedInside?: () => void, focusTile?: () => void }>} */
     const mountedShells = new Map();
     /** @type {Map<string, { axis: string, element: HTMLElement, gutter: TileGutterDescriptor, heightPx: number, leftPx: number, topPx: number, valueNow: number, widthPx: number }>} */
     const mountedGutters = new Map();
@@ -81,8 +83,16 @@ export function createTilingStage(options) {
     let latestLayout = createEmptyStageLayout();
     let latestEffectiveMode = "tiled";
     let latestHoverFocusEnabled = false;
+    let lastFocusedWindowId = /** @type {string | null} */ (null);
     let lastPointerX = Number.NaN;
     let lastPointerY = Number.NaN;
+    let programmaticFocusDepth = 0;
+    /** @type {{ target: EventTarget | null, trigger: string, windowId: string } | null} */
+    let pendingHoverCandidate = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let pendingHoverTimerId = null;
+    /** @type {number | null} */
+    let pendingHoverFrameId = null;
     /** @type {HTMLElement | null} */
     let activeActionMenu = null;
     /** @type {HTMLElement | null} */
@@ -134,27 +144,45 @@ export function createTilingStage(options) {
         }
     };
 
+    const cancelPendingHoverFocus = () => {
+        pendingHoverCandidate = null;
+        if (pendingHoverTimerId !== null) {
+            const clearTimerFn =
+                typeof globalObject?.clearTimeout === "function"
+                    ? globalObject.clearTimeout
+                    : globalThis.clearTimeout;
+            clearTimerFn.call(
+                typeof globalObject?.clearTimeout === "function" ? globalObject : globalThis,
+                pendingHoverTimerId
+            );
+            pendingHoverTimerId = null;
+        }
+        if (pendingHoverFrameId !== null) {
+            if (typeof globalObject?.cancelAnimationFrame === "function") {
+                globalObject.cancelAnimationFrame(pendingHoverFrameId);
+            }
+            pendingHoverFrameId = null;
+        }
+    };
+
     const isHoverFocusSuppressed = () =>
         (typeof documentObject.hasFocus === "function" && !documentObject.hasFocus()) ||
         Boolean(isHoverFocusBlocked?.()) ||
         Boolean(documentObject.body?.classList?.contains?.("tile-is-dragging")) ||
         Boolean(documentObject.body?.classList?.contains?.("tile-is-transfer-dragging"));
 
-    const maybeFocusHoveredTile = (event, trigger) => {
-        if (disposed || !latestHoverFocusEnabled || activeActionMenu !== null) {
+    const commitPendingHoverFocus = () => {
+        const candidate = pendingHoverCandidate;
+        pendingHoverCandidate = null;
+        if (
+            disposed ||
+            !latestHoverFocusEnabled ||
+            activeActionMenu !== null ||
+            candidate === null
+        ) {
             return;
         }
-        if (typeof event.buttons === "number" && event.buttons !== 0) {
-            return;
-        }
-        const tileElement = resolveHoveredTileElement(windowsLayer, event.target);
-        if (tileElement === null) {
-            return;
-        }
-        const windowId = tileElement.dataset?.windowId ?? "";
-        if (windowId.length === 0) {
-            return;
-        }
+        const { target, trigger, windowId } = candidate;
         const shell = mountedShells.get(windowId);
         const record = store.getWindow(windowId);
         const activeWorkspace = store.getActiveWorkspace();
@@ -188,10 +216,99 @@ export function createTilingStage(options) {
         if (isHoverFocusSuppressed()) {
             return;
         }
-        onFocusWindow(windowId, { target: event?.target ?? null, trigger });
+        onFocusWindow(windowId, { target, trigger });
+    };
+
+    const scheduleHoverFocus = (event, trigger) => {
+        if (disposed || !latestHoverFocusEnabled || activeActionMenu !== null) {
+            cancelPendingHoverFocus();
+            return;
+        }
+        if (typeof event.buttons === "number" && event.buttons !== 0) {
+            cancelPendingHoverFocus();
+            return;
+        }
+        const tileElement = resolveHoveredTileElement(windowsLayer, event.target);
+        if (tileElement === null) {
+            cancelPendingHoverFocus();
+            return;
+        }
+        const windowId = tileElement.dataset?.windowId ?? "";
+        if (windowId.length === 0) {
+            cancelPendingHoverFocus();
+            return;
+        }
+        const shell = mountedShells.get(windowId);
+        const record = store.getWindow(windowId);
+        const activeWorkspace = store.getActiveWorkspace();
+        if (
+            !shell ||
+            !record ||
+            !activeWorkspace ||
+            record.workspaceId !== activeWorkspace.id ||
+            !latestLayout.leafRects.has(windowId) ||
+            shell.root.hidden ||
+            Boolean(/** @type {{ inert?: boolean }} */ (shell.root).inert) ||
+            shell.root.classList?.contains?.("is-hidden-tile")
+        ) {
+            cancelPendingHoverFocus();
+            return;
+        }
+        if (activeWorkspace.focusedWindowId === windowId) {
+            const activeElement = /** @type {HTMLElement | null} */ (
+                documentObject.activeElement ?? null
+            );
+            if (activeElement !== null && shell.root.contains(activeElement)) {
+                cancelPendingHoverFocus();
+                return;
+            }
+        }
+        if (isHoverFocusSuppressed()) {
+            cancelPendingHoverFocus();
+            return;
+        }
+        if (
+            pendingHoverCandidate !== null &&
+            pendingHoverCandidate.windowId === windowId &&
+            (pendingHoverTimerId !== null || pendingHoverFrameId !== null)
+        ) {
+            pendingHoverCandidate = { target: event?.target ?? null, trigger, windowId };
+            return;
+        }
+        cancelPendingHoverFocus();
+        pendingHoverCandidate = { target: event?.target ?? null, trigger, windowId };
+        const scheduleTimerFn =
+            typeof globalObject?.setTimeout === "function"
+                ? globalObject.setTimeout
+                : globalThis.setTimeout;
+        const timerReceiver =
+            typeof globalObject?.setTimeout === "function" ? globalObject : globalThis;
+        const flushAfterDwell = () => {
+            pendingHoverTimerId = null;
+            if (disposed || pendingHoverCandidate === null) {
+                return;
+            }
+            if (typeof globalObject?.requestAnimationFrame === "function") {
+                pendingHoverFrameId = globalObject.requestAnimationFrame(() => {
+                    pendingHoverFrameId = null;
+                    commitPendingHoverFocus();
+                });
+            } else {
+                commitPendingHoverFocus();
+            }
+        };
+        pendingHoverTimerId = scheduleTimerFn.call(
+            timerReceiver,
+            flushAfterDwell,
+            HOVER_FOCUS_DWELL_MS
+        );
+        /** @type {{ unref?: () => void } | null} */ (
+            /** @type {unknown} */ (pendingHoverTimerId)
+        )?.unref?.();
     };
 
     const handleGlobalDismissMenu = (event) => {
+        cancelPendingHoverFocus();
         if (isMousePointerEventWithCoords(event)) {
             lastPointerX = event.clientX;
             lastPointerY = event.clientY;
@@ -205,27 +322,22 @@ export function createTilingStage(options) {
         if (!isMousePointerEventWithCoords(event)) {
             return;
         }
-        const moved =
-            !Number.isFinite(lastPointerX) ||
-            event.clientX !== lastPointerX ||
-            event.clientY !== lastPointerY;
-        lastPointerX = event.clientX;
-        lastPointerY = event.clientY;
-        if (moved) {
-            maybeFocusHoveredTile(event, "hover-pointermove");
-        }
-    };
-
-    const handleDocumentPointerOver = (event) => {
-        if (!Number.isFinite(lastPointerX) || !isMousePointerEventWithCoords(event)) {
+        if (typeof event.buttons === "number" && event.buttons !== 0) {
+            cancelPendingHoverFocus();
+            lastPointerX = event.clientX;
+            lastPointerY = event.clientY;
             return;
         }
-        if (event.clientX === lastPointerX && event.clientY === lastPointerY) {
-            return;
+        if (Number.isFinite(lastPointerX) && Number.isFinite(lastPointerY)) {
+            const deltaX = event.clientX - lastPointerX;
+            const deltaY = event.clientY - lastPointerY;
+            if (deltaX * deltaX + deltaY * deltaY < HOVER_FOCUS_DEADBAND_PX * HOVER_FOCUS_DEADBAND_PX) {
+                return;
+            }
         }
         lastPointerX = event.clientX;
         lastPointerY = event.clientY;
-        maybeFocusHoveredTile(event, "hover-pointerover");
+        scheduleHoverFocus(event, "hover-pointermove");
     };
 
     const handleActionMenuKeyDown = (event) => {
@@ -283,6 +395,9 @@ export function createTilingStage(options) {
         if (activeActionMenu !== null) {
             closeActionMenu(false);
         }
+        if (programmaticFocusDepth > 0) {
+            return;
+        }
         const activeEl = /** @type {HTMLElement | null} */ (documentObject.activeElement);
         if (activeEl && activeEl.tagName === "IFRAME") {
             const ownerWindowId =
@@ -290,7 +405,12 @@ export function createTilingStage(options) {
                 /** @type {HTMLElement | null} */ (activeEl.closest?.(".tile-window"))?.dataset
                     ?.windowId ??
                 null;
-            if (ownerWindowId && mountedShells.has(ownerWindowId)) {
+            const activeWorkspace = store.getActiveWorkspace();
+            if (
+                ownerWindowId &&
+                mountedShells.has(ownerWindowId) &&
+                activeWorkspace?.focusedWindowId !== ownerWindowId
+            ) {
                 onFocusWindow(ownerWindowId, { target: activeEl, trigger: "window-blur-iframe" });
             }
         }
@@ -307,15 +427,12 @@ export function createTilingStage(options) {
         capture: true,
         passive: true,
     });
-    documentObject.addEventListener("pointerover", handleDocumentPointerOver, {
-        capture: true,
-        passive: true,
-    });
     documentObject.addEventListener("keydown", handleActionMenuKeyDown, true);
     globalObject.addEventListener?.("blur", handleWindowBlur);
     globalObject.addEventListener?.("resize", handleWindowResize);
 
     const openActionMenuForWindow = (windowId, anchorElement) => {
+        cancelPendingHoverFocus();
         closeActionMenu();
         const record = store.getWindow(windowId);
         const shell = mountedShells.get(windowId);
@@ -505,6 +622,9 @@ export function createTilingStage(options) {
                 onFocus: (id, focusMeta) => onFocusWindow(id, focusMeta),
                 onFocusTrace,
                 onOpenActionMenu: openActionMenuForWindow,
+                onProgrammaticFocusChange: (active) => {
+                    programmaticFocusDepth = Math.max(0, programmaticFocusDepth + (active ? 1 : -1));
+                },
                 onRegisterClipboardTarget,
                 onRegisterStateProvider,
                 onSetPresentationMode,
@@ -699,6 +819,9 @@ export function createTilingStage(options) {
         }
         latestEffectiveMode = policy.effectiveMode;
         latestHoverFocusEnabled = policy.hoverFocusEnabled === true;
+        if (!latestHoverFocusEnabled || latestEffectiveMode !== "tiled") {
+            cancelPendingHoverFocus();
+        }
         if (liveSplitOverride !== null && policy.effectiveMode === "tiled") {
             const tiledLayout = computeStageLayout(liveSplitOverride, stageRect, {
                 gapPx: policy.gapPx,
@@ -752,6 +875,7 @@ export function createTilingStage(options) {
                 shell.setHidden(true);
                 shell.setFocused(false);
             }
+            lastFocusedWindowId = null;
             renderEmptyLaunchpad(activeWorkspaceId);
             emptyLaunchpad.hidden = false;
             return latestLayout;
@@ -805,6 +929,7 @@ export function createTilingStage(options) {
                     });
                 }
             }
+            lastFocusedWindowId = maxLeafRects.size > 0 ? focusedWindowId : null;
             if (activeActionMenuWindowId !== null && !maxLeafRects.has(activeActionMenuWindowId)) {
                 closeActionMenu(false);
             }
@@ -838,6 +963,10 @@ export function createTilingStage(options) {
             });
         }
 
+        lastFocusedWindowId =
+            focusedWindowId !== null && tiledLayout.leafRects.has(focusedWindowId)
+                ? focusedWindowId
+                : null;
         if (activeActionMenuWindowId !== null) {
             const menuRecord = aliveById.get(activeActionMenuWindowId) ?? null;
             const menuWindowVisible =
@@ -979,7 +1108,43 @@ export function createTilingStage(options) {
         return fallbackToFocused ? (activeWorkspace.focusedWindowId ?? null) : null;
     };
 
+    const applyFocusChange = (previousWindowId, nextWindowId, focusOptions = {}) => {
+        if (disposed || latestEffectiveMode !== "tiled") {
+            return false;
+        }
+        if ((getActiveFullscreenSession?.() ?? null) !== null) {
+            return false;
+        }
+        const nextShell = nextWindowId ? (mountedShells.get(nextWindowId) ?? null) : null;
+        if (nextWindowId !== null && (!nextShell || !latestLayout.leafRects.has(nextWindowId))) {
+            return false;
+        }
+        if (nextShell) {
+            nextShell.setFocused(true);
+            if (focusOptions.focusNewTile === true) {
+                nextShell.focusTile?.();
+            }
+        }
+        const prevShell =
+            previousWindowId && previousWindowId !== nextWindowId
+                ? (mountedShells.get(previousWindowId) ?? null)
+                : null;
+        if (prevShell) {
+            prevShell.setFocused(false);
+        }
+        if (
+            lastFocusedWindowId !== null &&
+            lastFocusedWindowId !== nextWindowId &&
+            lastFocusedWindowId !== previousWindowId
+        ) {
+            mountedShells.get(lastFocusedWindowId)?.setFocused(false);
+        }
+        lastFocusedWindowId = nextWindowId;
+        return true;
+    };
+
     return {
+        applyFocusChange,
         async canCloseAllWindows() {
             if (disposed) {
                 return false;
@@ -1024,11 +1189,11 @@ export function createTilingStage(options) {
                 return;
             }
             disposed = true;
+            cancelPendingHoverFocus();
             closeActionMenu(false);
             clearGutters();
             documentObject.removeEventListener("pointerdown", handleGlobalDismissMenu, true);
             documentObject.removeEventListener("pointermove", handleDocumentPointerMove, true);
-            documentObject.removeEventListener("pointerover", handleDocumentPointerOver, true);
             documentObject.removeEventListener("keydown", handleActionMenuKeyDown, true);
             globalObject.removeEventListener?.("blur", handleWindowBlur);
             globalObject.removeEventListener?.("resize", handleWindowResize);

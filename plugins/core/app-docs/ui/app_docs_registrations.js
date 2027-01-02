@@ -665,7 +665,7 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                             runtime.ownedContainers.delete(drawerContainer);
                         }
                     }
-                    resetPaneRuntimeState(pane);
+                    resetPaneRuntimeState(pane, runtime);
                     pane.blockDragController?.dispose();
                     pane.blockDragController = null;
                     pane.fileDragController?.dispose();

@@ -33,6 +33,10 @@ import {
 import { showScreenshotPreviewCard } from "./screenshot_preview_card.js";
 import { createScreenshotSettingsController } from "./screenshot_settings_view.js";
 
+const MAX_COLLISION_LIST_PAGES = 20;
+const SCREENSHOT_LIST_PAGE_LIMIT = 200;
+const SLOW_SCREENSHOT_OP_WARN_MS = 1000;
+
 export {
     APP_SCREENSHOT_COMMAND_ID,
     APP_SCREENSHOT_PLUGIN_ID,
@@ -149,20 +153,11 @@ export async function activate(context) {
         ) {
             return null;
         }
-        /** @type {Array<string>} */
-        let existingPaths = [];
-        if (typeof transport?.listVaultFiles === "function") {
-            try {
-                const listed = await transport.listVaultFiles();
-                if (Array.isArray(listed)) {
-                    existingPaths = listed
-                        .map((entry) => entry?.relativePath)
-                        .filter((entry) => typeof entry === "string");
-                }
-            } catch {
-                existingPaths = [];
-            }
-        }
+        const saveStartMs = nowScreenshotPerformanceMs(globalObject);
+        const existingPaths = await listFolderFilePathsForCollisionCheck(
+            transport,
+            preferences.saveFolder
+        );
         if (!scope.isAlive() || (shell.getVaultEpoch?.() ?? null) !== capturedVaultEpoch) {
             return null;
         }
@@ -171,6 +166,17 @@ export async function activate(context) {
         if (!scope.isAlive() || (shell.getVaultEpoch?.() ?? null) !== capturedVaultEpoch) {
             return null;
         }
+        const durationMs = measureScreenshotDurationMs(globalObject, saveStartMs);
+        logScreenshotTrace(
+            context.log,
+            "screenshot.save",
+            {
+                duration_ms: durationMs,
+                sizeBytes: Math.floor((pngBase64.length * 3) / 4),
+                status: "ok",
+            },
+            durationMs >= SLOW_SCREENSHOT_OP_WARN_MS ? "Slow screenshot vault save" : null
+        );
         return created?.relativePath ?? targetPath;
     };
 
@@ -179,10 +185,15 @@ export async function activate(context) {
             return;
         }
         lastCapturedRegion = committed.region;
+        const capturedWidth = committed.width;
+        const capturedHeight = committed.height;
+        const editImmediately = Boolean(committed.editImmediately);
+        /** @type {string | null} */
+        let pngBase64 = committed.pngBase64;
         /** @type {string | null} */
         let savedRelativePath = null;
         try {
-            savedRelativePath = await saveScreenshotToVault(committed.pngBase64, capturedVaultEpoch);
+            savedRelativePath = await saveScreenshotToVault(pngBase64, capturedVaultEpoch);
         } catch (error) {
             if (scope.isAlive()) {
                 void context.log?.warn?.("screenshot.save_failed", {
@@ -196,17 +207,14 @@ export async function activate(context) {
         }
 
         let autoCopied = false;
-        if (preferences.autoCopy) {
-            autoCopied = await copyCapturedImageToClipboards(
-                committed.pngBase64,
-                savedRelativePath
-            );
+        if (preferences.autoCopy && pngBase64 !== null) {
+            autoCopied = await copyCapturedImageToClipboards(pngBase64, savedRelativePath);
         }
         if (!scope.isAlive() || (shell.getVaultEpoch?.() ?? null) !== capturedVaultEpoch) {
             return;
         }
 
-        if (committed.editImmediately) {
+        if (editImmediately) {
             if (savedRelativePath !== null) {
                 dismissPreviewCard();
                 await shell.openVaultFile(savedRelativePath, { mode: "edit" });
@@ -218,18 +226,51 @@ export async function activate(context) {
             );
         }
 
+        const canRereadFromVault =
+            savedRelativePath !== null && typeof transport?.readVaultFileBase64 === "function";
+        const previewPngBase64 = pngBase64;
+        /** @type {string | null} */
+        let retainedPngBase64 = canRereadFromVault ? null : pngBase64;
+        pngBase64 = null;
+
         dismissPreviewCard();
         activePreviewCard = showScreenshotPreviewCard({
             autoCopied,
             documentObject,
             durationSeconds: preferences.previewDurationSeconds,
             globalObject,
-            height: committed.height,
+            height: capturedHeight,
             onCopy: async () => {
-                const copied = await copyCapturedImageToClipboards(
-                    committed.pngBase64,
-                    savedRelativePath
-                );
+                if (!scope.isAlive() || (shell.getVaultEpoch?.() ?? null) !== capturedVaultEpoch) {
+                    return false;
+                }
+                let payloadBase64 = retainedPngBase64;
+                if (
+                    payloadBase64 === null &&
+                    savedRelativePath !== null &&
+                    typeof transport?.readVaultFileBase64 === "function"
+                ) {
+                    try {
+                        const binaryFile = await transport.readVaultFileBase64(savedRelativePath);
+                        if (
+                            !scope.isAlive() ||
+                            (shell.getVaultEpoch?.() ?? null) !== capturedVaultEpoch
+                        ) {
+                            return false;
+                        }
+                        if (typeof binaryFile?.bytesBase64 === "string" && binaryFile.bytesBase64.length > 0) {
+                            payloadBase64 = binaryFile.bytesBase64;
+                        }
+                    } catch (error) {
+                        void context.log?.warn?.("screenshot.reread_failed", {
+                            reason: String(error?.code ?? error?.name ?? "read_failed"),
+                        });
+                    }
+                }
+                const copied =
+                    typeof payloadBase64 === "string" && payloadBase64.length > 0
+                        ? await copyCapturedImageToClipboards(payloadBase64, savedRelativePath)
+                        : false;
                 if (scope.isAlive()) {
                     shell.notify(
                         copied
@@ -241,6 +282,7 @@ export async function activate(context) {
                 return copied;
             },
             onDismiss: () => {
+                retainedPngBase64 = null;
                 activePreviewCard = null;
             },
             onEdit:
@@ -252,9 +294,9 @@ export async function activate(context) {
                           return true;
                       }
                     : null,
-            pngBase64: committed.pngBase64,
+            pngBase64: previewPngBase64,
             savedRelativePath,
-            width: committed.width,
+            width: capturedWidth,
         });
     };
 
@@ -275,6 +317,7 @@ export async function activate(context) {
         const capturedVaultEpoch = shell.getVaultEpoch?.() ?? null;
         try {
             dismissPreviewCard();
+            const captureStartMs = nowScreenshotPerformanceMs(globalObject);
             const tileRects = collectVisibleTileWindowRects(documentObject);
             const capturedFrame = await captureViewportFrame(
                 transport,
@@ -285,6 +328,21 @@ export async function activate(context) {
             if (!scope.isAlive() || (shell.getVaultEpoch?.() ?? null) !== capturedVaultEpoch) {
                 return;
             }
+            const captureDurationMs = measureScreenshotDurationMs(globalObject, captureStartMs);
+            logScreenshotTrace(
+                context.log,
+                "screenshot.capture",
+                {
+                    duration_ms: captureDurationMs,
+                    height: capturedFrame?.height ?? 0,
+                    status: capturedFrame !== null ? "ok" : "unavailable",
+                    synthetic: Boolean(capturedFrame?.synthetic),
+                    width: capturedFrame?.width ?? 0,
+                },
+                captureDurationMs >= SLOW_SCREENSHOT_OP_WARN_MS
+                    ? "Slow screenshot viewport capture"
+                    : null
+            );
             if (capturedFrame === null) {
                 shell.notify("Screenshot capture is unavailable in this environment.", "warn");
                 return;
@@ -578,4 +636,94 @@ function isRelevantSettingsChangeEvent(envelope) {
         return true;
     }
     return Array.isArray(payload.keys) && payload.keys.length === 0;
+}
+
+async function listFolderFilePathsForCollisionCheck(transport, saveFolder) {
+    /** @type {Array<string>} */
+    const paths = [];
+    if (typeof transport?.listVaultFilesPage === "function") {
+        try {
+            /** @type {string | null} */
+            let cursor = null;
+            for (let pageIndex = 0; pageIndex < MAX_COLLISION_LIST_PAGES; pageIndex += 1) {
+                /** @type {VaultFileFilter} */
+                const filter = {
+                    folderPrefix: saveFolder.length > 0 ? saveFolder : null,
+                    limit: SCREENSHOT_LIST_PAGE_LIMIT,
+                    recursive: false,
+                };
+                if (cursor !== null) {
+                    filter.cursor = cursor;
+                }
+                const page = await transport.listVaultFilesPage(filter);
+                if (!page || !Array.isArray(page.items)) {
+                    break;
+                }
+                for (const entry of page.items) {
+                    if (typeof entry?.relativePath === "string") {
+                        paths.push(entry.relativePath);
+                    }
+                }
+                if (
+                    !page.hasMore ||
+                    typeof page.nextCursor !== "string" ||
+                    page.nextCursor.length === 0
+                ) {
+                    break;
+                }
+                cursor = page.nextCursor;
+            }
+            return paths;
+        } catch {
+            return [];
+        }
+    }
+    if (typeof transport?.listVaultFiles === "function") {
+        try {
+            const listed = await transport.listVaultFiles();
+            if (Array.isArray(listed)) {
+                for (const entry of listed) {
+                    if (typeof entry?.relativePath === "string") {
+                        paths.push(entry.relativePath);
+                    }
+                }
+            }
+        } catch {
+            return [];
+        }
+    }
+    return paths;
+}
+
+function logScreenshotTrace(log, event, fields, slowMessage = null) {
+    if (!log) {
+        return;
+    }
+    const isSlow = typeof slowMessage === "string" && slowMessage.length > 0;
+    const logFn = isSlow ? log.warn : log.trace;
+    if (typeof logFn !== "function") {
+        return;
+    }
+    try {
+        const result = logFn.call(log, event, fields, isSlow ? slowMessage : null);
+        if (result && typeof result.catch === "function") {
+            void result.catch(() => undefined);
+        }
+    } catch {
+        // Logging failures must never interrupt screenshot capture or save.
+    }
+}
+
+function measureScreenshotDurationMs(globalObject, startMs) {
+    return Math.round(Math.max(0, nowScreenshotPerformanceMs(globalObject) - startMs) * 10) / 10;
+}
+
+function nowScreenshotPerformanceMs(globalObject) {
+    if (typeof globalObject?.performance?.now === "function") {
+        return globalObject.performance.now();
+    }
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
 }

@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
 use axum::{Json, Router};
-use stratomicon_core::{LogLevel, LogSubsystem};
+use stratomicon_core::{LogLevel, LogSubsystem, PerfTraceSpan};
 use stratomicon_library::{
     accepts_json_media_type, is_json_content_type, is_valid_http_field_value,
 };
@@ -62,17 +62,21 @@ async fn handle_mcp_post(
     State(state): State<ServerState>,
     request: Request,
 ) -> Result<Response, ServerError> {
+    let trace_span = PerfTraceSpan::start_if(state.core().should_log_core(LogLevel::Trace));
     if !state.is_mcp_enabled()? {
         log_mcp_http_rejection(&state, "mcp_disabled", StatusCode::NOT_FOUND, None);
+        record_mcp_http_trace(&state, trace_span, 0, "rejected", StatusCode::NOT_FOUND);
         return Err(ServerError::StaticAssetNotFound);
     }
 
     if let Err(error) = validate_mcp_content_type(request.headers()) {
         log_mcp_http_rejection(&state, error.code(), error.status_code(), None);
+        record_mcp_http_trace(&state, trace_span, 0, "rejected", error.status_code());
         return Err(error);
     }
     if let Err(error) = validate_mcp_accept_header(request.headers()) {
         log_mcp_http_rejection(&state, error.code(), error.status_code(), None);
+        record_mcp_http_trace(&state, trace_span, 0, "rejected", error.status_code());
         return Err(error);
     }
 
@@ -81,11 +85,13 @@ async fn handle_mcp_post(
         Ok(bytes) => bytes,
         Err(error) => {
             log_mcp_http_rejection(&state, error.code(), error.status_code(), None);
+            record_mcp_http_trace(&state, trace_span, 0, "rejected", error.status_code());
             return Err(error);
         }
     };
+    let request_bytes = body.len();
 
-    let outcome = match mcp::prepare_mcp_http_message(&header_context, &body) {
+    let (dispatch_kind, outcome) = match mcp::prepare_mcp_http_message(&header_context, &body) {
         McpDispatchPlan::Immediate(immediate) => {
             if let McpWireOutcome::Response {
                 http_status,
@@ -100,13 +106,30 @@ async fn handle_mcp_post(
                     log_mcp_http_rejection(&state, "invalid_request", http_status, Some(rpc_code));
                 }
             }
-            immediate
+            ("immediate", immediate)
         }
         McpDispatchPlan::Live(live_request) => {
-            run_blocking(move || Ok(mcp::execute_live_mcp_request(&state, live_request))).await?
+            let live_state = state.clone();
+            let live_outcome =
+                run_blocking(move || Ok(mcp::execute_live_mcp_request(&live_state, live_request)))
+                    .await?;
+            ("live", live_outcome)
         }
     };
-    build_mcp_post_response(outcome)
+    let outcome_kind = match &outcome {
+        McpWireOutcome::NoResponse => "notification",
+        McpWireOutcome::Response { .. } => dispatch_kind,
+        McpWireOutcome::StaticResult { .. } => "static",
+    };
+    let response = build_mcp_post_response(outcome)?;
+    record_mcp_http_trace(
+        &state,
+        trace_span,
+        request_bytes,
+        outcome_kind,
+        response.status(),
+    );
+    Ok(response)
 }
 
 /// Logs a sanitized `Warn` diagnostic entry when an incoming HTTP MCP request is rejected.
@@ -132,23 +155,42 @@ fn log_mcp_http_rejection(
     );
 }
 
+/// Records a `LogLevel::Trace` latency telemetry entry for one Streamable HTTP MCP request.
+fn record_mcp_http_trace(
+    state: &ServerState,
+    trace_span: PerfTraceSpan,
+    bytes: usize,
+    outcome: &'static str,
+    status: StatusCode,
+) {
+    trace_span.finish_with(|duration_us, duration_ms| {
+        state.log_event_lazy_async(
+            LogLevel::Trace,
+            LogSubsystem::Mcp,
+            "mcp.request",
+            None,
+            move |fields| {
+                fields.insert("bytes".to_owned(), bytes.to_string());
+                fields.insert("duration_ms".to_owned(), duration_ms);
+                fields.insert("duration_us".to_owned(), duration_us.to_string());
+                fields.insert("outcome".to_owned(), outcome.to_owned());
+                fields.insert("status".to_owned(), status.as_u16().to_string());
+                fields.insert("transport".to_owned(), "http".to_owned());
+            },
+        );
+    });
+}
+
 /// Converts a completed [`McpWireOutcome`] into an HTTP `200`/`400`/`404` JSON or `202 Accepted` response.
 fn build_mcp_post_response(outcome: McpWireOutcome) -> Result<Response, ServerError> {
     match outcome {
-        McpWireOutcome::NoResponse => {
-            middleware::log_debug("mcp", "Handled MCP notification with 202 Accepted.");
-            Ok(StatusCode::ACCEPTED.into_response())
-        }
+        McpWireOutcome::NoResponse => Ok(StatusCode::ACCEPTED.into_response()),
         McpWireOutcome::Response {
             http_status,
             payload,
-        } => {
-            middleware::log_debug("mcp", "Handled stateless MCP 2026-07-28 HTTP request.");
-            Ok((http_status, Json(payload)).into_response())
-        }
+        } => Ok((http_status, Json(payload)).into_response()),
         McpWireOutcome::StaticResult { id, result } => {
             let bytes = mcp::encode_static_jsonrpc_result(&id, result)?;
-            middleware::log_debug("mcp", "Handled cached static MCP 2026-07-28 HTTP request.");
             Ok((
                 StatusCode::OK,
                 [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],

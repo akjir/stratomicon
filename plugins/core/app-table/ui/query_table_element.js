@@ -152,7 +152,7 @@ class QueryTableBlockController {
     #restingRefs = null;
     /** @type {ReturnType<typeof createQueryElementScope> | null} */
     #restingScope = null;
-    /** @type {{ headerSignature: string, scrollWrap: HTMLElement, table: HTMLTableElement, tbody: HTMLTableSectionElement, thead: HTMLTableSectionElement } | null} */
+    /** @type {{ cleanup: () => void, headerSignature: string, scrollWrap: HTMLElement, table: HTMLTableElement, tbody: HTMLTableSectionElement, thead: HTMLTableSectionElement } | null} */
     #tableRefs = null;
     /** @type {boolean} */
     #tileHidden = false;
@@ -264,6 +264,28 @@ class QueryTableBlockController {
     }
 
     /**
+     * Reclaims cached query hits and resting DOM rows while the enclosing tile is hidden.
+     */
+    trimMemory() {
+        if (this.#disposed || !this.#tileHidden || this.#context?.nom?.isEditing) {
+            return;
+        }
+        this.#clearRefreshTimer();
+        this.#requestGeneration += 1;
+        this.#loading = false;
+        this.#latestResult = null;
+        this.#memoizedPreviewCompiled = null;
+        this.#dirtyWhileHidden = true;
+        if (this.#tableRefs !== null) {
+            this.#tableRefs.tbody.replaceChildren();
+        }
+        if (this.#restingRefs !== null) {
+            this.#restingRefs.bodyHost.replaceChildren();
+            this.#restingRefs.footerHost.replaceChildren();
+        }
+    }
+
+    /**
      * Handles incremental `.nom` context updates from `app-docs`.
      * @param {NomHandlerViewContext} nextNomContext Updated block AST and edit flags.
      */
@@ -290,6 +312,12 @@ class QueryTableBlockController {
             this.#context?.ui,
             target,
             {
+                onRestore: () => {
+                    this.#handleTileVisibilityChange(true);
+                },
+                onTrim: () => {
+                    this.trimMemory();
+                },
                 onVisibilityChange: (visible) => {
                     this.#handleTileVisibilityChange(visible);
                 },
@@ -318,12 +346,15 @@ class QueryTableBlockController {
     }
 
     #disposeRestingScope() {
+        if (this.#tableRefs !== null) {
+            this.#tableRefs.cleanup();
+            this.#tableRefs = null;
+        }
         if (this.#restingScope !== null) {
             const scope = this.#restingScope;
             this.#restingScope = null;
             scope.dispose();
         }
-        this.#tableRefs = null;
     }
 
     #disposeTileVisibility() {
@@ -368,6 +399,7 @@ class QueryTableBlockController {
         this.#requestGeneration += 1;
         const generation = this.#requestGeneration;
         const capturedVaultEpoch = nom.vaultEpoch ?? null;
+        const startedAtMs = readTablePerfNow(nom.globalObject ?? globalThis);
         this.#loading = true;
         this.#error = null;
         this.#renderRestingSurface();
@@ -458,6 +490,22 @@ class QueryTableBlockController {
             this.#loading = false;
             this.#error = null;
             this.#renderRestingSurface();
+            emitTableLog(
+                context.log,
+                "trace",
+                "table.query.execute",
+                {
+                    duration_ms: measureTableDurationMs(
+                        startedAtMs,
+                        nom.globalObject ?? globalThis
+                    ),
+                    hasMore: Boolean(result?.hasMore),
+                    hasViewRef,
+                    resultCount: Array.isArray(result?.items) ? result.items.length : 0,
+                    target,
+                },
+                null
+            );
         } catch (error) {
             if (isStale()) {
                 return;
@@ -483,6 +531,24 @@ class QueryTableBlockController {
                     this.#loading = false;
                     this.#error = null;
                     this.#renderRestingSurface();
+                    emitTableLog(
+                        context.log,
+                        "trace",
+                        "table.query.execute",
+                        {
+                            duration_ms: measureTableDurationMs(
+                                startedAtMs,
+                                nom.globalObject ?? globalThis
+                            ),
+                            hasMore: Boolean(retryResult?.hasMore),
+                            hasViewRef,
+                            resultCount: Array.isArray(retryResult?.items)
+                                ? retryResult.items.length
+                                : 0,
+                            target,
+                        },
+                        null
+                    );
                     return;
                 } catch (retryError) {
                     if (isStale()) {
@@ -730,7 +796,8 @@ class QueryTableBlockController {
                 this.#expandedFreshBlock = true;
                 const seededBlock = serializeQueryTableBlock(block, initialSpec);
                 this.#latestBlock = seededBlock;
-                nom.onInputBlock?.(seededBlock);
+                this.#mountedEditBlock = seededBlock;
+                (this.#context?.nom ?? nom).onInputBlock?.(seededBlock);
             }
 
             const editorHandle = mountQueryTableEditorView(this.#host, {
@@ -741,7 +808,8 @@ class QueryTableBlockController {
                     const baseBlock = this.#latestBlock ?? block;
                     const serialized = serializeQueryTableBlock(baseBlock, nextSpec);
                     this.#latestBlock = serialized;
-                    nom.onInputBlock?.(serialized);
+                    this.#mountedEditBlock = serialized;
+                    (this.#context?.nom ?? nom).onInputBlock?.(serialized);
                 },
             });
             this.#editorHandle = editorHandle;
@@ -803,12 +871,13 @@ class QueryTableBlockController {
     }
 
     /**
-     * Builds the reusable `scrollWrap > table > (thead, tbody)` structure for one column/sort state.
+     * Builds the reusable `scrollWrap > table > (thead, tbody)` structure with delegated header
+     * sort and body entity-link click listeners (`O(1)` listeners regardless of row/column count).
      * @param {Document} documentObject DOM document factory.
      * @param {Array<import("./query_table_model.js").QueryTableColumn>} columns Visible columns.
      * @param {"blocks" | "entities"} target Query target kind.
      * @param {string} headerSignature Serialized header/sort cache signature.
-     * @returns {{ headerSignature: string, scrollWrap: HTMLElement, table: HTMLTableElement, tbody: HTMLTableSectionElement, thead: HTMLTableSectionElement }}
+     * @returns {{ cleanup: () => void, headerSignature: string, scrollWrap: HTMLElement, table: HTMLTableElement, tbody: HTMLTableSectionElement, thead: HTMLTableSectionElement }}
      */
     #buildResultTableShell(documentObject, columns, target, headerSignature) {
         const scrollWrap = documentObject.createElement("div");
@@ -816,6 +885,8 @@ class QueryTableBlockController {
         const table = documentObject.createElement("table");
         table.className = "table-block-table query-table-grid";
 
+        /** @type {Map<string, { candidateSort: QuerySort, column: import("./query_table_model.js").QueryTableColumn }>} */
+        const sortColumnsByFieldRef = new Map();
         const thead = documentObject.createElement("thead");
         const headerRow = documentObject.createElement("tr");
         for (const column of columns) {
@@ -830,6 +901,7 @@ class QueryTableBlockController {
             if (candidateSort === null) {
                 th.textContent = column.label;
             } else {
+                sortColumnsByFieldRef.set(column.fieldRef, { candidateSort, column });
                 const isSorted = isSameSortClause(this.#activeSort, candidateSort);
                 th.setAttribute(
                     "aria-sort",
@@ -853,16 +925,6 @@ class QueryTableBlockController {
                     arrow.textContent = this.#activeSort?.direction === "desc" ? "\u25BC" : "\u25B2";
                     sortBtn.appendChild(arrow);
                 }
-                sortBtn.addEventListener("click", (event) => {
-                    event.stopPropagation();
-                    const currentlySorted = isSameSortClause(this.#activeSort, candidateSort);
-                    const nextDir =
-                        currentlySorted && this.#activeSort?.direction === "asc" ? "desc" : "asc";
-                    this.#activeSort = resolveQueryColumnSort(column, nextDir, target);
-                    this.#currentCursor = null;
-                    this.#cursorHistory = [];
-                    void this.#executeQuery();
-                });
                 th.appendChild(sortBtn);
             }
             headerRow.appendChild(th);
@@ -872,7 +934,58 @@ class QueryTableBlockController {
         const tbody = documentObject.createElement("tbody");
         table.append(thead, tbody);
         scrollWrap.appendChild(table);
-        return { headerSignature, scrollWrap, table, tbody, thead };
+
+        const handleTheadClick = (event) => {
+            const sortBtn = findClosestWithinBoundary(
+                event.target,
+                thead,
+                (element) => element.getAttribute?.("data-query-sort") !== null
+            );
+            if (sortBtn === null) {
+                return;
+            }
+            const fieldRef = sortBtn.getAttribute("data-query-sort");
+            const sortEntry = fieldRef ? sortColumnsByFieldRef.get(fieldRef) : null;
+            if (!sortEntry) {
+                return;
+            }
+            event.stopPropagation();
+            const currentlySorted = isSameSortClause(this.#activeSort, sortEntry.candidateSort);
+            const nextDir =
+                currentlySorted && this.#activeSort?.direction === "asc" ? "desc" : "asc";
+            this.#activeSort = resolveQueryColumnSort(sortEntry.column, nextDir, target);
+            this.#currentCursor = null;
+            this.#cursorHistory = [];
+            void this.#executeQuery();
+        };
+
+        const handleTbodyClick = (event) => {
+            const linkBtn = findClosestWithinBoundary(
+                event.target,
+                tbody,
+                (element) => Boolean(element.classList?.contains("query-table-entity-link"))
+            );
+            if (linkBtn === null) {
+                return;
+            }
+            const entityId = linkBtn.getAttribute?.("data-entity-id") ?? "";
+            if (entityId.length === 0) {
+                return;
+            }
+            const blockIdAttr = linkBtn.getAttribute?.("data-block-id");
+            const blockId =
+                typeof blockIdAttr === "string" && blockIdAttr.length > 0 ? blockIdAttr : null;
+            event.stopPropagation();
+            this.#context?.nom?.onNavigateEntity?.(entityId, blockId);
+        };
+
+        thead.addEventListener("click", handleTheadClick);
+        tbody.addEventListener("click", handleTbodyClick);
+        const cleanup = () => {
+            thead.removeEventListener("click", handleTheadClick);
+            tbody.removeEventListener("click", handleTbodyClick);
+        };
+        return { cleanup, headerSignature, scrollWrap, table, tbody, thead };
     }
 
     /**
@@ -1002,6 +1115,7 @@ class QueryTableBlockController {
                     ? this.#tableRefs.headerSignature
                     : buildTableHeaderSignature(columns, target, this.#activeSort);
             if (this.#tableRefs === null || this.#tableRefs.headerSignature !== headerSignature) {
+                this.#tableRefs?.cleanup();
                 this.#tableRefs = this.#buildResultTableShell(
                     documentObject,
                     columns,
@@ -1340,6 +1454,13 @@ export function registerQueryTableBlockElement(globalObject = globalThis) {
         }
 
         /**
+         * Reclaims cached hits and resting DOM rows while hidden.
+         */
+        trimMemory() {
+            HOST_CONTROLLERS.get(this)?.trimMemory();
+        }
+
+        /**
          * @param {NomHandlerViewContext} nextNomContext Updated block AST and edit flags.
          */
         updateNomContext(nextNomContext) {
@@ -1348,6 +1469,15 @@ export function registerQueryTableBlockElement(globalObject = globalThis) {
     }
 
     registry.define(QUERY_TABLE_TAG_NAME, StratomiconQueryTableBlock);
+}
+
+/**
+ * Reclaims cached hits and resting rows across all hidden `<stratomicon-query-table-block>` instances.
+ */
+export function trimAllQueryTableMemory() {
+    for (const controller of [...ACTIVE_QUERY_TABLE_CONTROLLERS]) {
+        controller.trimMemory();
+    }
 }
 
 /**
@@ -1468,10 +1598,10 @@ function createQueryElementScope(ui, parentSignal, globalObject) {
 /**
  * Emits a structured `app-table` diagnostic log entry safely without throwing or unhandled rejections.
  * @param {Partial<PluginLogApi> | null | undefined} log Scoped plugin log API.
- * @param {"error" | "info" | "warn"} level Severity level.
+ * @param {"error" | "info" | "trace" | "warn"} level Severity level.
  * @param {string} event Structured event name.
  * @param {Record<string, unknown>} fields Sanitized metadata fields.
- * @param {string} message Human-readable summary.
+ * @param {string | null} message Human-readable summary.
  */
 function emitTableLog(log, level, event, fields, message) {
     const emitter = log?.[level];
@@ -1483,6 +1613,54 @@ function emitTableLog(log, level, event, fields, message) {
     } catch {
         // Never allow diagnostic logging failures to interrupt table rendering.
     }
+}
+
+/**
+ * Walks upward from `target` to `boundary` returning the first matching element or `null`.
+ * @param {EventTarget | null} target Event target node.
+ * @param {HTMLElement} boundary Delegated listener ancestor.
+ * @param {(element: HTMLElement) => boolean} predicate Element matcher.
+ * @returns {HTMLElement | null}
+ */
+function findClosestWithinBoundary(target, boundary, predicate) {
+    let current = /** @type {Node | null} */ (target);
+    while (current && current !== boundary) {
+        const element = /** @type {HTMLElement} */ (current);
+        if (predicate(element)) {
+            return element;
+        }
+        current = current.parentNode ?? null;
+    }
+    return null;
+}
+
+/**
+ * Computes a non-negative elapsed duration in milliseconds rounded to two decimal places.
+ * @param {number} startedAtMs Start timestamp from `readTablePerfNow`.
+ * @param {StratomiconGlobalObject | null | undefined} [globalObject] Realm providing `performance`.
+ * @returns {number}
+ */
+function measureTableDurationMs(startedAtMs, globalObject = globalThis) {
+    const elapsed = readTablePerfNow(globalObject) - startedAtMs;
+    if (!Number.isFinite(elapsed) || elapsed <= 0) {
+        return 0;
+    }
+    return Math.round(elapsed * 100) / 100;
+}
+
+/**
+ * Reads a monotonic high-resolution timestamp in milliseconds for `trace` metrics.
+ * @param {StratomiconGlobalObject | null | undefined} [globalObject] Realm providing `performance`.
+ * @returns {number}
+ */
+function readTablePerfNow(globalObject = globalThis) {
+    const perf = /** @type {{ now?: () => number } | null | undefined} */ (
+        globalObject?.performance ?? globalThis.performance
+    );
+    if (typeof perf?.now === "function") {
+        return perf.now();
+    }
+    return Date.now();
 }
 
 /**
@@ -1657,7 +1835,7 @@ function loadSharedPluginsCached(transport, capturedVaultEpoch) {
  * falling back to a direct scoped listener for minimal harnesses.
  * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional UI kit namespace.
  * @param {EventTarget | null | undefined} target Enclosing `.tile-window-surface` or host node.
- * @param {{ onVisibilityChange: (visible: boolean) => void, signal?: AbortSignal | null }} options Observer bindings.
+ * @param {{ onRestore?: () => void, onTrim?: () => void, onVisibilityChange: (visible: boolean) => void, signal?: AbortSignal | null }} options Observer bindings.
  * @returns {() => void}
  */
 function observeQueryTileVisibility(ui, target, options) {
@@ -1666,6 +1844,8 @@ function observeQueryTileVisibility(ui, target, options) {
     }
     if (typeof ui?.dom?.observeTileVisibility === "function") {
         const handle = ui.dom.observeTileVisibility(target, {
+            onRestore: options.onRestore,
+            onTrim: options.onTrim,
             onVisibilityChange: options.onVisibilityChange,
             signal: options.signal ?? null,
         });

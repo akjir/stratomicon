@@ -343,10 +343,9 @@ export function renderQueryCell(documentObject, nom, td, hit, column, navTarget,
         linkBtn.className = "query-table-entity-link";
         linkBtn.textContent = extracted.text;
         linkBtn.setAttribute("data-entity-id", navTarget.entityId);
-        linkBtn.addEventListener("click", (event) => {
-            event.stopPropagation();
-            nom.onNavigateEntity?.(navTarget.entityId, navTarget.blockId);
-        });
+        if (typeof navTarget.blockId === "string" && navTarget.blockId.length > 0) {
+            linkBtn.setAttribute("data-block-id", navTarget.blockId);
+        }
         td.appendChild(linkBtn);
         return;
     }

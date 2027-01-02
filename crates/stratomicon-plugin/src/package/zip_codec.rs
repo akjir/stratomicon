@@ -4,7 +4,7 @@
 //! Low-level read-only PKWARE ZIP binary codec enforcing EOCD, Central Directory, Local File
 //! Header, Stored/Deflate decompression bounds, symlink rejection, and IEEE CRC-32 verification.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -14,6 +14,7 @@ use flate2::Crc;
 use crate::error::PluginError;
 use crate::manifest::paths;
 use crate::manifest::types::MAX_PLUGIN_ASSET_PATH_BYTES;
+use crate::package::path_tracker::PathCollisionTracker;
 
 /// Maximum number of Central Directory entries permitted inside a single `.nomp` archive.
 pub const MAX_ARCHIVE_ENTRIES: usize = 512;
@@ -133,110 +134,11 @@ struct CentralDirectoryFlags {
     version_made_by: u16,
 }
 
-/// Tracks ASCII case-folded regular file paths, explicit directory markers, and canonical ancestor
-/// directory spellings across Central Directory entries to block duplicate, file-vs-directory, and
-/// case-conflicting directory collisions.
-struct CentralDirectoryPathTracker {
-    explicit_lowercase_dirs: HashSet<String>,
-    lowercase_dirs: HashMap<String, String>,
-    lowercase_files: HashSet<String>,
-}
-
-impl CentralDirectoryPathTracker {
-    /// Creates a collision tracker pre-sized for `entry_count` Central Directory records.
-    fn with_capacity(entry_count: usize) -> Self {
-        Self {
-            explicit_lowercase_dirs: HashSet::new(),
-            lowercase_dirs: HashMap::new(),
-            lowercase_files: HashSet::with_capacity(entry_count),
-        }
-    }
-
-    /// Inserts every `/`-delimited ancestor prefix of `original_path` into `lowercase_dirs` after
-    /// verifying no ancestor collides with an already recorded regular file or a differently cased
-    /// directory spelling.
-    fn record_ancestor_directories(
-        &mut self,
-        original_path: &str,
-        folded_path: &str,
-    ) -> Result<(), PluginError> {
-        for (index, byte) in folded_path.bytes().enumerate() {
-            if byte != b'/' {
-                continue;
-            }
-            let Some(folded_ancestor) = folded_path.get(..index) else {
-                return Err(PluginError::InvalidArchive {
-                    reason: "archive entry path boundary is invalid".into(),
-                });
-            };
-            let Some(original_ancestor) = original_path.get(..index) else {
-                return Err(PluginError::InvalidArchive {
-                    reason: "archive entry path boundary is invalid".into(),
-                });
-            };
-            if self.lowercase_files.contains(folded_ancestor) {
-                return Err(PluginError::InvalidArchive {
-                    reason: "archive contains conflicting file and directory paths".into(),
-                });
-            }
-            self.record_directory_spelling(original_ancestor, folded_ancestor)?;
-        }
-        Ok(())
-    }
-
-    /// Records a validated explicit directory entry (`trimmed_path` without trailing `/`) and its
-    /// ancestor prefixes, rejecting duplicates, file collisions, and case-conflicting spellings.
-    fn record_directory(&mut self, trimmed_path: &str) -> Result<(), PluginError> {
-        let folded = trimmed_path.to_ascii_lowercase();
-        if self.lowercase_files.contains(&folded)
-            || !self.explicit_lowercase_dirs.insert(folded.clone())
-        {
-            return Err(PluginError::InvalidArchive {
-                reason: "archive contains duplicate or conflicting directory entry paths".into(),
-            });
-        }
-        self.record_ancestor_directories(trimmed_path, &folded)?;
-        self.record_directory_spelling(trimmed_path, &folded)
-    }
-
-    /// Records the canonical original casing for `folded_dir` or rejects case-conflicting spellings.
-    fn record_directory_spelling(
-        &mut self,
-        original_dir: &str,
-        folded_dir: &str,
-    ) -> Result<(), PluginError> {
-        if let Some(existing) = self.lowercase_dirs.get(folded_dir) {
-            if existing != original_dir {
-                return Err(PluginError::InvalidArchive {
-                    reason: "archive contains case-conflicting directory paths".into(),
-                });
-            }
-            return Ok(());
-        }
-        self.lowercase_dirs
-            .insert(folded_dir.to_owned(), original_dir.to_owned());
-        Ok(())
-    }
-
-    /// Records a normalized regular file path and all implicit ancestor directories, rejecting
-    /// case-folded duplicates, file-vs-directory collisions, and case-conflicting parent spellings.
-    fn record_file(&mut self, normalized_path: &str) -> Result<(), PluginError> {
-        let folded = normalized_path.to_ascii_lowercase();
-        if self.lowercase_dirs.contains_key(&folded) || !self.lowercase_files.insert(folded.clone())
-        {
-            return Err(PluginError::InvalidArchive {
-                reason: "archive contains duplicate or case-colliding entry paths".into(),
-            });
-        }
-        self.record_ancestor_directories(normalized_path, &folded)
-    }
-}
-
 /// Accumulators maintained while scanning Central Directory records for a single `.nomp` archive.
 struct CentralDirectoryScanState {
     entries: BTreeMap<String, ArchiveEntryMetadata>,
     local_spans: Vec<LocalEntrySpan>,
-    path_tracker: CentralDirectoryPathTracker,
+    path_tracker: PathCollisionTracker,
     total_local_bytes: u64,
     total_uncompressed_bytes: u64,
 }
@@ -311,9 +213,7 @@ pub(crate) fn read_central_directory_entries(
     let mut state = CentralDirectoryScanState {
         entries: BTreeMap::new(),
         local_spans: Vec::with_capacity(end_of_central_directory.entry_count),
-        path_tracker: CentralDirectoryPathTracker::with_capacity(
-            end_of_central_directory.entry_count,
-        ),
+        path_tracker: PathCollisionTracker::for_archive(end_of_central_directory.entry_count),
         total_local_bytes: 0,
         total_uncompressed_bytes: 0,
     };

@@ -696,7 +696,7 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
         doc.getElementById("settings-tab-file-handling").dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        assert.equal(doc.getElementById("settings-active-title").textContent, "File handling");
+        assert.equal(doc.getElementById("settings-active-title").textContent, "Files & links");
         assert.equal(doc.getElementById("settings-pane-file-handling").hidden, false);
         const fileHandlingContainer = doc.getElementById("file-handling-list-container");
         const pdfSelect = fileHandlingContainer.querySelector(

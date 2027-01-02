@@ -800,13 +800,19 @@ export function createAudioDecodeWatchdog(options) {
  * Emits a structured `app-media` log entry with safe fallback to `log.warn` when a minimal test
  * mock omits `log.error`.
  * @param {Readonly<PluginLogApi> | null | undefined} log Scoped plugin logger.
- * @param {"debug" | "error" | "info" | "warn"} level Severity level.
+ * @param {"debug" | "error" | "info" | "trace" | "warn"} level Severity level.
  * @param {string} event Dotted diagnostic event identifier.
  * @param {Record<string, boolean | number | string>} fields Sanitized scalar fields.
  * @param {string | null} [message] Optional Sentence-case summary message.
  */
 export function emitMediaLog(log, level, event, fields, message = null) {
     if (!log) {
+        return;
+    }
+    if (level === "trace") {
+        if (typeof log.trace === "function") {
+            void Promise.resolve(log.trace(event, fields, message)).catch(() => {});
+        }
         return;
     }
     if (level === "error") {
@@ -834,6 +840,35 @@ export function emitMediaLog(log, level, event, fields, message = null) {
     if (level === "debug" && typeof log.debug === "function") {
         void log.debug(event, fields, message);
     }
+}
+
+/**
+ * Reads a monotonic high-resolution timestamp in milliseconds for `trace` performance metrics.
+ * @param {StratomiconGlobalObject | null | undefined} [globalObject] Optional realm providing `performance`.
+ * @returns {number}
+ */
+export function readMediaPerfNow(globalObject = globalThis) {
+    const perf = /** @type {{ now?: () => number } | null | undefined} */ (
+        globalObject?.performance ?? globalThis.performance
+    );
+    if (typeof perf?.now === "function") {
+        return perf.now();
+    }
+    return Date.now();
+}
+
+/**
+ * Computes a non-negative elapsed duration in milliseconds rounded to two decimal places.
+ * @param {number} startedAtMs Start timestamp from `readMediaPerfNow`.
+ * @param {StratomiconGlobalObject | null | undefined} [globalObject] Optional realm providing `performance`.
+ * @returns {number}
+ */
+export function measureMediaDurationMs(startedAtMs, globalObject = globalThis) {
+    const elapsed = readMediaPerfNow(globalObject) - startedAtMs;
+    if (!Number.isFinite(elapsed) || elapsed <= 0) {
+        return 0;
+    }
+    return Math.round(elapsed * 100) / 100;
 }
 
 /**

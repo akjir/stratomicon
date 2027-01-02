@@ -1230,7 +1230,7 @@ impl AppState {
         app_handle: tauri::AppHandle,
         dto: &OsMediaSessionUpdateDto,
     ) {
-        self.media_session.update(app_handle, dto);
+        self.media_session.update(app_handle, &self.bridge, dto);
     }
 
     /// Tears down the embedded server, ephemeral temp cache session directory, active `system_fs`
@@ -1579,6 +1579,10 @@ impl MediaStreamResolver for AppState {
         if let Ok(mut core) = self.bridge.lock_core() {
             core.register_log_secret(secret);
         }
+    }
+
+    fn should_log_transport(&self, level: LogLevel) -> bool {
+        self.bridge.should_log_core(level)
     }
 }
 

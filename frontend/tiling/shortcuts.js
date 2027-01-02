@@ -11,6 +11,75 @@
 import { attachModalFocusTrap, isEditableTarget } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
 
+export const PARAMETERIZED_SHELL_SHORTCUTS = Object.freeze([
+    Object.freeze({
+        category: "Workspace",
+        description: "Switch directly to workspace slot 1 through 9.",
+        icon: "workspace",
+        id: "shell:shortcut:switch-workspace",
+        keywords: Object.freeze(["slot", "switch", "workspace"]),
+        shortLabel: "Switch WS",
+        shortcut: "Alt+1..9",
+        shortcuts: Object.freeze(["Alt+1..9"]),
+        title: "Switch to workspace 1..9",
+    }),
+    Object.freeze({
+        category: "Workspace",
+        description: "Move the focused tiled window to workspace slot 1 through 9.",
+        icon: "swap",
+        id: "shell:shortcut:move-to-workspace",
+        keywords: Object.freeze(["move", "send", "window", "workspace"]),
+        shortLabel: "Move to WS",
+        shortcut: "Alt+Shift+1..9",
+        shortcuts: Object.freeze(["Alt+Shift+1..9"]),
+        title: "Move focused window to workspace 1..9",
+    }),
+    Object.freeze({
+        category: "Layout",
+        description: "Move keyboard focus to the nearest tiled window in the chosen direction.",
+        icon: "arrow-right",
+        id: "shell:shortcut:focus-neighbor",
+        keywords: Object.freeze(["arrow", "focus", "navigate", "neighbor", "tile"]),
+        shortLabel: "Focus tile",
+        shortcut: "Alt+Arrow",
+        shortcuts: Object.freeze(["Alt+Arrow"]),
+        title: "Focus spatial neighbor tile",
+    }),
+    Object.freeze({
+        category: "Layout",
+        description: "Swap the focused tiled window with its spatial neighbor in the chosen direction.",
+        icon: "swap",
+        id: "shell:shortcut:swap-neighbor",
+        keywords: Object.freeze(["arrow", "move", "neighbor", "swap", "tile"]),
+        shortLabel: "Swap tile",
+        shortcut: "Alt+Shift+Arrow",
+        shortcuts: Object.freeze(["Alt+Shift+Arrow"]),
+        title: "Swap focused tile with neighbor",
+    }),
+    Object.freeze({
+        category: "Layout",
+        description: "Adjust the nearest matching split ratio around the focused tiled window.",
+        icon: "columns",
+        id: "shell:shortcut:resize-split",
+        keywords: Object.freeze(["arrow", "ratio", "resize", "split", "tile"]),
+        shortLabel: "Resize split",
+        shortcut: "Alt+Ctrl+Arrow",
+        shortcuts: Object.freeze(["Alt+Ctrl+Arrow"]),
+        title: "Resize focused tile split",
+    }),
+    Object.freeze({
+        category: "Layout",
+        description: "Drag any tiled window from anywhere inside its frame to re-tile or swap.",
+        icon: "grip",
+        id: "shell:shortcut:drag-tile",
+        keywords: Object.freeze(["drag", "hyprland", "move", "tile"]),
+        shortLabel: "Drag tile",
+        shortcut: "Alt+Drag",
+        shortcuts: Object.freeze(["Alt+Drag"]),
+        title: "Drag any tile directly",
+    }),
+]);
+
 export const SHORTCUT_CHEAT_SHEET = Object.freeze([
     {
         items: [
@@ -46,7 +115,7 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
             { description: "Toggle focused window bottom drawer", keys: ["Alt+/"] },
             { description: "Toggle Window Shell full mode", keys: ["Alt+F"] },
             { description: "Toggle app-window fullscreen", keys: ["Alt+Shift+F"] },
-            { description: "Toggle true screen fullscreen", keys: ["Alt+Ctrl+F"] },
+            { description: "Toggle true screen fullscreen", keys: ["F11", "Alt+Ctrl+F"] },
             { description: "Toggle pinned vs hover-reveal window headers", keys: ["Alt+H"] },
             { description: "Close focused window", keys: ["Alt+Q"] },
             { description: "Undo last layout or close action", keys: ["Alt+Z"] },

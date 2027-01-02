@@ -1,6 +1,6 @@
 # Stratomicon Core State Machine and Reactive Event Specification
 
-**Version:** 0.20.0
+**Version:** 0.21.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -154,8 +154,8 @@ Each process owns one `CoreApi` with **at most one active vault** at a time.
   - **`IndexHealthStatus` parity:** In `Degraded` mode (or `Rebuilding` for `query_vault`/no live DB), index reads return `CoreError::IndexDegraded` (`503`); direct `FileStore` reads remain available.
 - **Off-lock prepare / execute / commit (`CoreBridge`):**
   - **WASM commands:** `prepare_plugin_command` validates under lock -> `execute()` runs off-lock -> `commit_plugin_command` re-checks `vault_epoch` and `wasm:execute` before applying `"settingsMutations"` and logs.
-  - **Staging `SQLite` v9 rebuilds:** `prepare_index_rebuild` captures `vault_epoch`, `content_revision`, `Arc<CompiledRegistry>`, and staging path. `build_staging()` runs off-lock under `ActiveIndexRebuildGuard` (chunked `rayon` `256` desktop / `64` Android; `INDEX_SCHEMA_VERSION = 9` auto-migrates older versions).
-  - **Binary assets & WebDAV probes:** Permission/credential preparation runs under lock (`resolve_vault_file_handle` runs lock-free); `ETag` stat (`304`), byte-range reads (`206`), Base64 reads, and `WebDavRemote::test_connection` execute off-lock.
+  - **Staging `SQLite` v9 rebuilds:** `prepare_index_rebuild` captures `vault_epoch`, `content_revision`, `Arc<CompiledRegistry>`, and staging path. `build_staging()` runs off-lock under `ActiveIndexRebuildGuard` (chunked `rayon` `256` desktop / `64` Android on bounded `fs_util::run_bounded_parallel` pool: `4` threads on Android, `2..=4` threads clamped from `available_parallelism()` on desktop so scans/indexing avoid excessive per-thread allocator arenas on high-core hosts; `INDEX_SCHEMA_VERSION = 9` auto-migrates older versions).
+  - **Binary assets, WebDAV probes, & OS keyring IPC:** Permission/credential preparation runs under lock (`resolve_vault_file_handle` runs lock-free); `ETag` stat (`304`), byte-range reads (`206`), Base64 reads, `WebDavRemote::test_connection`, and all `HostSecretStore` OS keyring reads, writes, availability probes, and deferred clears (both WebDAV sync credentials and per-plugin `context.secrets` IPC) execute off the `CoreApi` mutex so concurrent status/read calls never block on D-Bus or Credential Manager I/O.
   - **Epoch mismatch:** Any off-lock commit seeing a changed `vault_epoch` aborts with `CoreError::StaleVaultEpoch` (`stale_vault_epoch`, HTTP `409`).
 - **`SQLite` v9 Schema, Query Engine, Pagination, and Pragmas:**
   - **Schema v9 (`INDEX_SCHEMA_VERSION = 9`):** Tables `entities` (`relative_path_lower`, `revision`, `validation_*`), `entity_fields` & `block_fields` (typed `value_num`/`value_bool`, `field_index`), `blocks`, `links`, `entity_diagnostics`, `entity_search_fts` (`FTS5` trigram, `131_072` B), and `vault_file_{metadata,tags}` (XMP media tags).
@@ -164,10 +164,10 @@ Each process owns one `CoreApi` with **at most one active vault** at a time.
   - **WAL-coherent caches:** `PRAGMA data_version`-keyed `IndexStats` and `VaultGraphTotals` caches plus `SQLite`-side `N`-hop graph filtering.
   - **Declarative Query Engine (`query_engine/`):** Parameterized `VaultQuery` with filter normalization, range fusion, semi-joins, `O(1)` `EXISTS` link thresholds, deferred link counts, and `LIMIT + 1` probing (caps: `limit 200`, depth `8`, predicates `64`, `in 64`, sort `4`, select `64`, value `1_024` B, params `512`).
   - **Paginated listing:** `list_entities_page` and `list_vault_files_page` (`"offset:<N>"` cursors, `UNIQUE(relative_path)` folder range scans + `discover_files_scoped`).
-  - **Writer pragmas:** `journal_mode = WAL`, `journal_size_limit = 2 MiB` desktop / `1 MiB` Android, `synchronous = NORMAL`, `temp_store = MEMORY`, `busy_timeout = 5000`, `foreign_keys = ON`, `cache_size = -16000` desktop / `-4000` + `mmap_size = 0` + 4-thread `rayon` pool on Android.
+  - **Writer pragmas:** `journal_mode = WAL`, `journal_size_limit = 2 MiB` desktop / `1 MiB` Android, `synchronous = NORMAL`, `temp_store = MEMORY`, `busy_timeout = 5000`, `foreign_keys = ON`, `cache_size = -16000` desktop / `-4000` + `mmap_size = 0` on Android, paired with the bounded `rayon` pool (`4` threads on Android, `2..=4` threads on desktop via `fs_util::run_bounded_parallel`).
 - **Lock telemetry & `trim_memory`:**
   - `CoreBridge` records `wait_ns` and `hold_ns` (`ParallelRead`, `Read`, `Write`) into bounded off-lock rings (`2_048` overall / `256` per op / `128` tracked ops) exposed via `get_lock_telemetry` / `reset_lock_telemetry` (shared with embedded server via `ServerState::from_shared_bridge`).
-  - `CoreApi::trim_memory` (Tauri `trim_memory`, HTTP `POST /api/runtime/trim-memory`) evicts compiled WASM modules, drops idle `IndexReadPool` handles, and runs non-blocking `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;` returning `{ clearedWasmModules, trimmedIndex }`.
+  - `CoreApi::trim_memory` (Tauri `trim_memory`, HTTP `POST /api/runtime/trim-memory`) shuts down idle thumbnail workers, evicts compiled WASM modules, invokes `HistoryStore::trim_memory()` (releasing the in-memory cached manifest without touching on-disk snapshots), drops idle `IndexReadPool` handles, and runs non-blocking `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;` returning `{ clearedWasmModules, trimmedIndex }`.
 
 ### 2.4 External Change Ingestion (`MutationSource`) and Desktop Vault Watcher
 
@@ -200,7 +200,7 @@ Zero-dependency `std`-only event bus emitting `CoreEventEnvelope` (`{ seq, vault
 | `system_fs_changed`, `system_devices_changed` | Desktop host-only `seq: 0`, `source: "file_watcher"`, scoped by `ownerPluginId` (stripped before delivery). FS: `{ watchId, path, changeKind }`; Devices: `{ watchId, changeKind, device }` |
 | `index_health_changed`, `index_rebuilt` | `{ health }` (`IndexHealthSnapshotDto`); `{ stats }` |
 | `settings_changed`, `plugins_changed` | `{ bucket, keys, scope }`; `{}` |
-| `logs_updated`, `logs_cleared` | `{ revision, totalEntries, warningCount, errorCount, crashCount }`; `{}` |
+| `logs_updated`, `logs_cleared` | `{ revision, totalEntries, warningCount, errorCount, crashCount }`; `{}`. Off-lock `DeferredLogQueue` and read-only log entries set `LogStore::has_unnotified_entries` when drained into `LogStore` so `EventLogSink` emits a coalesced `logs_updated` wakeup on emit or `Drop`. |
 | `resync_required` | `{ reason }` (`event_buffer_lagged`, `sequence_ahead_of_core`, `stream_lagged`, `sequence_gap`, `sse_reconnected`) |
 | `sync_started`, `sync_completed`, `sync_failed` | `{ trigger }`; `{ conflictCount, deferredLocalOccCount, deletedLocalCount, deletedRemoteCount, lastSyncedAt, mergedCount, movedLocalCount, movedRemoteCount, pulledCount, pushedCount }`; `{ errorCode, message }` (sanitized) |
 | `sync_conflicts_changed`, `sync_conflicts_detected` | `{ conflictIds, unresolvedCount }` |

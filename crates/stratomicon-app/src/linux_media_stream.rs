@@ -26,9 +26,12 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use stratomicon_core::{if_none_match_matches, parse_single_byte_range, ByteRangeResult, LogLevel};
+use stratomicon_core::{
+    if_none_match_matches, parse_single_byte_range, ByteRangeResult, LogLevel, PerfTraceSpan,
+};
+use stratomicon_library::http::ACTIVE_DOCUMENT_SANDBOX_CSP;
 use stratomicon_library::{
     constant_time_eq_bytes, generate_base62_id, has_unsafe_relative_path_pattern,
     is_valid_http_field_value, percent_decode_utf8, trim_http_ows, PercentDecodeError,
@@ -40,9 +43,6 @@ use crate::http_conditional::{
     RawIfRangeHeader,
 };
 use crate::system_fs::is_valid_grant_token;
-
-/// Exact allowed `WebView` origin when an `Origin` header is sent on Linux `WebKitGTK` media requests.
-const ALLOWED_WEBVIEW_ORIGIN: &str = "tauri://localhost";
 
 /// Maximum concurrent active media stream sockets handled simultaneously.
 const MAX_CONCURRENT_STREAMS: usize = 16;
@@ -77,9 +77,6 @@ const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Fixed streaming copy buffer size (`64 KiB`) keeping per-stream memory `O(1)`.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Strict sandbox CSP emitted on all loopback media responses.
-const STREAM_RESPONSE_CSP: &str = "sandbox; default-src 'none'";
-
 /// Backend resolution and sanitized logging contract injected by `ipc::AppState` so
 /// `linux_media_stream` stays strictly acyclic with zero reverse imports.
 pub(crate) trait MediaStreamResolver: Send + Sync {
@@ -107,6 +104,9 @@ pub(crate) trait MediaStreamResolver: Send + Sync {
 
     /// Registers a runtime secret with the diagnostic log sanitizer for automatic redaction.
     fn register_log_secret(&self, secret: &str);
+
+    /// Returns true when core transport logging currently accepts `level` (lock-free fast path).
+    fn should_log_transport(&self, level: LogLevel) -> bool;
 }
 
 /// Lazy Linux-only loopback media stream server handle owned by `AppState`.
@@ -292,6 +292,14 @@ pub(crate) enum OpenedStreamMedia {
     UnsupportedMime,
 }
 
+/// Sanitized completion outcome recorded for `Trace` `media_stream.request` latency telemetry.
+struct MediaStreamTraceOutcome {
+    bytes: u64,
+    method: &'static str,
+    route_kind: &'static str,
+    status: u16,
+}
+
 /// Parameters required to serialize an HTTP media response header block.
 struct StreamHeaderSpec<'a> {
     allow_cors_origin: Option<&'static str>,
@@ -373,14 +381,46 @@ fn run_accept_loop(listener: &TcpListener, context: &Arc<MediaStreamContext>) {
     }
 }
 
-/// Processes a single HTTP/1.1 media stream request on `stream`.
+/// Processes a single HTTP/1.1 media stream request on `stream` with gated `Trace` latency telemetry.
 fn handle_connection(mut stream: TcpStream, context: &MediaStreamContext) {
+    let trace_span =
+        PerfTraceSpan::start_if(context.resolver.should_log_transport(LogLevel::Trace));
+    let outcome = handle_connection_inner(&mut stream, context);
+    if trace_span.is_active() {
+        if let Some(completed) = outcome {
+            trace_span.finish_with(|duration_us, duration_ms| {
+                let bytes_str = completed.bytes.to_string();
+                let duration_us_str = duration_us.to_string();
+                let status_str = completed.status.to_string();
+                context.resolver.log_transport_event(
+                    LogLevel::Trace,
+                    "media_stream.request",
+                    &|fields| {
+                        fields.insert("bytes".to_owned(), bytes_str.clone());
+                        fields.insert("duration_ms".to_owned(), duration_ms.clone());
+                        fields.insert("duration_us".to_owned(), duration_us_str.clone());
+                        fields.insert("method".to_owned(), completed.method.to_owned());
+                        fields.insert("route_kind".to_owned(), completed.route_kind.to_owned());
+                        fields.insert("status".to_owned(), status_str.clone());
+                    },
+                );
+            });
+        }
+    }
+}
+
+/// Inner HTTP/1.1 media stream request processor returning sanitized trace metadata when a request
+/// was processed on `stream`.
+fn handle_connection_inner(
+    stream: &mut TcpStream,
+    context: &MediaStreamContext,
+) -> Option<MediaStreamTraceOutcome> {
     let _ = stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
 
-    let request = match read_and_parse_request(&mut stream, &context.expected_host) {
+    let request = match read_and_parse_request(stream, &context.expected_host) {
         Ok(Some(parsed)) => parsed,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(parse_error) => {
             log_stream_failure(
                 context.resolver.as_ref(),
@@ -390,7 +430,7 @@ fn handle_connection(mut stream: TcpStream, context: &MediaStreamContext) {
                 parse_error.error_code,
             );
             let _ = write_simple_response(
-                &mut stream,
+                stream,
                 parse_error.status,
                 reason_phrase(parse_error.status),
                 None,
@@ -398,7 +438,12 @@ fn handle_connection(mut stream: TcpStream, context: &MediaStreamContext) {
                 parse_error.message.as_bytes(),
                 false,
             );
-            return;
+            return Some(MediaStreamTraceOutcome {
+                bytes: u64::try_from(parse_error.message.len()).unwrap_or(0),
+                method: "UNKNOWN",
+                route_kind: "invalid_request",
+                status: parse_error.status,
+            });
         }
     };
 
@@ -410,16 +455,22 @@ fn handle_connection(mut stream: TcpStream, context: &MediaStreamContext) {
             405,
             "method_not_allowed",
         );
+        let body = b"Method not allowed.";
         let _ = write_simple_response(
-            &mut stream,
+            stream,
             405,
             "Method Not Allowed",
             request.allow_cors_origin,
             Some(("Allow", "GET, HEAD")),
-            b"Method not allowed.",
+            body,
             false,
         );
-        return;
+        return Some(MediaStreamTraceOutcome {
+            bytes: u64::try_from(body.len()).unwrap_or(0),
+            method: request.method.label(),
+            route_kind: "invalid_method",
+            status: 405,
+        });
     }
 
     let is_head = request.method == ParsedMethod::Head;
@@ -434,7 +485,7 @@ fn handle_connection(mut stream: TcpStream, context: &MediaStreamContext) {
                 error_code,
             );
             let _ = write_simple_response(
-                &mut stream,
+                stream,
                 status,
                 reason_phrase(status),
                 request.allow_cors_origin,
@@ -442,7 +493,16 @@ fn handle_connection(mut stream: TcpStream, context: &MediaStreamContext) {
                 message.as_bytes(),
                 is_head,
             );
-            return;
+            return Some(MediaStreamTraceOutcome {
+                bytes: if is_head {
+                    0
+                } else {
+                    u64::try_from(message.len()).unwrap_or(0)
+                },
+                method: request.method.label(),
+                route_kind: "invalid_route",
+                status,
+            });
         }
     };
 
@@ -468,16 +528,26 @@ fn handle_connection(mut stream: TcpStream, context: &MediaStreamContext) {
                 403,
                 "media_stream_unsupported_mime",
             );
+            let body = b"Unsupported media type.";
             let _ = write_simple_response(
-                &mut stream,
+                stream,
                 403,
                 "Forbidden",
                 request.allow_cors_origin,
                 None,
-                b"Unsupported media type.",
+                body,
                 is_head,
             );
-            return;
+            return Some(MediaStreamTraceOutcome {
+                bytes: if is_head {
+                    0
+                } else {
+                    u64::try_from(body.len()).unwrap_or(0)
+                },
+                method: request.method.label(),
+                route_kind,
+                status: 403,
+            });
         }
         Err(error) => {
             let status = error.http_status_code();
@@ -488,21 +558,31 @@ fn handle_connection(mut stream: TcpStream, context: &MediaStreamContext) {
                 status,
                 error.code(),
             );
+            let body = error.public_message().as_bytes();
             let _ = write_simple_response(
-                &mut stream,
+                stream,
                 status,
                 reason_phrase(status),
                 request.allow_cors_origin,
                 None,
-                error.public_message().as_bytes(),
+                body,
                 is_head,
             );
-            return;
+            return Some(MediaStreamTraceOutcome {
+                bytes: if is_head {
+                    0
+                } else {
+                    u64::try_from(body.len()).unwrap_or(0)
+                },
+                method: request.method.label(),
+                route_kind,
+                status,
+            });
         }
     };
 
-    serve_opened_media_file(
-        &mut stream,
+    let (status, bytes) = serve_opened_media_file(
+        stream,
         context,
         route_kind,
         &request,
@@ -510,9 +590,16 @@ fn handle_connection(mut stream: TcpStream, context: &MediaStreamContext) {
         &metadata,
         content_type,
     );
+    Some(MediaStreamTraceOutcome {
+        bytes,
+        method: request.method.label(),
+        route_kind,
+        status,
+    })
 }
 
-/// Serves an already-verified media file descriptor with conditional `304`, `416`, `206`, or `200`.
+/// Serves an already-verified media file descriptor with conditional `304`, `416`, `206`, or `200`,
+/// returning `(status_code, body_bytes_written)`.
 fn serve_opened_media_file(
     stream: &mut TcpStream,
     context: &MediaStreamContext,
@@ -521,7 +608,7 @@ fn serve_opened_media_file(
     mut file: File,
     metadata: &Metadata,
     content_type: &'static str,
-) {
+) -> (u16, u64) {
     let is_head = request.method == ParsedMethod::Head;
     let resolver = context.resolver.as_ref();
     let shutdown = &context.shutdown;
@@ -530,13 +617,17 @@ fn serve_opened_media_file(
     let last_modified = modified.and_then(format_http_imf_fixdate);
 
     if if_none_match_matches(request.if_none_match.as_deref(), &etag) {
-        let _ = write_not_modified_response(
+        if let Err(error) = write_not_modified_response(
             stream,
             &etag,
             last_modified.as_deref(),
             request.allow_cors_origin,
-        );
-        return;
+        ) {
+            if !is_expected_client_disconnect(&error) {
+                log_stream_write_error(resolver, route_kind, &error, 0);
+            }
+        }
+        return (304, 0);
     }
 
     let raw_if_range = if request.if_range_invalid {
@@ -584,7 +675,7 @@ fn serve_opened_media_file(
                     b"",
                     true,
                 );
-                return;
+                return (416, 0);
             }
             ByteRangeResult::Satisfied { end, start } => {
                 let slice_len = end.saturating_sub(start).saturating_add(1);
@@ -596,16 +687,17 @@ fn serve_opened_media_file(
                         500,
                         "io_error",
                     );
+                    let body = b"Could not read media file.";
                     let _ = write_simple_response(
                         stream,
                         500,
                         "Internal Server Error",
                         request.allow_cors_origin,
                         None,
-                        b"Could not read media file.",
+                        body,
                         false,
                     );
-                    return;
+                    return (500, u64::try_from(body.len()).unwrap_or(0));
                 }
                 let header_spec = StreamHeaderSpec {
                     allow_cors_origin: request.allow_cors_origin,
@@ -617,11 +709,18 @@ fn serve_opened_media_file(
                     status_code: 206,
                     status_reason: "Partial Content",
                 };
-                if write_media_headers(stream, &header_spec).is_err() || is_head {
-                    return;
+                if let Err(error) = write_media_headers(stream, &header_spec) {
+                    if !is_expected_client_disconnect(&error) {
+                        log_stream_write_error(resolver, route_kind, &error, slice_len);
+                    }
+                    return (206, 0);
                 }
-                stream_file_range(stream, &mut file, slice_len, shutdown, resolver, route_kind);
-                return;
+                if is_head {
+                    return (206, 0);
+                }
+                let written =
+                    stream_file_range(stream, &mut file, slice_len, shutdown, resolver, route_kind);
+                return (206, written);
             }
         }
     }
@@ -636,17 +735,24 @@ fn serve_opened_media_file(
         status_code: 200,
         status_reason: "OK",
     };
-    if write_media_headers(stream, &header_spec).is_err() || is_head {
-        return;
+    if let Err(error) = write_media_headers(stream, &header_spec) {
+        if !is_expected_client_disconnect(&error) {
+            log_stream_write_error(resolver, route_kind, &error, total_size);
+        }
+        return (200, 0);
     }
-    stream_file_range(
+    if is_head {
+        return (200, 0);
+    }
+    let written = stream_file_range(
         stream, &mut file, total_size, shutdown, resolver, route_kind,
     );
+    (200, written)
 }
 
 /// Copies up to `remaining_bytes` from `file` into `stream` using a fixed `64 KiB` heap buffer,
 /// exiting cleanly on client seek disconnects (`BrokenPipe`/`ConnectionReset`) or shutdown and
-/// logging sanitized transport errors when disk reads fail or truncate unexpectedly.
+/// logging sanitized transport errors on unexpected disk or socket write failures.
 fn stream_file_range(
     stream: &mut TcpStream,
     file: &mut File,
@@ -654,8 +760,9 @@ fn stream_file_range(
     shutdown: &AtomicBool,
     resolver: &dyn MediaStreamResolver,
     route_kind: &'static str,
-) {
+) -> u64 {
     let mut buffer = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut bytes_written = 0_u64;
     while remaining_bytes > 0 && !shutdown.load(Ordering::Acquire) {
         let to_read = usize::try_from(remaining_bytes)
             .map_or(STREAM_CHUNK_BYTES, |value| value.min(STREAM_CHUNK_BYTES));
@@ -669,7 +776,7 @@ fn stream_file_range(
                         fields.insert("route_kind".to_owned(), route_kind.to_owned());
                     },
                 );
-                return;
+                return bytes_written;
             }
             Ok(count) => count,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -684,18 +791,25 @@ fn stream_file_range(
                         fields.insert("route_kind".to_owned(), route_kind.to_owned());
                     },
                 );
-                return;
+                return bytes_written;
             }
         };
         if let Err(error) = stream.write_all(&buffer[..read_count]) {
-            if is_expected_client_disconnect(&error) {
-                return;
+            if !is_expected_client_disconnect(&error) {
+                log_stream_write_error(resolver, route_kind, &error, remaining_bytes);
             }
-            return;
+            return bytes_written;
         }
-        remaining_bytes = remaining_bytes.saturating_sub(u64::try_from(read_count).unwrap_or(0));
+        let consumed = u64::try_from(read_count).unwrap_or(0);
+        bytes_written = bytes_written.saturating_add(consumed);
+        remaining_bytes = remaining_bytes.saturating_sub(consumed);
     }
-    let _ = stream.flush();
+    if let Err(error) = stream.flush() {
+        if !is_expected_client_disconnect(&error) {
+            log_stream_write_error(resolver, route_kind, &error, remaining_bytes);
+        }
+    }
+    bytes_written
 }
 
 /// Reads a bounded HTTP/1.1 request head (`<= 8 KiB`) and validates host, origin, and headers.
@@ -710,11 +824,29 @@ fn read_and_parse_request(
     parse_http_request_head(&raw_head, expected_host).map(Some)
 }
 
-/// Reads from `stream` until `\r\n\r\n` or [`MAX_REQUEST_HEADER_BYTES`], rejecting oversized heads.
+/// Reads from `stream` until `\r\n\r\n` or [`MAX_REQUEST_HEADER_BYTES`] under one cumulative
+/// [`SOCKET_READ_TIMEOUT`] deadline so trickle Slowloris clients cannot pin worker threads.
 fn read_bounded_request_head(stream: &mut TcpStream) -> Result<Vec<u8>, RequestParseError> {
+    read_bounded_request_head_with_timeout(stream, SOCKET_READ_TIMEOUT)
+}
+
+/// Reads from `stream` until `\r\n\r\n` or [`MAX_REQUEST_HEADER_BYTES`] within a single cumulative
+/// wall-clock deadline `timeout`.
+fn read_bounded_request_head_with_timeout(
+    stream: &mut TcpStream,
+    timeout: Duration,
+) -> Result<Vec<u8>, RequestParseError> {
     let mut buffer = Vec::with_capacity(512);
     let mut chunk = [0_u8; 1024];
+    let deadline = Instant::now() + timeout;
     loop {
+        let Some(remaining_timeout) = deadline.checked_duration_since(Instant::now()) else {
+            return timeout_request_head_outcome(&buffer);
+        };
+        if remaining_timeout.is_zero() {
+            return timeout_request_head_outcome(&buffer);
+        }
+        let _ = stream.set_read_timeout(Some(remaining_timeout));
         let remaining = MAX_REQUEST_HEADER_BYTES.saturating_sub(buffer.len());
         let to_read = remaining.min(chunk.len());
         if to_read == 0 {
@@ -736,14 +868,11 @@ fn read_bounded_request_head(stream: &mut TcpStream) -> Result<Vec<u8>, RequestP
                 });
             }
             Ok(count) => count,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
-                ) =>
-            {
-                return Ok(Vec::new());
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return timeout_request_head_outcome(&buffer);
             }
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => return Ok(Vec::new()),
             Err(_) => {
                 return Err(RequestParseError {
                     error_code: "malformed_http_request",
@@ -758,6 +887,19 @@ fn read_bounded_request_head(stream: &mut TcpStream) -> Result<Vec<u8>, RequestP
             buffer.truncate(search_start + end_offset);
             return Ok(buffer);
         }
+    }
+}
+
+/// Maps a cumulative header-read timeout to clean close when idle or `408 Request Timeout` on partial headers.
+fn timeout_request_head_outcome(buffer: &[u8]) -> Result<Vec<u8>, RequestParseError> {
+    if buffer.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err(RequestParseError {
+            error_code: "request_timeout",
+            message: "HTTP request header read timed out.",
+            status: 408,
+        })
     }
 }
 
@@ -836,7 +978,14 @@ fn parse_http_request_head(
             }
             host_header = Some(value);
         } else if name.eq_ignore_ascii_case("origin") {
-            if seen_origin || value != ALLOWED_WEBVIEW_ORIGIN {
+            let Some(allowed_origin) = allowed_webview_origin(value) else {
+                return Err(RequestParseError {
+                    error_code: "origin_denied",
+                    message: "Origin denied.",
+                    status: 403,
+                });
+            };
+            if seen_origin {
                 return Err(RequestParseError {
                     error_code: "origin_denied",
                     message: "Origin denied.",
@@ -844,7 +993,7 @@ fn parse_http_request_head(
                 });
             }
             seen_origin = true;
-            allow_cors_origin = Some(ALLOWED_WEBVIEW_ORIGIN);
+            allow_cors_origin = Some(allowed_origin);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(RequestParseError {
                 error_code: "unexpected_request_body",
@@ -1065,6 +1214,18 @@ fn parse_media_stream_route(
     }
 }
 
+/// Returns the validated Tauri `WebView` origin permitted on loopback media requests, matching
+/// `protocol.rs`'s `/vault/*` origin allowlist (`tauri://localhost`, `http://tauri.localhost`,
+/// `https://tauri.localhost`).
+fn allowed_webview_origin(raw_origin: &str) -> Option<&'static str> {
+    match raw_origin.trim() {
+        "tauri://localhost" => Some("tauri://localhost"),
+        "http://tauri.localhost" => Some("http://tauri.localhost"),
+        "https://tauri.localhost" => Some("https://tauri.localhost"),
+        _ => None,
+    }
+}
+
 /// Finds the offset of `\r\n\r\n` inside `bytes`.
 fn find_header_terminator(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
@@ -1089,7 +1250,7 @@ fn write_media_headers(stream: &mut TcpStream, spec: &StreamHeaderSpec<'_>) -> i
         spec.content_type,
         spec.content_length,
         spec.etag,
-        STREAM_RESPONSE_CSP,
+        ACTIVE_DOCUMENT_SANDBOX_CSP,
     );
     if let Some(content_range) = spec.content_range.as_deref() {
         let _ = write!(response, "Content-Range: {content_range}\r\n");
@@ -1139,7 +1300,7 @@ fn write_simple_response(
     let mut response = String::with_capacity(256);
     let _ = write!(
         response,
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {STREAM_RESPONSE_CSP}\r\nVary: Origin\r\nConnection: close\r\n",
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {ACTIVE_DOCUMENT_SANDBOX_CSP}\r\nVary: Origin\r\nConnection: close\r\n",
         body.len(),
     );
     if let Some((header_name, header_value)) = extra_header {
@@ -1163,6 +1324,7 @@ const fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
@@ -1186,7 +1348,7 @@ fn log_stream_failure(
 ) {
     let level = match status {
         500..=599 => LogLevel::Error,
-        400 | 403 | 405 | 413 | 431 => LogLevel::Warn,
+        400 | 403 | 405 | 408 | 413 | 431 => LogLevel::Warn,
         _ => LogLevel::Debug,
     };
     resolver.log_transport_event(level, "media_stream.request_failed", &|fields| {
@@ -1194,6 +1356,21 @@ fn log_stream_failure(
         fields.insert("method".to_owned(), method.to_owned());
         fields.insert("route_kind".to_owned(), route_kind.to_owned());
         fields.insert("status".to_owned(), status.to_string());
+    });
+}
+
+/// Logs unexpected (non-client-disconnect) loopback socket write or flush failures.
+fn log_stream_write_error(
+    resolver: &dyn MediaStreamResolver,
+    route_kind: &'static str,
+    error: &io::Error,
+    remaining_bytes: u64,
+) {
+    let error_kind = error.kind();
+    resolver.log_transport_event(LogLevel::Warn, "media_stream.write_failed", &|fields| {
+        fields.insert("io_error_kind".to_owned(), format!("{error_kind:?}"));
+        fields.insert("remaining_bytes".to_owned(), remaining_bytes.to_string());
+        fields.insert("route_kind".to_owned(), route_kind.to_owned());
     });
 }
 
@@ -1266,8 +1443,20 @@ mod tests {
         )
         .expect("valid request head");
         assert_eq!(ok.method, ParsedMethod::Get);
-        assert_eq!(ok.allow_cors_origin, Some(ALLOWED_WEBVIEW_ORIGIN));
+        assert_eq!(ok.allow_cors_origin, Some("tauri://localhost"));
         assert_eq!(ok.range.as_deref(), Some("bytes=0-9"));
+
+        for origin in [
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ] {
+            let raw =
+                format!("GET /media/x HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nOrigin: {origin}\r\n");
+            let parsed =
+                parse_http_request_head(raw.as_bytes(), "127.0.0.1:43210").expect("allowed origin");
+            assert_eq!(parsed.allow_cors_origin, Some(origin));
+        }
 
         assert_eq!(
             parse_http_request_head(
@@ -1347,6 +1536,10 @@ mod tests {
             }
 
             fn register_log_secret(&self, _secret: &str) {}
+
+            fn should_log_transport(&self, _level: LogLevel) -> bool {
+                true
+            }
         }
 
         let nanos = SystemTime::now()
@@ -1400,6 +1593,130 @@ mod tests {
                     && fields.get("remaining_bytes").map(String::as_str) == Some("3584")
             }),
             "expected media_stream.truncated_eof warning: {:?}",
+            *recorded
+        );
+    }
+
+    #[test]
+    fn read_bounded_request_head_enforces_cumulative_slowloris_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let slow_client = thread::spawn(move || {
+            if let Ok(mut client) = TcpStream::connect(addr) {
+                for byte in b"GET /media/slow HTTP/1.1\r\nHost: 127.0.0.1:1\r\n" {
+                    if client.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(35));
+                }
+            }
+        });
+
+        let (mut server_stream, _) = listener.accept().expect("accept slowloris client");
+        let started = Instant::now();
+        let outcome =
+            read_bounded_request_head_with_timeout(&mut server_stream, Duration::from_millis(120));
+        let elapsed = started.elapsed();
+        drop(server_stream);
+        let _ = slow_client.join();
+
+        let error = outcome.expect_err("trickling Slowloris client must hit cumulative timeout");
+        assert_eq!(error.status, 408);
+        assert_eq!(error.error_code, "request_timeout");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "cumulative deadline must bound trickle reads tightly; elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn handle_connection_emits_media_stream_request_trace_when_trace_logging_is_enabled() {
+        use std::sync::Mutex;
+
+        type RecordedEvent = (LogLevel, &'static str, BTreeMap<String, String>);
+
+        struct TraceResolver {
+            events: Mutex<Vec<RecordedEvent>>,
+        }
+
+        impl MediaStreamResolver for TraceResolver {
+            fn log_transport_event(
+                &self,
+                level: LogLevel,
+                event: &'static str,
+                build_fields: &dyn Fn(&mut BTreeMap<String, String>),
+            ) {
+                let mut fields = BTreeMap::new();
+                build_fields(&mut fields);
+                self.events
+                    .lock()
+                    .expect("events lock")
+                    .push((level, event, fields));
+            }
+
+            fn open_system_file(&self, _token: &str) -> Result<OpenedStreamMedia, IpcError> {
+                Err(IpcError::SystemFsNotFound)
+            }
+
+            fn open_vault_file(&self, _relative_path: &str) -> Result<OpenedStreamMedia, IpcError> {
+                Err(IpcError::Core(stratomicon_core::CoreError::FileNotFound))
+            }
+
+            fn register_log_secret(&self, _secret: &str) {}
+
+            fn should_log_transport(&self, level: LogLevel) -> bool {
+                level == LogLevel::Trace || level == LogLevel::Debug || level == LogLevel::Warn
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let expected_host = format!("127.0.0.1:{}", addr.port());
+        let session = "S".repeat(MEDIA_STREAM_SESSION_TOKEN_LEN);
+        let request_bytes = format!(
+            "GET /media/{session}/vault/missing.mp4 HTTP/1.1\r\nHost: {expected_host}\r\nOrigin: https://tauri.localhost\r\n\r\n"
+        );
+        let client_thread = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).expect("connect");
+            client
+                .write_all(request_bytes.as_bytes())
+                .expect("write request");
+            let mut response = Vec::new();
+            let _ = client.read_to_end(&mut response);
+            response
+        });
+
+        let (server_stream, _) = listener.accept().expect("accept");
+        let resolver = Arc::new(TraceResolver {
+            events: Mutex::new(Vec::new()),
+        });
+        let context = MediaStreamContext {
+            active_connections: Arc::new(AtomicUsize::new(1)),
+            expected_host,
+            resolver: Arc::clone(&resolver) as Arc<dyn MediaStreamResolver>,
+            session_token: session,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        handle_connection(server_stream, &context);
+        let raw_response = client_thread.join().expect("join client");
+        assert!(
+            String::from_utf8_lossy(&raw_response).starts_with("HTTP/1.1 404 Not Found"),
+            "expected 404 response"
+        );
+
+        let recorded = resolver.events.lock().expect("recorded");
+        assert!(
+            recorded.iter().any(|(level, event, fields)| {
+                *level == LogLevel::Trace
+                    && *event == "media_stream.request"
+                    && fields.get("route_kind").map(String::as_str) == Some("vault_file")
+                    && fields.get("method").map(String::as_str) == Some("GET")
+                    && fields.get("status").map(String::as_str) == Some("404")
+                    && fields.contains_key("duration_ms")
+                    && fields.contains_key("duration_us")
+                    && fields.contains_key("bytes")
+            }),
+            "expected media_stream.request trace telemetry event: {:?}",
             *recorded
         );
     }

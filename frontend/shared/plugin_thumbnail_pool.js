@@ -6,18 +6,26 @@
  * shared by host-side `frontend/plugin-host/thumbnails.js` and sandboxed external plugin iframes.
  */
 
+const DEFAULT_FALLBACK_ENTRY_BYTES = 64 * 1024;
+const DEFAULT_INTERSECTION_ROOT_MARGIN = "200px";
 const DEFAULT_POOL_CONCURRENT = 4;
 const DEFAULT_POOL_ENTRIES = 128;
+const DEFAULT_POOL_MAX_BYTES = 16 * 1024 * 1024;
 const MAX_CACHE_BUST_TOKEN_CHARS = 128;
 const MAX_POOL_CONCURRENT = 8;
 const MAX_POOL_ENTRIES = 512;
+const MAX_POOL_MAX_BYTES = 128 * 1024 * 1024;
+const MIN_ESTIMATED_ENTRY_BYTES = 4096;
 const MIN_POOL_CONCURRENT = 1;
 const MIN_POOL_ENTRIES = 16;
+const MIN_POOL_MAX_BYTES = 1024 * 1024;
+/** @type {WeakMap<object, WeakMap<Function, Map<string, { callbacks: WeakMap<Element, (isIntersecting: boolean) => void>, observedCount: number, observer: IntersectionObserver, singleCallback: ((isIntersecting: boolean) => void) | null, singleElement: Element | null }>>>} */
+const SHARED_OBSERVERS_BY_SCOPE = new WeakMap();
 const VALID_THUMBNAIL_SIZES = new Set(["lg", "md", "sm", "xl"]);
 
 /**
  * Creates a leak-safe, lazy-loaded `<img>` thumbnail binding with monotonic generation cancellation,
- * visibility-based restore, and deterministic `trimMemory` / `dispose` cleanup.
+ * visibility-based restore, shared `IntersectionObserver`, and deterministic `trimMemory`/`dispose`.
  * @param {{
  *   globalObject?: any,
  *   imageElement: HTMLImageElement,
@@ -40,253 +48,43 @@ export function createManagedThumbnailBinding(deps) {
         unregisterBinding,
     } = deps;
     if (isContextDisposed()) {
-        return {
-            dispose() {},
-            reload() {},
-            restoreIfTrimmed() {},
-            trimMemory() {},
-        };
+        return createNoopThumbnailBinding();
     }
 
-    const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
-    let currentOptions = /** @type {ThumbnailBindImageOptions} */ ({ ...(options ?? {}) });
-    let disposed = false;
-    let generation = 0;
-    let loadScheduled = false;
-    let trimmed = false;
-    /** @type {AbortController | null} */
-    let inFlightController = null;
-    /** @type {(() => void) | null} */
-    let activeRelease = null;
-    /** @type {IntersectionObserver | null} */
-    let intersectionObserver = null;
-
-    const releaseActiveUrl = () => {
-        if (activeRelease !== null) {
-            const release = activeRelease;
-            activeRelease = null;
-            release();
-        }
-    };
-
-    const disconnectObserver = () => {
-        if (intersectionObserver !== null) {
-            try {
-                intersectionObserver.disconnect();
-            } catch {
-                // Ignore observer disconnect errors in minimal DOMs.
-            }
-            intersectionObserver = null;
-        }
-    };
-
-    const abortInFlight = () => {
-        if (inFlightController !== null) {
-            try {
-                inFlightController.abort();
-            } catch {
-                // Ignore abort errors.
-            }
-            inFlightController = null;
-        }
-    };
-
-    const clearImage = () => {
-        releaseActiveUrl();
-        imageElement.removeAttribute("src");
-    };
-
-    const runLoad = async (loadGeneration) => {
-        if (disposed || trimmed || isContextDisposed() || loadGeneration !== generation) {
-            return;
-        }
-        abortInFlight();
-        const controller = new AbortController();
-        inFlightController = controller;
-        const externalSignal = currentOptions?.signal ?? null;
-        const onExternalAbort = () => controller.abort();
-        if (externalSignal) {
-            if (externalSignal.aborted) {
-                controller.abort();
-            } else if (typeof externalSignal.addEventListener === "function") {
-                externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-            }
-        }
-        imageElement.setAttribute("data-thumbnail-state", "loading");
-        imageElement.removeAttribute("data-thumbnail-error-code");
-
-        try {
+    return createSharedThumbnailImageBinding({
+        abortMode: "load",
+        evictOnLeaveViewport: false,
+        fetchOutcome: async (currentOptions, signal) => {
             const result = await requestThumbnail({
                 cacheBustToken: currentOptions?.cacheBustToken ?? null,
                 preserveAnimation: Boolean(currentOptions?.preserveAnimation),
-                signal: controller.signal,
+                signal,
                 size: currentOptions?.size ?? "md",
                 target: currentOptions?.target,
             });
-            if (disposed || trimmed || isContextDisposed() || loadGeneration !== generation) {
-                if (result?.status === "ready") {
-                    result.release();
-                }
-                return;
-            }
             if (result?.status === "unsupported") {
-                clearImage();
-                imageElement.setAttribute("data-thumbnail-state", "unsupported");
-                imageElement.setAttribute(
-                    "data-thumbnail-animated",
-                    result.animated ? "true" : "false"
-                );
-                currentOptions?.onUnsupported?.(result);
-                return;
+                return { status: "unsupported", unsupportedInfo: result };
             }
-
-            releaseActiveUrl();
-            activeRelease = result.release;
-            imageElement.setAttribute("data-thumbnail-state", "ready");
-            imageElement.setAttribute(
-                "data-thumbnail-animated",
-                result.animated ? "true" : "false"
-            );
-            imageElement.setAttribute("data-thumbnail-provider", result.providerId);
-            imageElement.src = result.url;
-            currentOptions?.onLoaded?.({
-                animated: result.animated,
-                cacheHit: result.cacheHit,
-                contentType: result.contentType,
-                etag: result.etag,
-                height: result.height,
-                providerId: result.providerId,
-                sourceHeight: result.sourceHeight,
-                sourceWidth: result.sourceWidth,
+            return {
+                meta: result,
+                release: () => result.release(),
+                status: "ready",
                 url: result.url,
-                width: result.width,
-            });
-        } catch (error) {
-            if (
-                disposed ||
-                trimmed ||
-                isContextDisposed() ||
-                loadGeneration !== generation ||
-                controller.signal.aborted
-            ) {
-                return;
-            }
-            clearImage();
-            const code =
-                typeof (/** @type {{ code?: unknown }} */ (error)?.code) === "string"
-                    ? /** @type {{ code: string }} */ (error).code
-                    : "thumbnail_load_failed";
-            imageElement.setAttribute("data-thumbnail-state", "error");
-            imageElement.setAttribute("data-thumbnail-error-code", code);
-            currentOptions?.onError?.(error);
-        } finally {
-            if (externalSignal && typeof externalSignal.removeEventListener === "function") {
-                externalSignal.removeEventListener("abort", onExternalAbort);
-            }
-            if (inFlightController === controller) {
-                inFlightController = null;
-            }
-        }
-    };
-
-    const scheduleLoad = () => {
-        if (disposed || trimmed || isContextDisposed() || !currentOptions?.target) {
-            return;
-        }
-        const loadGeneration = ++generation;
-        disconnectObserver();
-        loadScheduled = true;
-
-        const useLazy = currentOptions?.lazy !== false;
-        const ObserverCtor = /** @type {typeof IntersectionObserver | undefined} */ (
-            globalObject?.IntersectionObserver
-        );
-        if (useLazy && typeof ObserverCtor === "function") {
-            intersectionObserver = new ObserverCtor(
-                (entries) => {
-                    if (disposed || trimmed || isContextDisposed() || loadGeneration !== generation) {
-                        return;
-                    }
-                    if (entries.some((entry) => entry.isIntersecting)) {
-                        disconnectObserver();
-                        void runLoad(loadGeneration);
-                    }
-                },
-                { rootMargin: "200px" }
-            );
-            intersectionObserver.observe(imageElement);
-            return;
-        }
-        void runLoad(loadGeneration);
-    };
-
-    const registryEntry = {
-        dispose() {
-            binding.dispose();
+            };
         },
-        isRestorableOnVisibility() {
-            return isThumbnailElementVisibleForRestore(imageElement);
-        },
-        ownerDocument,
-        restoreIfTrimmed() {
-            if (disposed || !trimmed) {
-                return;
-            }
-            trimmed = false;
-            if (loadScheduled) {
-                scheduleLoad();
-            }
-        },
-        trimMemory() {
-            if (disposed || trimmed) {
-                return;
-            }
-            trimmed = true;
-            generation += 1;
-            disconnectObserver();
-            abortInFlight();
-            clearImage();
-        },
-    };
-
-    const binding = {
-        dispose() {
-            if (disposed) {
-                return;
-            }
-            disposed = true;
-            generation += 1;
-            disconnectObserver();
-            abortInFlight();
-            clearImage();
-            unregisterBinding(registryEntry, ownerDocument);
-        },
-        reload(nextOptions) {
-            if (disposed || isContextDisposed()) {
-                return;
-            }
-            if (nextOptions && typeof nextOptions === "object") {
-                currentOptions = { ...currentOptions, ...nextOptions };
-            }
-            trimmed = false;
-            scheduleLoad();
-        },
-        restoreIfTrimmed() {
-            registryEntry.restoreIfTrimmed();
-        },
-        trimMemory() {
-            registryEntry.trimMemory();
-        },
-    };
-
-    registerBinding(registryEntry, ownerDocument);
-    scheduleLoad();
-    return binding;
+        globalObject,
+        imageElement,
+        initialOptions: { ...(options ?? {}) },
+        isParentDisposed: isContextDisposed,
+        registerBinding,
+        unregisterBinding,
+    });
 }
 
 /**
  * Creates a bounded, singleflight, ref-counted LRU thumbnail pool with priority scheduling,
- * viewport-aware `bindImage` eviction, and deterministic `trimMemory` / `dispose` cleanup.
+ * `maxEntries` + `maxBytes` budgets, viewport-aware `bindImage` eviction, and deterministic
+ * `trimMemory` / `dispose` cleanup.
  * @param {{
  *   globalObject?: any,
  *   isContextDisposed: () => boolean,
@@ -324,10 +122,17 @@ export function createManagedThumbnailPool(deps) {
         MIN_POOL_ENTRIES,
         MAX_POOL_ENTRIES
     );
+    const maxBytes = clampPoolInt(
+        poolOptions?.maxBytes,
+        DEFAULT_POOL_MAX_BYTES,
+        MIN_POOL_MAX_BYTES,
+        MAX_POOL_MAX_BYTES
+    );
 
     let poolDisposed = isContextDisposed();
     let activeCount = 0;
-    /** @type {Map<string, { key: string, refCount: number, released: boolean, result: any }>} */
+    let cachedBytes = 0;
+    /** @type {Map<string, { byteSize: number, evicted: boolean, key: string, refCount: number, released: boolean, result: any }>} */
     const cache = new Map();
     /** @type {Map<string, any>} */
     const inflightByKey = new Map();
@@ -352,16 +157,24 @@ export function createManagedThumbnailPool(deps) {
         }
     };
 
+    const deleteCacheEntry = (key, entry) => {
+        if (cache.get(key) === entry) {
+            cache.delete(key);
+            cachedBytes = Math.max(0, cachedBytes - entry.byteSize);
+        }
+        entry.evicted = true;
+    };
+
     const evictUnpinnedOverflow = () => {
-        if (cache.size <= maxEntries) {
+        if (cache.size <= maxEntries && cachedBytes <= maxBytes) {
             return;
         }
         for (const [key, entry] of cache) {
-            if (cache.size <= maxEntries) {
+            if (cache.size <= maxEntries && cachedBytes <= maxBytes) {
                 break;
             }
             if (entry.refCount === 0) {
-                cache.delete(key);
+                deleteCacheEntry(key, entry);
                 releaseCacheEntry(entry);
             }
         }
@@ -378,8 +191,12 @@ export function createManagedThumbnailPool(deps) {
                 }
                 handleReleased = true;
                 entry.refCount = Math.max(0, entry.refCount - 1);
-                if (!poolDisposed && entry.refCount === 0 && cache.size > maxEntries) {
-                    evictUnpinnedOverflow();
+                if (entry.refCount === 0) {
+                    if (entry.evicted || poolDisposed) {
+                        releaseCacheEntry(entry);
+                    } else if (cache.size > maxEntries || cachedBytes > maxBytes) {
+                        evictUnpinnedOverflow();
+                    }
                 }
             },
             result: entry.result,
@@ -397,6 +214,33 @@ export function createManagedThumbnailPool(deps) {
             waiter.resolve(false);
         } else {
             waiter.reject(makeAbortError());
+        }
+    };
+
+    const abortAndClearAllPendingTasks = () => {
+        for (const queue of [highQueue, lowQueue]) {
+            for (const task of [...queue]) {
+                queue.delete(task);
+                if (inflightByKey.get(task.key) === task) {
+                    inflightByKey.delete(task.key);
+                }
+                for (const waiter of [...task.waiters]) {
+                    task.waiters.delete(waiter);
+                    settleWaiterAborted(waiter);
+                }
+            }
+        }
+        for (const [key, task] of [...inflightByKey.entries()]) {
+            inflightByKey.delete(key);
+            try {
+                task.abortController.abort();
+            } catch {
+                // Ignore abort failures while cancelling in-flight tasks.
+            }
+            for (const waiter of [...task.waiters]) {
+                task.waiters.delete(waiter);
+                settleWaiterAborted(waiter);
+            }
         }
     };
 
@@ -426,7 +270,12 @@ export function createManagedThumbnailPool(deps) {
                     size: task.request.size,
                     target: task.request.target,
                 });
-                if (poolDisposed || isContextDisposed() || task.waiters.size === 0) {
+                if (
+                    poolDisposed ||
+                    isContextDisposed() ||
+                    task.abortController.signal.aborted ||
+                    task.waiters.size === 0
+                ) {
                     if (result?.status === "ready") {
                         try {
                             result.release();
@@ -460,17 +309,23 @@ export function createManagedThumbnailPool(deps) {
                 }
 
                 const existing = cache.get(task.key);
-                if (existing && existing.refCount === 0) {
-                    cache.delete(task.key);
-                    releaseCacheEntry(existing);
+                if (existing) {
+                    deleteCacheEntry(task.key, existing);
+                    if (existing.refCount === 0) {
+                        releaseCacheEntry(existing);
+                    }
                 }
+                const byteSize = estimateThumbnailResultBytes(result);
                 const entry = {
+                    byteSize,
+                    evicted: false,
                     key: task.key,
                     refCount: 0,
                     released: false,
                     result,
                 };
                 cache.set(task.key, entry);
+                cachedBytes += byteSize;
 
                 /** @type {Array<() => void>} */
                 const deliveries = [];
@@ -660,307 +515,39 @@ export function createManagedThumbnailPool(deps) {
 
     const bindImage = (imageElement, initialRequest, initialBindOptions = {}) => {
         if (poolDisposed || isContextDisposed()) {
-            return {
-                dispose() {},
-                reload() {},
-                restoreIfTrimmed() {},
-                trimMemory() {},
-            };
+            return createNoopThumbnailBinding();
         }
-        const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
-        let currentOptions = /** @type {ThumbnailBindImageOptions & PluginThumbnailPoolBindOptions} */ ({
-            ...(initialRequest ?? {}),
-            ...(initialBindOptions ?? {}),
-        });
-        let bindingDisposed = false;
-        let generation = 0;
-        let loadScheduled = false;
-        let trimmed = false;
-        /** @type {AbortController | null} */
-        let inFlightController = null;
-        /** @type {Readonly<PluginThumbnailPoolHandle> | null} */
-        let activeHandle = null;
-        /** @type {IntersectionObserver | null} */
-        let intersectionObserver = null;
-        /** @type {(() => void) | null} */
-        let externalSignalCleanup = null;
-
-        const clearExternalSignal = () => {
-            if (externalSignalCleanup !== null) {
-                const cleanup = externalSignalCleanup;
-                externalSignalCleanup = null;
-                cleanup();
-            }
-        };
-
-        const releaseActiveHandle = () => {
-            if (activeHandle !== null) {
-                const handle = activeHandle;
-                activeHandle = null;
-                handle.release();
-            }
-        };
-
-        const disconnectObserver = () => {
-            if (intersectionObserver !== null) {
-                try {
-                    intersectionObserver.disconnect();
-                } catch {
-                    // Ignore observer teardown errors in minimal DOMs.
-                }
-                intersectionObserver = null;
-            }
-        };
-
-        const abortInFlight = () => {
-            if (inFlightController !== null) {
-                try {
-                    inFlightController.abort();
-                } catch {
-                    // Ignore abort errors.
-                }
-                inFlightController = null;
-            }
-        };
-
-        const clearImage = () => {
-            releaseActiveHandle();
-            imageElement.removeAttribute("src");
-        };
-
-        const runLoad = async (loadGeneration) => {
-            if (
-                bindingDisposed ||
-                trimmed ||
-                poolDisposed ||
-                isContextDisposed() ||
-                loadGeneration !== generation
-            ) {
-                return;
-            }
-            abortInFlight();
-            const controller = new AbortController();
-            inFlightController = controller;
-            imageElement.setAttribute("data-thumbnail-state", "loading");
-            imageElement.removeAttribute("data-thumbnail-error-code");
-            const priority = currentOptions.priority === "low" ? "low" : "high";
-            try {
-                const outcome = await enqueueOrJoin(
-                    currentOptions,
-                    priority,
-                    "bind",
-                    controller.signal
-                );
-                if (
-                    bindingDisposed ||
-                    trimmed ||
-                    poolDisposed ||
-                    isContextDisposed() ||
-                    loadGeneration !== generation
-                ) {
-                    if (outcome?.status === "ready") {
-                        outcome.handle.release();
-                    }
-                    return;
-                }
+        return createSharedThumbnailImageBinding({
+            abortMode: "binding",
+            evictOnLeaveViewport: true,
+            fetchOutcome: async (currentOptions, signal) => {
+                const priority = currentOptions.priority === "low" ? "low" : "high";
+                const outcome = await enqueueOrJoin(currentOptions, priority, "bind", signal);
                 if (!outcome || outcome.status === "disposed") {
-                    return;
+                    return { status: "disposed" };
                 }
                 if (outcome.status === "unsupported") {
-                    clearImage();
-                    imageElement.setAttribute("data-thumbnail-state", "unsupported");
-                    imageElement.setAttribute(
-                        "data-thumbnail-animated",
-                        outcome.info.animated ? "true" : "false"
-                    );
-                    currentOptions.onUnsupported?.(outcome.info);
-                    return;
+                    return { status: "unsupported", unsupportedInfo: outcome.info };
                 }
-                releaseActiveHandle();
-                activeHandle = outcome.handle;
-                const meta = outcome.handle.result;
-                imageElement.setAttribute("data-thumbnail-state", "ready");
-                imageElement.setAttribute(
-                    "data-thumbnail-animated",
-                    meta.animated ? "true" : "false"
-                );
-                imageElement.setAttribute("data-thumbnail-provider", meta.providerId);
-                imageElement.src = outcome.handle.url;
-                currentOptions.onLoaded?.({
-                    animated: meta.animated,
-                    cacheHit: meta.cacheHit,
-                    contentType: meta.contentType,
-                    etag: meta.etag,
-                    height: meta.height,
-                    providerId: meta.providerId,
-                    sourceHeight: meta.sourceHeight,
-                    sourceWidth: meta.sourceWidth,
+                return {
+                    meta: outcome.handle.result,
+                    release: () => outcome.handle.release(),
+                    status: "ready",
                     url: outcome.handle.url,
-                    width: meta.width,
-                });
-            } catch (error) {
-                if (
-                    bindingDisposed ||
-                    trimmed ||
-                    poolDisposed ||
-                    isContextDisposed() ||
-                    loadGeneration !== generation ||
-                    controller.signal.aborted
-                ) {
-                    return;
-                }
-                clearImage();
-                const code =
-                    typeof (/** @type {{ code?: unknown }} */ (error)?.code) === "string"
-                        ? /** @type {{ code: string }} */ (error).code
-                        : "thumbnail_load_failed";
-                imageElement.setAttribute("data-thumbnail-state", "error");
-                imageElement.setAttribute("data-thumbnail-error-code", code);
-                currentOptions.onError?.(error);
-            } finally {
-                if (inFlightController === controller) {
-                    inFlightController = null;
-                }
-            }
-        };
-
-        const scheduleLoad = () => {
-            if (
-                bindingDisposed ||
-                trimmed ||
-                poolDisposed ||
-                isContextDisposed() ||
-                !currentOptions?.target
-            ) {
-                return;
-            }
-            const loadGeneration = ++generation;
-            disconnectObserver();
-            loadScheduled = true;
-
-            const useLazy = currentOptions.lazy !== false;
-            const ObserverCtor = /** @type {typeof IntersectionObserver | undefined} */ (
-                globalObject?.IntersectionObserver
-            );
-            if (useLazy && typeof ObserverCtor === "function") {
-                intersectionObserver = new ObserverCtor(
-                    (entries) => {
-                        if (bindingDisposed || trimmed || poolDisposed || isContextDisposed()) {
-                            return;
-                        }
-                        if (entries.some((entry) => entry.isIntersecting)) {
-                            if (activeHandle === null && inFlightController === null) {
-                                const visibleGen = ++generation;
-                                void runLoad(visibleGen);
-                            }
-                        } else {
-                            generation += 1;
-                            abortInFlight();
-                            clearImage();
-                        }
-                    },
-                    { rootMargin: "200px" }
-                );
-                intersectionObserver.observe(imageElement);
-                return;
-            }
-            void runLoad(loadGeneration);
-        };
-
-        const attachExternalSignal = () => {
-            clearExternalSignal();
-            const extSignal = currentOptions?.signal ?? null;
-            if (!extSignal) {
-                return;
-            }
-            if (extSignal.aborted) {
-                binding.dispose();
-                return;
-            }
-            if (typeof extSignal.addEventListener === "function") {
-                const onAbort = () => binding.dispose();
-                extSignal.addEventListener("abort", onAbort, { once: true });
-                externalSignalCleanup = () => extSignal.removeEventListener("abort", onAbort);
-            }
-        };
-
-        const registryEntry = {
-            dispose() {
-                binding.dispose();
+                };
             },
-            isRestorableOnVisibility() {
-                return !poolDisposed && isThumbnailElementVisibleForRestore(imageElement);
+            globalObject,
+            imageElement,
+            initialOptions: {
+                ...(initialRequest ?? {}),
+                ...(initialBindOptions ?? {}),
             },
-            ownerDocument,
-            restoreIfTrimmed() {
-                if (bindingDisposed || poolDisposed || !trimmed) {
-                    return;
-                }
-                trimmed = false;
-                if (loadScheduled) {
-                    scheduleLoad();
-                }
-            },
-            trimMemory() {
-                if (bindingDisposed || trimmed) {
-                    return;
-                }
-                trimmed = true;
-                generation += 1;
-                disconnectObserver();
-                abortInFlight();
-                clearImage();
-            },
-        };
-
-        const binding = {
-            dispose() {
-                if (bindingDisposed) {
-                    return;
-                }
-                bindingDisposed = true;
-                generation += 1;
-                clearExternalSignal();
-                disconnectObserver();
-                abortInFlight();
-                clearImage();
-                poolBindings.delete(registryEntry);
-                unregisterBinding(registryEntry, ownerDocument);
-            },
-            reload(nextRequestOrOptions, nextOptions) {
-                if (bindingDisposed || poolDisposed || isContextDisposed()) {
-                    return;
-                }
-                if (nextRequestOrOptions && typeof nextRequestOrOptions === "object") {
-                    currentOptions = {
-                        ...currentOptions,
-                        ...nextRequestOrOptions,
-                        ...(nextOptions && typeof nextOptions === "object" ? nextOptions : {}),
-                    };
-                }
-                trimmed = false;
-                attachExternalSignal();
-                if (!bindingDisposed) {
-                    abortInFlight();
-                    releaseActiveHandle();
-                    scheduleLoad();
-                }
-            },
-            restoreIfTrimmed() {
-                registryEntry.restoreIfTrimmed();
-            },
-            trimMemory() {
-                registryEntry.trimMemory();
-            },
-        };
-
-        poolBindings.add(registryEntry);
-        registerBinding(registryEntry, ownerDocument);
-        attachExternalSignal();
-        if (!bindingDisposed) {
-            scheduleLoad();
-        }
-        return binding;
+            isParentDisposed: () => poolDisposed || isContextDisposed(),
+            onDisposeBinding: (entry) => poolBindings.delete(entry),
+            onRegisterBinding: (entry) => poolBindings.add(entry),
+            registerBinding,
+            unregisterBinding,
+        });
     };
 
     const trimMemory = () => {
@@ -974,19 +561,10 @@ export function createManagedThumbnailPool(deps) {
                 // Isolate individual pool binding trim errors.
             }
         }
-        for (const task of [...lowQueue]) {
-            lowQueue.delete(task);
-            if (inflightByKey.get(task.key) === task) {
-                inflightByKey.delete(task.key);
-            }
-            for (const waiter of [...task.waiters]) {
-                task.waiters.delete(waiter);
-                settleWaiterAborted(waiter);
-            }
-        }
-        for (const [key, entry] of cache) {
+        abortAndClearAllPendingTasks();
+        for (const [key, entry] of [...cache.entries()]) {
             if (entry.refCount === 0) {
-                cache.delete(key);
+                deleteCacheEntry(key, entry);
                 releaseCacheEntry(entry);
             }
         }
@@ -1002,6 +580,8 @@ export function createManagedThumbnailPool(deps) {
         return Object.freeze({
             activeCount,
             cacheSize: cache.size,
+            cachedBytes,
+            maxBytes,
             maxConcurrent,
             maxEntries,
             pinnedCount,
@@ -1023,34 +603,12 @@ export function createManagedThumbnailPool(deps) {
             }
         }
         poolBindings.clear();
-        for (const queue of [highQueue, lowQueue]) {
-            for (const task of [...queue]) {
-                queue.delete(task);
-                if (inflightByKey.get(task.key) === task) {
-                    inflightByKey.delete(task.key);
-                }
-                for (const waiter of [...task.waiters]) {
-                    task.waiters.delete(waiter);
-                    settleWaiterAborted(waiter);
-                }
-            }
-        }
-        for (const task of [...inflightByKey.values()]) {
-            inflightByKey.delete(task.key);
-            try {
-                task.abortController.abort();
-            } catch {
-                // Ignore abort failures on pool dispose.
-            }
-            for (const waiter of [...task.waiters]) {
-                task.waiters.delete(waiter);
-                settleWaiterAborted(waiter);
-            }
-        }
-        for (const [key, entry] of cache) {
-            cache.delete(key);
+        abortAndClearAllPendingTasks();
+        for (const [key, entry] of [...cache.entries()]) {
+            deleteCacheEntry(key, entry);
             releaseCacheEntry(entry);
         }
+        cachedBytes = 0;
     };
 
     const poolRegistryEntry = {
@@ -1194,6 +752,371 @@ function clampPoolInt(rawValue, fallback, minValue, maxValue) {
 }
 
 /**
+ * Returns a dormant no-op thumbnail binding handle used when already disposed.
+ * @returns {ThumbnailImageBinding}
+ */
+function createNoopThumbnailBinding() {
+    return {
+        dispose() {},
+        reload() {},
+        restoreIfTrimmed() {},
+        trimMemory() {},
+    };
+}
+
+/**
+ * Shared leak-safe thumbnail `<img>` binding state machine backing both standalone
+ * `createManagedThumbnailBinding` and pooled `pool.bindImage`.
+ * @param {{
+ *   abortMode: "binding" | "load",
+ *   evictOnLeaveViewport: boolean,
+ *   fetchOutcome: (options: any, signal: AbortSignal) => Promise<{ meta?: any, release?: () => void, status: "disposed" | "ready" | "unsupported", unsupportedInfo?: any, url?: string }>,
+ *   globalObject: any,
+ *   imageElement: HTMLImageElement,
+ *   initialOptions: Record<string, any>,
+ *   isParentDisposed: () => boolean,
+ *   onDisposeBinding?: (entry: any) => void,
+ *   onRegisterBinding?: (entry: any) => void,
+ *   registerBinding: (entry: any, ownerDocument: Document | null) => void,
+ *   unregisterBinding: (entry: any, ownerDocument: Document | null) => void,
+ * }} config Binding configuration.
+ * @returns {ThumbnailImageBinding}
+ */
+function createSharedThumbnailImageBinding(config) {
+    const {
+        abortMode,
+        evictOnLeaveViewport,
+        fetchOutcome,
+        globalObject,
+        imageElement,
+        isParentDisposed,
+        onDisposeBinding,
+        onRegisterBinding,
+        registerBinding,
+        unregisterBinding,
+    } = config;
+    const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
+    let currentOptions = /** @type {Record<string, any>} */ (config.initialOptions);
+    let bindingDisposed = false;
+    let generation = 0;
+    let loadScheduled = false;
+    let trimmed = false;
+    /** @type {AbortController | null} */
+    let inFlightController = null;
+    /** @type {(() => void) | null} */
+    let activeRelease = null;
+    /** @type {(() => void) | null} */
+    let unobserveElement = null;
+    /** @type {(() => void) | null} */
+    let externalSignalCleanup = null;
+
+    const clearExternalSignal = () => {
+        if (externalSignalCleanup !== null) {
+            const cleanup = externalSignalCleanup;
+            externalSignalCleanup = null;
+            cleanup();
+        }
+    };
+
+    const releaseActiveUrl = () => {
+        if (activeRelease !== null) {
+            const release = activeRelease;
+            activeRelease = null;
+            release();
+        }
+    };
+
+    const disconnectObserver = () => {
+        if (unobserveElement !== null) {
+            const stopObserving = unobserveElement;
+            unobserveElement = null;
+            stopObserving();
+        }
+    };
+
+    const abortInFlight = () => {
+        if (inFlightController !== null) {
+            try {
+                inFlightController.abort();
+            } catch {
+                // Ignore abort errors.
+            }
+            inFlightController = null;
+        }
+    };
+
+    const clearImage = () => {
+        releaseActiveUrl();
+        imageElement.removeAttribute("src");
+    };
+
+    const runLoad = async (loadGeneration) => {
+        if (bindingDisposed || trimmed || isParentDisposed() || loadGeneration !== generation) {
+            return;
+        }
+        abortInFlight();
+        const controller = new AbortController();
+        inFlightController = controller;
+        const externalSignal = abortMode === "load" ? (currentOptions?.signal ?? null) : null;
+        const onExternalAbort = () => controller.abort();
+        if (externalSignal) {
+            if (externalSignal.aborted) {
+                controller.abort();
+            } else if (typeof externalSignal.addEventListener === "function") {
+                externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+            }
+        }
+        imageElement.setAttribute("data-thumbnail-state", "loading");
+        imageElement.removeAttribute("data-thumbnail-error-code");
+
+        try {
+            const outcome = await fetchOutcome(currentOptions, controller.signal);
+            if (bindingDisposed || trimmed || isParentDisposed() || loadGeneration !== generation) {
+                if (outcome?.status === "ready") {
+                    outcome.release?.();
+                }
+                return;
+            }
+            if (!outcome || outcome.status === "disposed") {
+                return;
+            }
+            if (outcome.status === "unsupported") {
+                clearImage();
+                imageElement.setAttribute("data-thumbnail-state", "unsupported");
+                imageElement.setAttribute(
+                    "data-thumbnail-animated",
+                    outcome.unsupportedInfo?.animated ? "true" : "false"
+                );
+                currentOptions?.onUnsupported?.(outcome.unsupportedInfo);
+                return;
+            }
+
+            releaseActiveUrl();
+            activeRelease = outcome.release ?? null;
+            const meta = outcome.meta;
+            imageElement.setAttribute("data-thumbnail-state", "ready");
+            imageElement.setAttribute(
+                "data-thumbnail-animated",
+                meta.animated ? "true" : "false"
+            );
+            imageElement.setAttribute("data-thumbnail-provider", meta.providerId);
+            imageElement.src = outcome.url ?? meta.url;
+            currentOptions?.onLoaded?.({
+                animated: meta.animated,
+                cacheHit: meta.cacheHit,
+                contentType: meta.contentType,
+                etag: meta.etag,
+                height: meta.height,
+                providerId: meta.providerId,
+                sourceHeight: meta.sourceHeight,
+                sourceWidth: meta.sourceWidth,
+                url: outcome.url ?? meta.url,
+                width: meta.width,
+            });
+        } catch (error) {
+            if (
+                bindingDisposed ||
+                trimmed ||
+                isParentDisposed() ||
+                loadGeneration !== generation ||
+                controller.signal.aborted
+            ) {
+                return;
+            }
+            clearImage();
+            const code =
+                typeof (/** @type {{ code?: unknown }} */ (error)?.code) === "string"
+                    ? /** @type {{ code: string }} */ (error).code
+                    : "thumbnail_load_failed";
+            imageElement.setAttribute("data-thumbnail-state", "error");
+            imageElement.setAttribute("data-thumbnail-error-code", code);
+            currentOptions?.onError?.(error);
+        } finally {
+            if (externalSignal && typeof externalSignal.removeEventListener === "function") {
+                externalSignal.removeEventListener("abort", onExternalAbort);
+            }
+            if (inFlightController === controller) {
+                inFlightController = null;
+            }
+        }
+    };
+
+    const scheduleLoad = () => {
+        if (bindingDisposed || trimmed || isParentDisposed() || !currentOptions?.target) {
+            return;
+        }
+        const loadGeneration = ++generation;
+        disconnectObserver();
+        loadScheduled = true;
+
+        const useLazy = currentOptions?.lazy !== false;
+        const ObserverCtor = /** @type {typeof IntersectionObserver | undefined} */ (
+            globalObject?.IntersectionObserver
+        );
+        if (useLazy && typeof ObserverCtor === "function") {
+            const rootMargin =
+                typeof currentOptions?.rootMargin === "string" &&
+                currentOptions.rootMargin.trim().length > 0
+                    ? currentOptions.rootMargin.trim()
+                    : DEFAULT_INTERSECTION_ROOT_MARGIN;
+            unobserveElement = observeWithSharedIntersectionObserver(
+                ownerDocument ?? globalObject,
+                ObserverCtor,
+                rootMargin,
+                imageElement,
+                (isIntersecting) => {
+                    if (bindingDisposed || trimmed || isParentDisposed()) {
+                        return;
+                    }
+                    if (!evictOnLeaveViewport) {
+                        if (loadGeneration !== generation) {
+                            return;
+                        }
+                        if (isIntersecting) {
+                            disconnectObserver();
+                            void runLoad(loadGeneration);
+                        }
+                        return;
+                    }
+                    if (isIntersecting) {
+                        if (activeRelease === null && inFlightController === null) {
+                            const visibleGen = ++generation;
+                            void runLoad(visibleGen);
+                        }
+                    } else {
+                        generation += 1;
+                        abortInFlight();
+                        clearImage();
+                    }
+                }
+            );
+            return;
+        }
+        void runLoad(loadGeneration);
+    };
+
+    const attachBindingExternalSignal = () => {
+        if (abortMode !== "binding") {
+            return;
+        }
+        clearExternalSignal();
+        const extSignal = currentOptions?.signal ?? null;
+        if (!extSignal) {
+            return;
+        }
+        if (extSignal.aborted) {
+            binding.dispose();
+            return;
+        }
+        if (typeof extSignal.addEventListener === "function") {
+            const onAbort = () => binding.dispose();
+            extSignal.addEventListener("abort", onAbort, { once: true });
+            externalSignalCleanup = () => extSignal.removeEventListener("abort", onAbort);
+        }
+    };
+
+    const registryEntry = {
+        dispose() {
+            binding.dispose();
+        },
+        isRestorableOnVisibility() {
+            return !isParentDisposed() && isThumbnailElementVisibleForRestore(imageElement);
+        },
+        ownerDocument,
+        restoreIfTrimmed() {
+            if (bindingDisposed || isParentDisposed() || !trimmed) {
+                return;
+            }
+            trimmed = false;
+            if (loadScheduled) {
+                scheduleLoad();
+            }
+        },
+        trimMemory() {
+            if (bindingDisposed || trimmed) {
+                return;
+            }
+            trimmed = true;
+            generation += 1;
+            disconnectObserver();
+            abortInFlight();
+            clearImage();
+        },
+    };
+
+    const binding = {
+        dispose() {
+            if (bindingDisposed) {
+                return;
+            }
+            bindingDisposed = true;
+            generation += 1;
+            clearExternalSignal();
+            disconnectObserver();
+            abortInFlight();
+            clearImage();
+            onDisposeBinding?.(registryEntry);
+            unregisterBinding(registryEntry, ownerDocument);
+        },
+        reload(nextRequestOrOptions, nextOptions) {
+            if (bindingDisposed || isParentDisposed()) {
+                return;
+            }
+            if (nextRequestOrOptions && typeof nextRequestOrOptions === "object") {
+                currentOptions = {
+                    ...currentOptions,
+                    ...nextRequestOrOptions,
+                    ...(nextOptions && typeof nextOptions === "object" ? nextOptions : {}),
+                };
+            }
+            trimmed = false;
+            attachBindingExternalSignal();
+            if (!bindingDisposed) {
+                if (abortMode === "binding") {
+                    abortInFlight();
+                    releaseActiveUrl();
+                }
+                scheduleLoad();
+            }
+        },
+        restoreIfTrimmed() {
+            registryEntry.restoreIfTrimmed();
+        },
+        trimMemory() {
+            registryEntry.trimMemory();
+        },
+    };
+
+    onRegisterBinding?.(registryEntry);
+    registerBinding(registryEntry, ownerDocument);
+    attachBindingExternalSignal();
+    if (!bindingDisposed) {
+        scheduleLoad();
+    }
+    return binding;
+}
+
+/**
+ * Estimates the resident memory footprint in bytes of one resolved thumbnail entry.
+ * @param {any} result Resolved thumbnail handle.
+ * @returns {number}
+ */
+function estimateThumbnailResultBytes(result) {
+    if (typeof result?.byteLength === "number" && Number.isFinite(result.byteLength) && result.byteLength >= 0) {
+        return Math.max(MIN_ESTIMATED_ENTRY_BYTES, Math.floor(result.byteLength));
+    }
+    if (typeof result?.sizeBytes === "number" && Number.isFinite(result.sizeBytes) && result.sizeBytes >= 0) {
+        return Math.max(MIN_ESTIMATED_ENTRY_BYTES, Math.floor(result.sizeBytes));
+    }
+    const width = Number(result?.width);
+    const height = Number(result?.height);
+    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+        return Math.max(MIN_ESTIMATED_ENTRY_BYTES, Math.round(width * height * 4));
+    }
+    return DEFAULT_FALLBACK_ENTRY_BYTES;
+}
+
+/**
  * Normalizes an optional cache-bust token string or finite number within bounds.
  * @param {unknown} rawToken Candidate cache-bust token.
  * @returns {string | number | null}
@@ -1209,4 +1132,132 @@ function normalizeCacheBustToken(rawToken) {
         }
     }
     return null;
+}
+
+/**
+ * Registers `element` on the single shared `IntersectionObserver` for `(scopeKey, ObserverCtor, rootMargin)`
+ * and returns an idempotent unsubscribe callback that disconnects the observer when empty.
+ * @param {object} scopeKey Owner document or global scope object.
+ * @param {typeof IntersectionObserver} ObserverCtor IntersectionObserver constructor.
+ * @param {string} rootMargin Observer rootMargin string.
+ * @param {Element} element Observed target image element.
+ * @param {(isIntersecting: boolean) => void} callback Per-element intersection callback.
+ * @returns {() => void}
+ */
+function observeWithSharedIntersectionObserver(
+    scopeKey,
+    ObserverCtor,
+    rootMargin,
+    element,
+    callback
+) {
+    const scope = scopeKey && typeof scopeKey === "object" ? scopeKey : globalThis;
+    let byCtor = SHARED_OBSERVERS_BY_SCOPE.get(scope);
+    if (!byCtor) {
+        byCtor = new WeakMap();
+        SHARED_OBSERVERS_BY_SCOPE.set(scope, byCtor);
+    }
+    let byMargin = byCtor.get(ObserverCtor);
+    if (!byMargin) {
+        byMargin = new Map();
+        byCtor.set(ObserverCtor, byMargin);
+    }
+    let bucket = byMargin.get(rootMargin);
+    if (!bucket) {
+        const callbacks = new WeakMap();
+        /** @type {{ callbacks: WeakMap<Element, (isIntersecting: boolean) => void>, observedCount: number, observer: IntersectionObserver, singleCallback: ((isIntersecting: boolean) => void) | null, singleElement: Element | null }} */
+        const createdBucket = {
+            callbacks,
+            observedCount: 0,
+            observer: /** @type {any} */ (null),
+            singleCallback: null,
+            singleElement: null,
+        };
+        createdBucket.observer = new ObserverCtor(
+            (entries) => {
+                if (!Array.isArray(entries)) {
+                    return;
+                }
+                for (const entry of entries) {
+                    const target = entry?.target ?? null;
+                    if (target !== null) {
+                        const targetCallback = createdBucket.callbacks.get(target);
+                        if (typeof targetCallback === "function") {
+                            try {
+                                targetCallback(Boolean(entry.isIntersecting));
+                            } catch {
+                                // Isolate individual thumbnail observer callback failures.
+                            }
+                        }
+                    } else if (
+                        createdBucket.observedCount === 1 &&
+                        typeof createdBucket.singleCallback === "function"
+                    ) {
+                        try {
+                            createdBucket.singleCallback(Boolean(entry?.isIntersecting));
+                        } catch {
+                            // Isolate individual thumbnail observer callback failures.
+                        }
+                    }
+                }
+            },
+            { rootMargin }
+        );
+        bucket = createdBucket;
+        byMargin.set(rootMargin, bucket);
+    }
+
+    const activeBucket = bucket;
+    const hadPrevious = activeBucket.callbacks.has(element);
+    activeBucket.callbacks.set(element, callback);
+    if (!hadPrevious) {
+        activeBucket.observedCount += 1;
+        if (activeBucket.observedCount === 1) {
+            activeBucket.singleElement = element;
+            activeBucket.singleCallback = callback;
+        } else {
+            activeBucket.singleElement = null;
+            activeBucket.singleCallback = null;
+        }
+        try {
+            activeBucket.observer.observe(element);
+        } catch {
+            // Isolate minimal DOM observer errors.
+        }
+    } else if (activeBucket.singleElement === element) {
+        activeBucket.singleCallback = callback;
+    }
+
+    let unobserved = false;
+    return () => {
+        if (unobserved) {
+            return;
+        }
+        unobserved = true;
+        if (activeBucket.callbacks.get(element) === callback) {
+            activeBucket.callbacks.delete(element);
+        }
+        if (activeBucket.singleElement === element) {
+            activeBucket.singleElement = null;
+            activeBucket.singleCallback = null;
+        }
+        activeBucket.observedCount = Math.max(0, activeBucket.observedCount - 1);
+        try {
+            if (typeof activeBucket.observer.unobserve === "function") {
+                activeBucket.observer.unobserve(element);
+            }
+        } catch {
+            // Ignore unobserve failures in minimal DOMs.
+        }
+        if (activeBucket.observedCount === 0) {
+            if (byMargin.get(rootMargin) === activeBucket) {
+                byMargin.delete(rootMargin);
+            }
+            try {
+                activeBucket.observer.disconnect();
+            } catch {
+                // Ignore observer disconnect errors in minimal DOMs.
+            }
+        }
+    };
 }

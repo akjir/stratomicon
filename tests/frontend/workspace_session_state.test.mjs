@@ -1045,7 +1045,7 @@ test("missing/disabled active window plugin and canRestore=false fall back clean
 
     const transport = createMultiVaultWorkspaceTransport({
         extraPlugins: [extPluginDescriptor],
-        loggingEnabled: false,
+        loggingEnabled: true,
     });
 
     // Session 1: user opens ext-board window (closing app-base) and persists its state slice.
@@ -1109,6 +1109,7 @@ test("missing/disabled active window plugin and canRestore=false fall back clean
     );
 
     // Also verify app-log canRestore() === false falls back to default window when logging is disabled.
+    transport.setLoggingEnabled(false);
     transport.vaults.get("/tmp/vault-a").state.shell = createV2SingleWindowShellEntry({
         icon: "logs",
         pluginId: "app-log",

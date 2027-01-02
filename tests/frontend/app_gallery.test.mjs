@@ -3261,4 +3261,158 @@ test("app-gallery supports single and multi-select delete via toolbar, right-cli
     assert.equal(toolbarDeleteBtn.disabled, true);
 });
 
+test("app-gallery opens file_handling settings, mounts createToggle directly, caps primary CTAs, cleans remounts, clears filteredCache on trim, sanitizes warn logs, and emits trace spans", async (t) => {
+    const openedSettingsTargets = [];
+    const traceEvents = [];
+    const warnEvents = [];
+    const harness = createFakeGalleryShellHarness([
+        makeImageEntry("assets/one.png", 1024, 1000),
+        makeImageEntry("assets/two.png", 2048, 2000),
+    ]);
+    harness.context.ui = STRATOMICON_UI;
+    harness.context.shell.openSettings = (sectionId) => {
+        openedSettingsTargets.push(sectionId);
+    };
+    harness.context.log = {
+        debug: async () => ({ recorded: false }),
+        error: async () => ({ recorded: false }),
+        info: async () => ({ recorded: false }),
+        trace: async (event, fields = {}) => {
+            traceEvents.push({ event, fields });
+            return { recorded: true };
+        },
+        warn: async (event, fields = {}, message = null) => {
+            warnEvents.push({ event, fields, message });
+            return { recorded: true };
+        },
+    };
+    harness.context.files.batchUpdateVaultFileTags = async (paths, addTags) => ({
+        failed: [],
+        updated: paths.map((relativePath) => ({
+            relativePath,
+            sidecarPath: `${relativePath}.xmp`,
+            source: "sidecar",
+            tags: [...addTags],
+        })),
+    });
+
+    const activation = await activateAppGallery(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    // 1. Settings -> Gallery "Open Vault & storage" targets "vault_storage"
+    //    and mounts createToggle().root directly without hidden-label wrappers.
+    const settingsContainer = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
+    t.after(() => unmountSettings());
+    const openFileHandlingBtn = settingsContainer.querySelector(
+        '[data-action="open-file-handling-settings"]'
+    );
+    assert.equal(openFileHandlingBtn !== null, true);
+    openFileHandlingBtn.dispatchEvent({ type: "click" });
+    assert.deepEqual(openedSettingsTargets, ["vault_storage"]);
+
+    const toggleRows = settingsContainer.querySelectorAll(".skit-toggle-row");
+    assert.equal(toggleRows.length, 2, "both gallery toggles must mount createToggle().root directly");
+    for (const toggleRow of toggleRows) {
+        assert.equal(
+            toggleRow.closest(".skit-field") === null,
+            true,
+            "toggle root must not be wrapped inside a hidden-label createField wrapper"
+        );
+    }
+
+    // 2. Preference write failure logs sanitized error code, never raw error.message path/secret.
+    const originalSet = harness.context.settings.set;
+    harness.context.settings.set = async () => {
+        const failure = new Error("Failed writing /home/alice/secret/settings.json");
+        /** @type {any} */ (failure).code = "io_write_failed";
+        throw failure;
+    };
+    const showCardInfoSwitch = settingsContainer.querySelector("#settings-gallery-show-card-info");
+    showCardInfoSwitch.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    harness.context.settings.set = originalSet;
+    const prefWarn = warnEvents.find((entry) => entry.event === "gallery.preference_save_failed");
+    assert.equal(prefWarn !== undefined, true);
+    assert.equal(prefWarn.fields.code, "io_write_failed");
+    assert.equal(
+        JSON.stringify(prefWarn.fields).includes("/home/alice/secret"),
+        false,
+        "preference save warning must never log raw error.message"
+    );
+
+    // 3. Max-1-primary-CTA enforcement + remount overwrite cleanup + trace spans + trimPluginMemory.
+    const firstContainer = harness.doc.createElement("div");
+    const firstWinShell = harness.createWindowShell();
+    harness.getRegisteredWindowType().mount({
+        container: firstContainer,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-reused",
+        windowShell: firstWinShell.api,
+    });
+    await flushMicrotasks();
+    assert.equal(
+        traceEvents.some(
+            (entry) =>
+                entry.event === "gallery.refresh" &&
+                typeof entry.fields.duration_ms === "number" &&
+                entry.fields.item_count === 2
+        ),
+        true,
+        "refreshVaultImages must emit gallery.refresh trace span with duration_ms and item_count"
+    );
+
+    // Remounting same windowId cleans up the previous pane cleanly.
+    const secondContainer = harness.doc.createElement("div");
+    const secondWinShell = harness.createWindowShell();
+    const unmountSecond = harness.getRegisteredWindowType().mount({
+        container: secondContainer,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-reused",
+        windowShell: secondWinShell.api,
+    });
+    t.after(() => unmountSecond());
+    await flushMicrotasks();
+    assert.equal(
+        firstWinShell.meta.headerActions.length,
+        0,
+        "remounting same windowId must dispose previous pane and clear its header actions"
+    );
+
+    // Select both cards -> batch bar opens, max 1 primary CTA across entire surface.
+    const cardOne = secondContainer.querySelector('[data-relative-path="assets/one.png"]');
+    const cardTwo = secondContainer.querySelector('[data-relative-path="assets/two.png"]');
+    cardOne.click();
+    cardTwo.dispatchEvent({ ctrlKey: true, target: cardTwo, type: "click" });
+    const primaryButtons = secondContainer.querySelectorAll(".skit-btn-primary, .btn-primary");
+    assert.equal(primaryButtons.length, 1, "gallery surface must have at most 1 primary CTA");
+
+    // Batch tagging emits gallery.batch_tag trace span with duration_ms and item_count.
+    const detailsDrawer = secondWinShell.drawers.get("details").container;
+    const batchTagInput = detailsDrawer.querySelector('[data-action="batch-tag-input"]');
+    const batchAddBtn = detailsDrawer.querySelector('[data-action="batch-add-tags"]');
+    assert.equal(batchTagInput !== null && batchAddBtn !== null, true);
+    batchTagInput.value = "architecture";
+    batchAddBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        traceEvents.some(
+            (entry) =>
+                entry.event === "gallery.batch_tag" &&
+                typeof entry.fields.duration_ms === "number" &&
+                entry.fields.item_count === 2
+        ),
+        true,
+        "batch tagging must emit gallery.batch_tag trace span with duration_ms and item_count"
+    );
+
+    // trimPluginMemory runs cleanly without throwing.
+    trimPluginMemory();
+});
+
 

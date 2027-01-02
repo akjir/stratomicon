@@ -852,10 +852,10 @@ test("plugins card renders system_devices permissions and enforces manage <-> re
     );
 
     const readBox = container.querySelector(
-        'input[data-action="toggle-host-permission"][data-permission="system_devices:read"]'
+        '[data-action="toggle-host-permission"][data-permission="system_devices:read"]'
     );
     const manageBox = container.querySelector(
-        'input[data-action="toggle-host-permission"][data-permission="system_devices:manage"]'
+        '[data-action="toggle-host-permission"][data-permission="system_devices:manage"]'
     );
     assert.equal(readBox !== null, true, "system_devices:read checkbox must render");
     assert.equal(manageBox !== null, true, "system_devices:manage checkbox must render");

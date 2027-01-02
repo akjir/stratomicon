@@ -410,7 +410,7 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         .expect("stratomicon_plugin_info must execute inside wasmi sandbox");
     assert_eq!(info.abi_version, WASM_ABI_VERSION);
     assert_eq!(info.plugin_id, "app-pdf");
-    assert_eq!(info.version, "0.14.0");
+    assert_eq!(info.version, "0.15.0");
     assert_eq!(info.commands, vec!["inspect_pdf", "plan_pdf_transform"]);
 
     let minimal_pdf = concat!(
@@ -858,7 +858,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.54.0");
+    assert_eq!(app_docs.version, "0.55.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -941,7 +941,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-sync")
         .expect("bundled core app-sync plugin must be discovered");
     assert!(app_sync.required);
-    assert_eq!(app_sync.version, "0.10.0");
+    assert_eq!(app_sync.version, "0.11.0");
     assert_eq!(app_sync.global_write_domains, vec!["sync".to_owned()]);
     assert!(app_sync
         .global_read_domains
@@ -962,7 +962,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-media")
         .expect("bundled optional core app-media plugin must be discovered");
     assert_eq!(app_media.name, "Media");
-    assert_eq!(app_media.version, "0.44.0");
+    assert_eq!(app_media.version, "0.45.0");
     assert_eq!(app_media.origin, PluginOrigin::Core);
     assert!(!app_media.required, "app-media must be optional Core");
     assert!(!app_media.wasm_declared, "app-media must have zero WASM");
@@ -1040,7 +1040,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.20.0");
+    assert_eq!(app_gallery.version, "0.21.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-media".to_owned()]);
@@ -1074,7 +1074,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-screenshot")
         .expect("bundled optional core app-screenshot plugin must be discovered");
     assert_eq!(app_screenshot.name, "Screenshot");
-    assert_eq!(app_screenshot.version, "0.1.0");
+    assert_eq!(app_screenshot.version, "0.2.0");
     assert_eq!(app_screenshot.origin, PluginOrigin::Core);
     assert!(
         !app_screenshot.required,
@@ -1114,7 +1114,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-pdf")
         .expect("bundled optional core app-pdf plugin must be discovered");
     assert_eq!(app_pdf.name, "PDF viewer");
-    assert_eq!(app_pdf.version, "0.22.0");
+    assert_eq!(app_pdf.version, "0.23.0");
     assert_eq!(app_pdf.origin, PluginOrigin::Core);
     assert!(!app_pdf.required, "app-pdf must be optional Core");
     assert!(app_pdf.active);
@@ -1170,7 +1170,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-table")
         .expect("bundled optional core app-table plugin must be discovered");
     assert_eq!(app_table.name, "Tables");
-    assert_eq!(app_table.version, "0.7.0");
+    assert_eq!(app_table.version, "0.8.0");
     assert_eq!(app_table.origin, PluginOrigin::Core);
     assert!(!app_table.required, "app-table must be optional Core");
     assert!(app_table.active);
@@ -1208,7 +1208,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-infobox")
         .expect("bundled optional core app-infobox plugin must be discovered");
     assert_eq!(app_infobox.name, "Infobox");
-    assert_eq!(app_infobox.version, "0.1.0");
+    assert_eq!(app_infobox.version, "0.2.0");
     assert_eq!(app_infobox.origin, PluginOrigin::Core);
     assert!(!app_infobox.required, "app-infobox must be optional Core");
     assert!(app_infobox.active);
@@ -4013,7 +4013,7 @@ fn bundled_core_app_graph_plugin_loads_as_optional_multi_window_pure_ui() {
         .expect("bundled core app-graph plugin must be discovered");
 
     assert_eq!(app_graph.name, "Graph");
-    assert_eq!(app_graph.version, "0.18.0");
+    assert_eq!(app_graph.version, "0.19.0");
     assert_eq!(app_graph.origin, PluginOrigin::Core);
     assert!(
         !app_graph.required,

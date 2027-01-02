@@ -6,7 +6,12 @@
  * cancellation guards and scroll restoration for `app-base`.
  */
 
-import { logDocsDiagnostic } from "./app_docs_runtime.js";
+import {
+    SLOW_DOCS_OP_WARN_MS,
+    logDocsDiagnostic,
+    measureDurationMs,
+    nowPerformanceMs,
+} from "./app_docs_runtime.js";
 import {
     attachPaneToDocument,
     detachPaneFromDocument,
@@ -370,6 +375,7 @@ export async function loadActiveViewFromBackend(
         });
     }
     const docLoadSeq = doc.loadSeq;
+    const loadStartMs = nowPerformanceMs(runtime);
     const loadPromise = transport.getEntity(requestedEntityId);
     doc.inFlightLoadPromise = loadPromise;
     doc.inFlightLoadSeq = docLoadSeq;
@@ -382,6 +388,23 @@ export async function loadActiveViewFromBackend(
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return;
         }
+        const durationMs = measureDurationMs(runtime, loadStartMs);
+        logDocsDiagnostic(
+            runtime,
+            durationMs >= SLOW_DOCS_OP_WARN_MS ? "warn" : "trace",
+            "docs.pane_load",
+            null,
+            {
+                action: "load_entity",
+                blockCount: Array.isArray(detail.file?.entity?.blocks)
+                    ? detail.file.entity.blocks.length
+                    : 0,
+                duration_ms: durationMs,
+                entityId: requestedEntityId,
+                paneId: pane.paneId,
+                status: "ok",
+            }
+        );
         recordEntityRevision(state, detail);
         doc.transition({
             detail,
@@ -570,11 +593,26 @@ export async function loadVaultFileIntoActiveView(
             : null;
     const existingLoadSeq = existingLoadingDoc?.loadSeq ?? 0;
 
+    const loadStartMs = nowPerformanceMs(runtime);
     try {
         const opened = await runtime.transport.openVaultFile(relativePath);
         if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
             return;
         }
+        const durationMs = measureDurationMs(runtime, loadStartMs);
+        logDocsDiagnostic(
+            runtime,
+            durationMs >= SLOW_DOCS_OP_WARN_MS ? "warn" : "trace",
+            "docs.pane_load",
+            null,
+            {
+                action: "load_vault_file",
+                duration_ms: durationMs,
+                kind: opened.kind,
+                paneId: pane.paneId,
+                status: "ok",
+            }
+        );
         const loadCurrent = isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence);
         if (opened.kind === "nom_entity") {
             if (

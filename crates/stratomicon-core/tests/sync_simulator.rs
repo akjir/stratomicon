@@ -4162,17 +4162,19 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
             .expect("delete b_deleted.nom on B");
 
         // Exact with_core calls on vault-b before invoke_plugin_sync_hook for "a_board.tdf":
-        // 1: initial baseline + list_vault_files
-        // 2: should_ignore_path("a_board.tdf")
-        // 3: load_baseline_bytes("a_board.tdf")
-        // 4: now_utc() inside reconcile_bytes
-        // 5: sync_rules_for_path("a_board.tdf") inside reconcile_bytes
-        // 6: invoke_plugin_sync_hook -> flip to StaleVaultEpoch here!
+        // 1: Phase 0 pre-load (sync_store, retention_days, log_filter_gate)
+        // 2: Phase 0 list_local_vault_shared_remote_paths
+        // 3: Phase 0 inspect live .stratomicon/settings.nom
+        // 4: Phase 1 snapshot (exclusions, local_handles, retention_days)
+        // 5: should_ignore_path("a_board.tdf")
+        // 6: now_utc() inside reconcile_bytes
+        // 7: sync_rules_for_path("a_board.tdf") inside reconcile_bytes
+        // 8: invoke_plugin_sync_hook -> flip to StaleVaultEpoch here!
         let remote_b = simulator.remote().device_client("vault-b");
         let mut access = StaleEpochOnCallAccess {
             call_count: 0,
             core: simulator.device_mut("vault-b").expect("b").core_mut(),
-            fail_from_call: 6,
+            fail_from_call: 8,
         };
         let outcome = SyncEngine::new().sync_once_with_access(&mut access, &remote_b);
         assert!(

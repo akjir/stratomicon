@@ -5,16 +5,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
 use std::time::Duration;
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
-use rusqlite::types::Value as SqlValue;
+use rusqlite::types::{Type as SqlType, Value as SqlValue, ValueRef};
 use rusqlite::{
-    params, params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction,
+    params, params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction,
 };
 use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::{rewrite_relative_path_prefix, PathExclusionSet};
@@ -23,6 +24,7 @@ use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
 use crate::error::CoreError;
 use crate::fs_util::{is_symlink_or_reparse_point, open_regular_file_nofollow, FileStatSignature};
 use crate::index_health::IndexHealthStatus;
+use crate::logging::DeferredLogQueue;
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::query_engine::{QueryResult, VaultQuery};
 use crate::runtime::RelativeNomPath;
@@ -46,24 +48,25 @@ use super::graph::{
     query_link_graph, GraphQueryCaches, LinkGraph, LinkGraphRequest, VaultGraphTotals,
 };
 use super::query::{
-    attach_fields_to_summaries, build_count_entities_query, build_list_entities_query,
-    collect_rows, folder_prefix_bounds, map_backlink_row, map_entity_summary_row,
-    map_outgoing_link_row, query_count, query_directive_counts, validate_entity_filter,
+    attach_all_entity_fields_single_pass, attach_fields_to_summaries, build_count_entities_query,
+    build_list_entities_query, collect_rows, folder_prefix_bounds, map_backlink_row,
+    map_entity_summary_row, map_outgoing_link_row, query_count, query_directive_counts,
+    validate_entity_filter,
 };
 use super::query_engine_exec::execute_vault_query_on_connection;
 use super::schema::{
-    encode_offset_cursor, ensure_safe_internal_metadata_dir, lowercase_ascii_fast,
-    register_unicode_lower_function, resolve_pagination_offset, run_bounded_parallel,
-    wrap_sqlite_error, DiscoveredImageEntry, DiscoveredNomFile, EntityFilter, EntityPage,
-    EntityPathMetadata, InsertStatements, PreparedBlockFieldRow, PreparedBlockRow,
+    discover_vault_entries, encode_offset_cursor, ensure_safe_internal_metadata_dir,
+    lowercase_ascii_fast, register_unicode_lower_function, resolve_pagination_offset,
+    run_bounded_parallel, wrap_sqlite_error, DiscoveredImageEntry, DiscoveredNomFile, EntityFilter,
+    EntityPage, EntityPathMetadata, InsertStatements, PreparedBlockFieldRow, PreparedBlockRow,
     PreparedEntityRows, ReadSnapshotGuard, EXCLUSION_FINGERPRINT_META_KEY, INDEX_BATCH_SIZE,
     INDEX_CONNECTION_PRAGMAS_SQL, INDEX_READ_ONLY_PRAGMAS_SQL, INDEX_RESET_SQL,
-    INDEX_SCHEMA_VERSION, INDEX_SECONDARY_INDEXES_SQL, INDEX_TABLES_SQL, MAX_SEARCH_RESULTS,
-    MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
+    INDEX_SCHEMA_VERSION, INDEX_SECONDARY_INDEXES_SQL, INDEX_STAGING_BULK_PRAGMAS_SQL,
+    INDEX_TABLES_SQL, MAX_SEARCH_RESULTS, MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
 };
 use super::sync::{
     rebuild_connection_from_vault_directory, rebuild_staging_bulk_from_vault_directory,
-    sync_connection_from_vault_directory,
+    sync_connection_from_vault_directory, sync_connection_with_discovered,
 };
 
 /// Default `SQLite` busy wait timeout (milliseconds) restored after non-blocking WAL checkpoints.
@@ -72,6 +75,9 @@ const INDEX_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Minimum block count triggering incremental `blocks`/`block_fields` diff updates on in-place
 /// entity saves instead of full child-table delete-and-reinsert.
 const LARGE_ENTITY_BLOCK_DIFF_THRESHOLD: usize = 128;
+
+/// Maximum relative `.nom` paths bound per chunked `IN (?, ...)` metadata lookup.
+const PATH_METADATA_CHUNK_SIZE: usize = 200;
 
 /// Read-only `SQLite` WAL query connection strictly enforcing `SQLITE_OPEN_READ_ONLY` and
 /// `PRAGMA query_only = ON` so parallel reader threads can never mutate the disposable cache.
@@ -238,18 +244,23 @@ impl ReadOnlyVaultIndex {
         self.inner.list_entity_path_metadata()
     }
 
-    /// Lists lightweight `(relative_path, id, directive)` metadata for indexed `.nom` entities
-    /// nested under `folder_prefix` using the `UNIQUE(relative_path)` B-tree range index.
+    /// Lists lightweight `(relative_path, id, directive)` metadata strictly for `relative_paths`
+    /// using chunked `IN (?, ...)` lookups against the `UNIQUE(relative_path)` B-tree index.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
-    pub(crate) fn list_entity_path_metadata_in_folder(
+    pub(crate) fn list_entity_path_metadata_for_paths(
         &self,
-        folder_prefix: &str,
+        relative_paths: &[&str],
     ) -> Result<Vec<EntityPathMetadata>, CoreError> {
         self.inner
-            .list_entity_path_metadata_in_folder(folder_prefix)
+            .list_entity_path_metadata_for_paths(relative_paths)
+    }
+
+    /// Releases unused `SQLite` page cache allocations on this pooled read-only handle.
+    pub(crate) fn shrink_memory(&self) {
+        let _ = self.inner.connection.execute_batch("PRAGMA shrink_memory;");
     }
 
     /// Queries indexed hierarchical image tags for one vault-relative image path.
@@ -308,6 +319,8 @@ pub(super) struct FolderRelocationReconcileInput<'a> {
 pub struct VaultIndex {
     connection: Connection,
     graph_totals_cache: Mutex<Option<(i64, VaultGraphTotals)>>,
+    is_staging_bulk: bool,
+    staging_file_path: Option<PathBuf>,
     stats_cache: Mutex<Option<(i64, IndexStats)>>,
 }
 
@@ -318,6 +331,8 @@ impl VaultIndex {
         Self {
             connection,
             graph_totals_cache: Mutex::new(None),
+            is_staging_bulk: false,
+            staging_file_path: None,
             stats_cache: Mutex::new(None),
         }
     }
@@ -342,7 +357,8 @@ impl VaultIndex {
         Ok(Self::from_connection(connection))
     }
 
-    /// Opens a fresh staging `SQLite` database with tables, `FTS5`, and delete trigger only
+    /// Opens a fresh private staging `SQLite` database using ephemeral bulk-build pragmas
+    /// (`journal_mode = OFF`, `synchronous = OFF`, `locking_mode = EXCLUSIVE`) and tables only
     /// (deferring secondary index creation until after bulk row loading).
     ///
     /// # Errors
@@ -356,7 +372,7 @@ impl VaultIndex {
         let connection =
             Connection::open_with_flags(&resolved_path, flags).map_err(wrap_sqlite_error)?;
         connection
-            .execute_batch(INDEX_CONNECTION_PRAGMAS_SQL)
+            .execute_batch(INDEX_STAGING_BULK_PRAGMAS_SQL)
             .map_err(wrap_sqlite_error)?;
         register_unicode_lower_function(&connection)?;
         connection
@@ -365,7 +381,13 @@ impl VaultIndex {
         connection
             .pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)
             .map_err(wrap_sqlite_error)?;
-        Ok(Self::from_connection(connection))
+        Ok(Self {
+            connection,
+            graph_totals_cache: Mutex::new(None),
+            is_staging_bulk: true,
+            staging_file_path: Some(resolved_path),
+            stats_cache: Mutex::new(None),
+        })
     }
 
     /// Bulk-populates a fresh staging database from `vault_root` before creating secondary indexes.
@@ -378,16 +400,35 @@ impl VaultIndex {
         vault_root: &Path,
         registry: &CompiledRegistry,
         exclusions: &PathExclusionSet,
+        log_queue: Option<&DeferredLogQueue>,
     ) -> Result<IndexStats, CoreError> {
+        self.rebuild_staging_bulk_no_stats(vault_root, registry, exclusions, log_queue)?;
+        self.get_stats()
+    }
+
+    /// Bulk-populates a fresh staging database from `vault_root` without executing post-build
+    /// aggregate count queries (used when the caller will immediately open and snapshot the index).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when scanning, inserting, creating indexes, or analyzing fails.
+    pub(crate) fn rebuild_staging_bulk_no_stats(
+        &mut self,
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+        exclusions: &PathExclusionSet,
+        log_queue: Option<&DeferredLogQueue>,
+    ) -> Result<(), CoreError> {
         self.invalidate_caches();
         rebuild_staging_bulk_from_vault_directory(
             &mut self.connection,
             vault_root,
             registry,
             exclusions,
+            log_queue,
         )?;
         self.invalidate_caches();
-        self.get_stats()
+        Ok(())
     }
 
     /// Applies pre-validated `(entity_id, new_relative_path)` rewrites inside one atomic transaction.
@@ -832,18 +873,29 @@ impl VaultIndex {
         let summaries = query_all_entity_summaries(&self.connection)?;
         let mut entity_counts_by_directive: BTreeMap<String, usize> = BTreeMap::new();
         for summary in &summaries {
-            *entity_counts_by_directive
-                .entry(summary.directive.clone())
-                .or_insert(0) += 1;
+            if let Some(count) = entity_counts_by_directive.get_mut(summary.directive.as_str()) {
+                *count = count.saturating_add(1);
+            } else {
+                entity_counts_by_directive.insert(summary.directive.clone(), 1);
+            }
         }
-        let block_count = query_count(&self.connection, "SELECT COUNT(*) FROM blocks")?;
-        let link_count = query_count(&self.connection, "SELECT COUNT(*) FROM links")?;
-        let broken_link_count = query_count(
-            &self.connection,
-            "SELECT COUNT(*) FROM links l
-             LEFT JOIN entities e ON e.id = l.target_entity_id
-             WHERE e.id IS NULL",
-        )?;
+        let (block_count, link_count, broken_link_count) = if summaries.is_empty() {
+            (0, 0, 0)
+        } else {
+            let block_count = query_count(&self.connection, "SELECT COUNT(*) FROM blocks")?;
+            let link_count = query_count(&self.connection, "SELECT COUNT(*) FROM links")?;
+            let broken_link_count = if link_count == 0 {
+                0
+            } else {
+                query_count(
+                    &self.connection,
+                    "SELECT COUNT(*) FROM links l
+                     LEFT JOIN entities e ON e.id = l.target_entity_id
+                     WHERE e.id IS NULL",
+                )?
+            };
+            (block_count, link_count, broken_link_count)
+        };
         let stats = IndexStats {
             block_count,
             broken_link_count,
@@ -858,6 +910,7 @@ impl VaultIndex {
             }
         }
         snapshot.finish()?;
+        let _ = self.connection.execute_batch("PRAGMA shrink_memory;");
         Ok((summaries, stats))
     }
 
@@ -983,6 +1036,51 @@ impl VaultIndex {
             })
             .map_err(wrap_sqlite_error)?;
         collect_rows(rows)
+    }
+
+    /// Lists lightweight `(relative_path, id, directive)` metadata strictly for `relative_paths`
+    /// using chunked `IN (?, ...)` lookups against the `UNIQUE(relative_path)` B-tree index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    pub(crate) fn list_entity_path_metadata_for_paths(
+        &self,
+        relative_paths: &[&str],
+    ) -> Result<Vec<EntityPathMetadata>, CoreError> {
+        if relative_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut output = Vec::with_capacity(relative_paths.len());
+        let snapshot = ReadSnapshotGuard::begin(&self.connection)?;
+        for chunk in relative_paths.chunks(PATH_METADATA_CHUNK_SIZE) {
+            let mut sql = String::with_capacity(96 + chunk.len().saturating_mul(2));
+            sql.push_str(
+                "SELECT relative_path, id, directive FROM entities WHERE relative_path IN (",
+            );
+            for index in 0..chunk.len() {
+                if index > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut statement = self.connection.prepare(&sql).map_err(wrap_sqlite_error)?;
+            let rows = statement
+                .query_map(params_from_iter(chunk.iter().copied()), |row| {
+                    Ok(EntityPathMetadata {
+                        directive: row.get(2)?,
+                        id: row.get(1)?,
+                        relative_path: row.get(0)?,
+                    })
+                })
+                .map_err(wrap_sqlite_error)?;
+            for row_result in rows {
+                output.push(row_result.map_err(wrap_sqlite_error)?);
+            }
+        }
+        snapshot.finish()?;
+        Ok(output)
     }
 
     /// Lists lightweight `(relative_path, id, directive)` metadata for indexed `.nom` entities
@@ -1188,6 +1286,7 @@ impl VaultIndex {
         vault_root: &Path,
         registry: &CompiledRegistry,
         exclusions: &PathExclusionSet,
+        log_queue: Option<&DeferredLogQueue>,
     ) -> Result<IndexStats, CoreError> {
         self.invalidate_caches();
         rebuild_connection_from_vault_directory(
@@ -1195,6 +1294,7 @@ impl VaultIndex {
             vault_root,
             registry,
             exclusions,
+            log_queue,
         )?;
         self.invalidate_caches();
         self.get_stats()
@@ -1219,6 +1319,7 @@ impl VaultIndex {
             vault_root,
             registry,
             &PathExclusionSet::empty(),
+            None,
         )
     }
 
@@ -1233,10 +1334,95 @@ impl VaultIndex {
         vault_root: &Path,
         registry: &CompiledRegistry,
         exclusions: &PathExclusionSet,
+        log_queue: Option<&DeferredLogQueue>,
     ) -> Result<IndexStats, CoreError> {
-        let (stats, _) =
-            self.sync_from_vault_directory_reporting_changes(vault_root, registry, exclusions)?;
+        let (stats, _) = self.sync_from_vault_directory_reporting_changes(
+            vault_root, registry, exclusions, log_queue,
+        )?;
         Ok(stats)
+    }
+
+    /// Runs `PRAGMA quick_check(1)` concurrently with vault directory discovery, then incrementally
+    /// synchronizes `SQLite` without running post-sync aggregate count queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `SQLite` integrity fails, directory scanning fails, or
+    /// incremental synchronization fails.
+    pub(crate) fn check_integrity_and_sync_from_vault_directory_only(
+        &mut self,
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+        exclusions: &PathExclusionSet,
+        log_queue: Option<&DeferredLogQueue>,
+    ) -> Result<bool, CoreError> {
+        let (integrity_result, discovered_result) = thread::scope(|scope| {
+            let discover_handle =
+                scope.spawn(move || discover_vault_entries(vault_root, exclusions));
+            let integrity = self.check_integrity();
+            let discovered = match discover_handle.join() {
+                Ok(result) => result,
+                Err(_) => discover_vault_entries(vault_root, exclusions),
+            };
+            (integrity, discovered)
+        });
+        integrity_result?;
+        let discovered = discovered_result?;
+        let changed = match sync_connection_with_discovered(
+            &mut self.connection,
+            vault_root,
+            registry,
+            exclusions,
+            log_queue,
+            discovered,
+        ) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.invalidate_caches();
+                return Err(error);
+            }
+        };
+        if changed {
+            self.invalidate_caches();
+        }
+        Ok(changed)
+    }
+
+    /// Incrementally synchronizes the disposable `SQLite` cache against `vault_root` without
+    /// running post-sync aggregate count queries (returns `true` when any row changed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when directory scanning or `SQLite` synchronization fails.
+    pub(crate) fn sync_from_vault_directory_only(
+        &mut self,
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+        exclusions: &PathExclusionSet,
+        log_queue: Option<&DeferredLogQueue>,
+    ) -> Result<bool, CoreError> {
+        let changed = match sync_connection_from_vault_directory(
+            &mut self.connection,
+            vault_root,
+            registry,
+            exclusions,
+            log_queue,
+        ) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.invalidate_caches();
+                return Err(error);
+            }
+        };
+        if changed {
+            self.invalidate_caches();
+        }
+        Ok(changed)
+    }
+
+    /// Releases unused `SQLite` page cache allocations on this connection without checkpointing.
+    pub(crate) fn shrink_memory(&self) {
+        let _ = self.connection.execute_batch("PRAGMA shrink_memory;");
     }
 
     /// Incrementally synchronizes the disposable `SQLite` cache against `vault_root` honoring
@@ -1250,22 +1436,10 @@ impl VaultIndex {
         vault_root: &Path,
         registry: &CompiledRegistry,
         exclusions: &PathExclusionSet,
+        log_queue: Option<&DeferredLogQueue>,
     ) -> Result<(IndexStats, bool), CoreError> {
-        let changed = match sync_connection_from_vault_directory(
-            &mut self.connection,
-            vault_root,
-            registry,
-            exclusions,
-        ) {
-            Ok(changed) => changed,
-            Err(error) => {
-                self.invalidate_caches();
-                return Err(error);
-            }
-        };
-        if changed {
-            self.invalidate_caches();
-        }
+        let changed =
+            self.sync_from_vault_directory_only(vault_root, registry, exclusions, log_queue)?;
         Ok((self.get_stats()?, changed))
     }
 
@@ -1440,13 +1614,50 @@ impl VaultIndex {
         )
     }
 
-    /// Checkpoints WAL frames into the main database file and switches back to `DELETE` journal mode
-    /// before closing so the `.sqlite3` file can be atomically renamed onto the live index path.
+    /// Finalizes the database into `DELETE` journal mode before closing so the `.sqlite3` file
+    /// can be atomically renamed onto the live index path.
+    ///
+    /// For ephemeral staging bulk databases (`open_staging_bulk`), restores `locking_mode = NORMAL`,
+    /// `synchronous = NORMAL`, and `journal_mode = DELETE`, closes the connection, and `sync_all`s
+    /// the regular staging file. For live WAL databases, checkpoints WAL frames first.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::IndexFailure`] when checkpointing or closing WAL mode fails.
+    /// Returns [`CoreError::IndexFailure`] or [`CoreError::Io`] when finalizing or syncing fails.
     pub(crate) fn finalize_for_rename(self) -> Result<(), CoreError> {
+        if self.is_staging_bulk {
+            self.connection
+                .execute_batch("PRAGMA locking_mode = NORMAL; PRAGMA synchronous = NORMAL;")
+                .map_err(wrap_sqlite_error)?;
+            let journal_mode: String = self
+                .connection
+                .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+                .map_err(wrap_sqlite_error)?;
+            if !journal_mode.eq_ignore_ascii_case("delete") {
+                return Err(CoreError::IndexFailure(Box::new(IoError::other(
+                    "SQLite staging index failed to switch to DELETE journal mode before rename.",
+                ))));
+            }
+            // Trigger one lightweight read so SQLite releases the exclusive file lock before close.
+            let _: i64 = self
+                .connection
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(wrap_sqlite_error)?;
+            drop(self.connection);
+            if let Some(path) = self.staging_file_path {
+                let metadata = fs::symlink_metadata(&path)?;
+                if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                    return Err(CoreError::Io(IoError::new(
+                        ErrorKind::InvalidInput,
+                        "Staging SQLite index path must remain a regular non-symlink file.",
+                    )));
+                }
+                let file = OpenOptions::new().write(true).open(&path)?;
+                file.sync_all()?;
+            }
+            return Ok(());
+        }
+
         let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = self
             .connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -1580,59 +1791,87 @@ impl VaultIndex {
     }
 }
 
-/// Stored `block_fields` row loaded during large-entity incremental diff synchronization.
-struct ExistingBlockFieldRow {
-    arg_index: i64,
-    block_directive: String,
-    field_index: i64,
-    field_name: String,
-    token_kind: String,
-    value_bool: Option<i64>,
-    value_num: SqlValue,
-    value_plain: String,
-    value_raw: String,
-}
-
-/// Stored `blocks` row loaded during large-entity incremental diff synchronization.
-struct ExistingBlockRow {
-    block_id: String,
-    directive: String,
-    modified: Option<String>,
-    parent_path: Option<String>,
-    plain_text: String,
-    position: i64,
-}
-
-/// Returns true when stored `block_fields` rows for one block match `prepared_rows` identically.
-fn block_field_rows_match(
-    block_directive: &str,
-    existing: &[ExistingBlockFieldRow],
-    prepared_rows: &[PreparedBlockFieldRow],
-) -> bool {
-    if existing.len() != prepared_rows.len() {
-        return false;
-    }
-    existing.iter().zip(prepared_rows).all(|(stored, fresh)| {
-        stored.block_directive == block_directive
-            && stored.field_index == fresh.field_index
-            && stored.field_name == fresh.field_name
-            && stored.arg_index == fresh.argument_index
-            && stored.token_kind == fresh.token_kind
-            && stored.value_raw == fresh.value_raw
-            && stored.value_plain == fresh.value_plain
-            && sql_values_exact_eq(&stored.value_num, &fresh.value_num)
-            && stored.value_bool == fresh.value_bool
+/// Borrows a UTF-8 text column directly from a `SQLite` row without heap allocation.
+fn borrow_store_row_str<'a>(
+    row: &'a Row<'_>,
+    column_index: usize,
+) -> Result<&'a str, rusqlite::Error> {
+    row.get_ref(column_index)?.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column_index, SqlType::Text, Box::new(error))
     })
 }
 
-/// Returns true when an existing `blocks` row matches a freshly extracted [`PreparedBlockRow`].
-fn block_row_matches(existing: &ExistingBlockRow, fresh: &PreparedBlockRow) -> bool {
-    existing.parent_path == fresh.parent_path
-        && existing.block_id == fresh.block_id
-        && existing.directive == fresh.directive
-        && existing.position == fresh.position
-        && existing.modified == fresh.modified
-        && existing.plain_text == fresh.plain_text
+/// Compares a `SQLite` [`ValueRef`] against an expected `&str` without allocating.
+fn value_ref_eq_str(value: ValueRef<'_>, expected: &str) -> bool {
+    matches!(value, ValueRef::Text(bytes) if bytes == expected.as_bytes())
+}
+
+/// Compares a nullable `SQLite` [`ValueRef`] against an optional `&str` without allocating.
+fn value_ref_eq_opt_str(value: ValueRef<'_>, expected: Option<&str>) -> bool {
+    match (value, expected) {
+        (ValueRef::Null, None) => true,
+        (ValueRef::Text(bytes), Some(text)) => bytes == text.as_bytes(),
+        _ => false,
+    }
+}
+
+/// Compares a nullable `SQLite` [`ValueRef`] against an optional `i64`.
+const fn value_ref_eq_opt_i64(value: ValueRef<'_>, expected: Option<i64>) -> bool {
+    match (value, expected) {
+        (ValueRef::Null, None) => true,
+        (ValueRef::Integer(actual), Some(target)) => actual == target,
+        _ => false,
+    }
+}
+
+/// Compares a `SQLite` [`ValueRef`] against a [`SqlValue`] bit-identically without allocating.
+fn value_ref_exact_eq_sql_value(value: ValueRef<'_>, expected: &SqlValue) -> bool {
+    match (value, expected) {
+        (ValueRef::Null, SqlValue::Null) => true,
+        (ValueRef::Integer(left_int), SqlValue::Integer(right_int)) => left_int == *right_int,
+        (ValueRef::Real(left_real), SqlValue::Real(right_real)) => {
+            left_real.to_bits() == right_real.to_bits()
+        }
+        (ValueRef::Text(left_text), SqlValue::Text(right_text)) => {
+            left_text == right_text.as_bytes()
+        }
+        (ValueRef::Blob(left_blob), SqlValue::Blob(right_blob)) => {
+            left_blob == right_blob.as_slice()
+        }
+        _ => false,
+    }
+}
+
+/// Returns true when a streamed `blocks` row matches `fresh` without cloning any strings.
+fn streamed_block_row_matches(
+    row: &Row<'_>,
+    fresh: &PreparedBlockRow,
+) -> Result<bool, rusqlite::Error> {
+    Ok(
+        value_ref_eq_opt_str(row.get_ref(1)?, fresh.parent_path.as_deref())
+            && value_ref_eq_str(row.get_ref(2)?, &fresh.block_id)
+            && value_ref_eq_str(row.get_ref(3)?, &fresh.directive)
+            && matches!(row.get_ref(4)?, ValueRef::Integer(pos) if pos == fresh.position)
+            && value_ref_eq_opt_str(row.get_ref(5)?, fresh.modified.as_deref())
+            && value_ref_eq_str(row.get_ref(6)?, &fresh.plain_text),
+    )
+}
+
+/// Returns true when a streamed `block_fields` row matches `fresh` without cloning any strings.
+fn streamed_block_field_row_matches(
+    row: &Row<'_>,
+    block_directive: &str,
+    fresh: &PreparedBlockFieldRow,
+) -> Result<bool, rusqlite::Error> {
+    Ok(value_ref_eq_str(row.get_ref(1)?, block_directive)
+        && matches!(row.get_ref(2)?, ValueRef::Integer(idx) if idx == fresh.field_index)
+        && value_ref_eq_str(row.get_ref(3)?, &fresh.field_name)
+        && matches!(row.get_ref(4)?, ValueRef::Integer(idx) if idx == fresh.argument_index)
+        && value_ref_eq_str(row.get_ref(5)?, fresh.token_kind)
+        && value_ref_eq_str(row.get_ref(6)?, &fresh.value_raw)
+        && value_ref_eq_str(row.get_ref(7)?, fresh.value_plain_str())
+        && value_ref_exact_eq_sql_value(row.get_ref(8)?, &fresh.value_num)
+        && value_ref_eq_opt_i64(row.get_ref(9)?, fresh.value_bool))
 }
 
 /// Removes any distinct entity ID occupying `relative_path` or flagged as `replaced_entity_id`.
@@ -1664,29 +1903,23 @@ fn delete_conflicting_other_entities_in_tx(
     Ok(())
 }
 
-/// Compares two `SQLite` dynamic values bit-identically (avoiding floating-point NaN/sign drift).
-fn sql_values_exact_eq(left: &SqlValue, right: &SqlValue) -> bool {
-    match (left, right) {
-        (SqlValue::Null, SqlValue::Null) => true,
-        (SqlValue::Integer(left_int), SqlValue::Integer(right_int)) => left_int == right_int,
-        (SqlValue::Real(left_real), SqlValue::Real(right_real)) => {
-            left_real.to_bits() == right_real.to_bits()
-        }
-        (SqlValue::Text(left_text), SqlValue::Text(right_text)) => left_text == right_text,
-        (SqlValue::Blob(left_blob), SqlValue::Blob(right_blob)) => left_blob == right_blob,
-        _ => false,
-    }
-}
-
-/// Synchronizes `blocks` and `block_fields` for a large existing entity by diffing against stored
-/// PK/index rows so unchanged blocks incur zero secondary-index deletions or re-insertions.
+/// Synchronizes `blocks` and `block_fields` for a large existing entity by streaming stored
+/// `SQLite` rows directly against borrowed [`PreparedEntityRows`] without cloning existing rows,
+/// so unchanged blocks incur zero allocations and zero secondary-index writes.
 fn sync_blocks_and_fields_diff_in_tx(
     transaction: &Transaction<'_>,
     statements: &mut InsertStatements<'_>,
     prepared: &PreparedEntityRows,
 ) -> Result<(), CoreError> {
-    let mut existing_blocks: HashMap<String, ExistingBlockRow> =
-        HashMap::with_capacity(prepared.blocks.len());
+    let block_count = prepared.blocks.len();
+    let mut fresh_index_by_path: HashMap<&str, usize> = HashMap::with_capacity(block_count);
+    for (index, block) in prepared.blocks.iter().enumerate() {
+        fresh_index_by_path.insert(block.block_path.as_str(), index);
+    }
+
+    let mut block_exists = vec![false; block_count];
+    let mut block_matched = vec![false; block_count];
+    let mut stale_block_paths: Vec<String> = Vec::new();
     {
         let mut select_blocks = transaction
             .prepare(
@@ -1695,64 +1928,59 @@ fn sync_blocks_and_fields_diff_in_tx(
                  WHERE entity_id = ?1",
             )
             .map_err(wrap_sqlite_error)?;
-        let rows = select_blocks
-            .query_map(params![prepared.id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    ExistingBlockRow {
-                        parent_path: row.get(1)?,
-                        block_id: row.get(2)?,
-                        directive: row.get(3)?,
-                        position: row.get(4)?,
-                        modified: row.get(5)?,
-                        plain_text: row.get(6)?,
-                    },
-                ))
-            })
+        let mut rows = select_blocks
+            .query(params![prepared.id])
             .map_err(wrap_sqlite_error)?;
-        for row_result in rows {
-            let (block_path, existing) = row_result.map_err(wrap_sqlite_error)?;
-            existing_blocks.insert(block_path, existing);
-        }
-    }
-
-    {
-        let mut update_block = transaction
-            .prepare(
-                "UPDATE blocks
-                 SET parent_path = ?3, block_id = ?4, directive = ?5, position = ?6,
-                     modified = ?7, plain_text = ?8
-                 WHERE entity_id = ?1 AND block_path = ?2",
-            )
-            .map_err(wrap_sqlite_error)?;
-        for fresh in &prepared.blocks {
-            match existing_blocks.remove(&fresh.block_path) {
-                None => statements.insert_single_block(&prepared.id, fresh)?,
-                Some(stored) => {
-                    if !block_row_matches(&stored, fresh) {
-                        update_block
-                            .execute(params![
-                                prepared.id,
-                                fresh.block_path,
-                                fresh.parent_path,
-                                fresh.block_id,
-                                fresh.directive,
-                                fresh.position,
-                                fresh.modified,
-                                fresh.plain_text
-                            ])
-                            .map_err(wrap_sqlite_error)?;
-                    }
-                }
+        while let Some(row) = rows.next().map_err(wrap_sqlite_error)? {
+            let block_path = borrow_store_row_str(row, 0).map_err(wrap_sqlite_error)?;
+            if let Some(&index) = fresh_index_by_path.get(block_path) {
+                block_exists[index] = true;
+                block_matched[index] = streamed_block_row_matches(row, &prepared.blocks[index])
+                    .map_err(wrap_sqlite_error)?;
+            } else {
+                stale_block_paths.push(block_path.to_owned());
             }
         }
     }
 
-    if !existing_blocks.is_empty() {
+    let mut update_block_stmt = None;
+    for (index, fresh) in prepared.blocks.iter().enumerate() {
+        if !block_exists[index] {
+            statements.insert_single_block(&prepared.id, fresh)?;
+        } else if !block_matched[index] {
+            let stmt = match update_block_stmt.as_mut() {
+                Some(existing) => existing,
+                None => update_block_stmt.insert(
+                    transaction
+                        .prepare(
+                            "UPDATE blocks
+                             SET parent_path = ?3, block_id = ?4, directive = ?5, position = ?6,
+                                 modified = ?7, plain_text = ?8
+                             WHERE entity_id = ?1 AND block_path = ?2",
+                        )
+                        .map_err(wrap_sqlite_error)?,
+                ),
+            };
+            stmt.execute(params![
+                prepared.id,
+                fresh.block_path,
+                fresh.parent_path,
+                fresh.block_id,
+                fresh.directive,
+                fresh.position,
+                fresh.modified,
+                fresh.plain_text
+            ])
+            .map_err(wrap_sqlite_error)?;
+        }
+    }
+    drop(update_block_stmt);
+
+    if !stale_block_paths.is_empty() {
         let mut delete_block = transaction
             .prepare("DELETE FROM blocks WHERE entity_id = ?1 AND block_path = ?2")
             .map_err(wrap_sqlite_error)?;
-        for removed_path in existing_blocks.keys() {
+        for removed_path in &stale_block_paths {
             delete_block
                 .execute(params![prepared.id, removed_path])
                 .map_err(wrap_sqlite_error)?;
@@ -1774,51 +2002,10 @@ fn sync_blocks_and_fields_diff_in_tx(
         return Ok(());
     }
 
-    let mut existing_fields_by_path: HashMap<String, Vec<ExistingBlockFieldRow>> =
-        HashMap::with_capacity(prepared.blocks.len());
-    {
-        let mut select_fields = transaction
-            .prepare(
-                "SELECT block_path, block_directive, field_index, field_name, arg_index,
-                        token_kind, value_raw, value_plain, value_num, value_bool
-                 FROM block_fields
-                 WHERE entity_id = ?1
-                 ORDER BY block_path ASC, field_index ASC, arg_index ASC",
-            )
-            .map_err(wrap_sqlite_error)?;
-        let rows = select_fields
-            .query_map(params![prepared.id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    ExistingBlockFieldRow {
-                        block_directive: row.get(1)?,
-                        field_index: row.get(2)?,
-                        field_name: row.get(3)?,
-                        arg_index: row.get(4)?,
-                        token_kind: row.get(5)?,
-                        value_raw: row.get(6)?,
-                        value_plain: row.get(7)?,
-                        value_num: row.get(8)?,
-                        value_bool: row.get(9)?,
-                    },
-                ))
-            })
-            .map_err(wrap_sqlite_error)?;
-        for row_result in rows {
-            let (block_path, existing_field) = row_result.map_err(wrap_sqlite_error)?;
-            existing_fields_by_path
-                .entry(block_path)
-                .or_default()
-                .push(existing_field);
-        }
-    }
-
-    let mut delete_block_fields = transaction
-        .prepare("DELETE FROM block_fields WHERE entity_id = ?1 AND block_path = ?2")
-        .map_err(wrap_sqlite_error)?;
+    let mut field_ranges: Vec<(usize, usize)> = Vec::with_capacity(block_count);
     let mut field_cursor: usize = 0;
     let total_fields = prepared.block_fields.len();
-    for (block_index, block) in prepared.blocks.iter().enumerate() {
+    for block_index in 0..block_count {
         while field_cursor < total_fields
             && prepared.block_fields[field_cursor].block_index < block_index
         {
@@ -1830,21 +2017,78 @@ fn sync_blocks_and_fields_diff_in_tx(
         {
             field_cursor += 1;
         }
-        let fresh_slice = &prepared.block_fields[start..field_cursor];
-        let existing_for_block = existing_fields_by_path.remove(&block.block_path);
-        let unchanged = match existing_for_block.as_deref() {
-            Some(stored) => block_field_rows_match(&block.directive, stored, fresh_slice),
-            None => fresh_slice.is_empty(),
-        };
-        if unchanged {
+        field_ranges.push((start, field_cursor));
+    }
+
+    let mut field_seen_counts: Vec<usize> = vec![0; block_count];
+    let mut field_seen_in_db = vec![false; block_count];
+    let mut field_mismatch = vec![false; block_count];
+    let mut stale_field_paths: Vec<String> = Vec::new();
+    {
+        let mut select_fields = transaction
+            .prepare(
+                "SELECT block_path, block_directive, field_index, field_name, arg_index,
+                        token_kind, value_raw, value_plain, value_num, value_bool
+                 FROM block_fields
+                 WHERE entity_id = ?1
+                 ORDER BY block_path ASC, field_index ASC, arg_index ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let mut rows = select_fields
+            .query(params![prepared.id])
+            .map_err(wrap_sqlite_error)?;
+        while let Some(row) = rows.next().map_err(wrap_sqlite_error)? {
+            let block_path = borrow_store_row_str(row, 0).map_err(wrap_sqlite_error)?;
+            let Some(&index) = fresh_index_by_path.get(block_path) else {
+                if stale_field_paths.last().map(String::as_str) != Some(block_path) {
+                    stale_field_paths.push(block_path.to_owned());
+                }
+                continue;
+            };
+            field_seen_in_db[index] = true;
+            if field_mismatch[index] {
+                continue;
+            }
+            let (start, end) = field_ranges[index];
+            let offset = field_seen_counts[index];
+            if start.saturating_add(offset) >= end {
+                field_mismatch[index] = true;
+                continue;
+            }
+            let fresh_row = &prepared.block_fields[start + offset];
+            let matched =
+                streamed_block_field_row_matches(row, &prepared.blocks[index].directive, fresh_row)
+                    .map_err(wrap_sqlite_error)?;
+            if matched {
+                field_seen_counts[index] = offset.saturating_add(1);
+            } else {
+                field_mismatch[index] = true;
+            }
+        }
+    }
+
+    let mut delete_block_fields_stmt = None;
+    for (index, block) in prepared.blocks.iter().enumerate() {
+        let (start, end) = field_ranges[index];
+        let expected_len = end.saturating_sub(start);
+        if !field_mismatch[index] && field_seen_counts[index] == expected_len {
             continue;
         }
-        if existing_for_block.is_some() {
-            delete_block_fields
-                .execute(params![prepared.id, block.block_path])
+        if field_seen_in_db[index] {
+            let stmt = match delete_block_fields_stmt.as_mut() {
+                Some(existing) => existing,
+                None => delete_block_fields_stmt.insert(
+                    transaction
+                        .prepare(
+                            "DELETE FROM block_fields WHERE entity_id = ?1 AND block_path = ?2",
+                        )
+                        .map_err(wrap_sqlite_error)?,
+                ),
+            };
+            stmt.execute(params![prepared.id, block.block_path])
                 .map_err(wrap_sqlite_error)?;
         }
-        for row in fresh_slice {
+        for row in &prepared.block_fields[start..end] {
             statements.insert_single_block_field(
                 &prepared.id,
                 &block.block_path,
@@ -1854,9 +2098,16 @@ fn sync_blocks_and_fields_diff_in_tx(
         }
     }
 
-    for removed_path in existing_fields_by_path.keys() {
-        delete_block_fields
-            .execute(params![prepared.id, removed_path])
+    for removed_path in &stale_field_paths {
+        let stmt = match delete_block_fields_stmt.as_mut() {
+            Some(existing) => existing,
+            None => delete_block_fields_stmt.insert(
+                transaction
+                    .prepare("DELETE FROM block_fields WHERE entity_id = ?1 AND block_path = ?2")
+                    .map_err(wrap_sqlite_error)?,
+            ),
+        };
+        stmt.execute(params![prepared.id, removed_path])
             .map_err(wrap_sqlite_error)?;
     }
     Ok(())
@@ -2140,9 +2391,13 @@ fn prepare_safe_sqlite_open_path(
     Ok(resolved_path)
 }
 
-/// Fetches all indexed entities up to [`MAX_VAULT_FILES`] ordered deterministically and attaches
-/// their direct `entity_fields` inside the caller's active read snapshot.
+/// Fetches all indexed entities up to [`MAX_VAULT_FILES`] ordered deterministically into an
+/// exact-capacity vector and attaches their direct `entity_fields` in a single ordered scan inside
+/// the caller's active read snapshot.
 fn query_all_entity_summaries(connection: &Connection) -> Result<Vec<EntitySummary>, CoreError> {
+    let expected_count = query_count(connection, "SELECT COUNT(*) FROM entities")
+        .unwrap_or(0)
+        .min(MAX_VAULT_FILES);
     let limit_i64 = i64::try_from(MAX_VAULT_FILES).unwrap_or(250_000);
     let mut statement = connection
         .prepare(
@@ -2155,8 +2410,11 @@ fn query_all_entity_summaries(connection: &Connection) -> Result<Vec<EntitySumma
     let rows = statement
         .query_map(params![limit_i64], map_entity_summary_row)
         .map_err(wrap_sqlite_error)?;
-    let mut summaries = collect_rows(rows)?;
-    attach_fields_to_summaries(connection, &mut summaries)?;
+    let mut summaries = Vec::with_capacity(expected_count);
+    for row_result in rows {
+        summaries.push(row_result.map_err(wrap_sqlite_error)?);
+    }
+    attach_all_entity_fields_single_pass(connection, &mut summaries)?;
     Ok(summaries)
 }
 
@@ -3213,6 +3471,7 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
                 &vault_root,
                 &registry,
                 &PathExclusionSet::empty(),
+                None,
             )
             .expect("rebuild from disk");
         assert_parity(&index, &read_only, "after rebuild");
@@ -3516,5 +3775,114 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
         drop(index);
         let _ = fs::remove_dir_all(db_path.parent().expect("parent"));
         let _ = fs::remove_dir_all(fresh_db_path.parent().expect("fresh parent"));
+    }
+
+    #[test]
+    fn staging_bulk_uses_ephemeral_pragmas_and_finalizes_to_delete_mode_cleanly() {
+        let db_path = temp_index_path("staging-bulk-pragmas");
+        let staging = VaultIndex::open_staging_bulk(&db_path).expect("open staging bulk");
+
+        let journal_mode: String = staging
+            .connection_for_test()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("read journal_mode");
+        let locking_mode: String = staging
+            .connection_for_test()
+            .query_row("PRAGMA locking_mode", [], |row| row.get(0))
+            .expect("read locking_mode");
+        let synchronous: i64 = staging
+            .connection_for_test()
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("read synchronous");
+        let cache_size: i64 = staging
+            .connection_for_test()
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .expect("read cache_size");
+        assert!(journal_mode.eq_ignore_ascii_case("off"));
+        assert!(locking_mode.eq_ignore_ascii_case("exclusive"));
+        assert_eq!(synchronous, 0);
+        assert_eq!(cache_size, -4000);
+
+        staging
+            .finalize_for_rename()
+            .expect("staging finalize must switch back to DELETE and sync cleanly");
+
+        let reopened = VaultIndex::open(&db_path).expect("reopen finalized staging db");
+        reopened
+            .check_integrity()
+            .expect("finalized staging db must pass integrity check");
+        let writer_cache_size: i64 = reopened
+            .connection_for_test()
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .expect("read writer cache_size");
+        let expected_writer_cache = if cfg!(target_os = "android") {
+            -1500
+        } else {
+            -2000
+        };
+        assert_eq!(writer_cache_size, expected_writer_cache);
+
+        let ro = ReadOnlyVaultIndex::open(&db_path).expect("open read-only index");
+        let ro_cache_size: i64 = ro
+            .inner
+            .connection_for_test()
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .expect("read ro cache_size");
+        assert_eq!(ro_cache_size, -512);
+        ro.shrink_memory();
+
+        drop(ro);
+        drop(reopened);
+        let _ = fs::remove_dir_all(db_path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn list_entity_path_metadata_for_paths_and_single_pass_all_summaries_match() {
+        let db_path = temp_index_path("path-metadata-and-single-pass");
+        let mut index = VaultIndex::open(&db_path).expect("open index");
+        let registry = CompiledRegistry::empty();
+
+        for (id, rel, tag) in [
+            ("4pAtH00001", "notes/Alpha.nom", "alpha"),
+            ("4pAtH00002", "notes/Beta.nom", "beta"),
+            ("4pAtH00003", "other/Gamma.nom", "gamma"),
+        ] {
+            let source = format!(
+                "NOM 1.0.0\n\ndocument {id} 2026-12-30T10:00:00Z {{\n    tags \"{tag}\" \"shared\"\n}}\n"
+            );
+            let parsed = parse_nom_base_str(&source).expect("parse doc");
+            let path = RelativeNomPath::parse(rel).expect("parse rel");
+            index
+                .upsert_entity(
+                    &path,
+                    &parsed,
+                    &registry,
+                    FileStatSignature::default(),
+                    "sha256:meta",
+                )
+                .expect("upsert doc");
+        }
+
+        let subset = index
+            .list_entity_path_metadata_for_paths(&[
+                "notes/Alpha.nom",
+                "other/Gamma.nom",
+                "missing.nom",
+            ])
+            .expect("lookup subset metadata");
+        assert_eq!(subset.len(), 2);
+        assert!(subset.iter().any(|item| item.id == "4pAtH00001"));
+        assert!(subset.iter().any(|item| item.id == "4pAtH00003"));
+
+        let all = index.list_all_entities().expect("list all single pass");
+        assert_eq!(all.len(), 3);
+        for summary in &all {
+            assert_eq!(summary.fields.len(), 1);
+            assert_eq!(summary.fields[0].name, "tags");
+            assert_eq!(summary.fields[0].arguments.len(), 2);
+        }
+
+        drop(index);
+        let _ = fs::remove_dir_all(db_path.parent().expect("parent"));
     }
 }

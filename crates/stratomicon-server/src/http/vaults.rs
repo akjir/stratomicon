@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson, BoundedOptionalJson, EmptyJsonObject};
+use super::middleware::{BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request wrapper for `POST /api/vaults/create`.
 #[derive(Deserialize)]
@@ -88,7 +88,6 @@ async fn handle_close_vault(
     BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let status = run_blocking(move || state.close_vault()).await?;
-    middleware::log_debug("transport", "Handled POST /api/vault/close.");
     Ok(Json(status).into_response())
 }
 
@@ -105,7 +104,6 @@ async fn handle_create_vault(
         )
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/vaults/create.");
     Ok(Json(result).into_response())
 }
 
@@ -114,7 +112,6 @@ async fn handle_get_runtime_status(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let status = run_blocking(move || state.get_runtime_status()).await?;
-    middleware::log_debug("transport", "Handled GET /api/runtime/status.");
     Ok(Json(status).into_response())
 }
 
@@ -123,7 +120,6 @@ async fn handle_get_server_status(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let status = run_blocking(move || state.get_server_status()).await?;
-    middleware::log_debug("transport", "Handled GET /api/server/status.");
     Ok(Json(status).into_response())
 }
 
@@ -132,14 +128,12 @@ async fn handle_get_vault_snapshot(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let snapshot = run_blocking(move || Ok(state.core().get_vault_snapshot()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/vault/snapshot.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `GET /api/vaults`.
 async fn handle_list_vaults(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let registry = run_blocking(move || Ok(state.core().list_vaults()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/vaults.");
     Ok(Json(registry).into_response())
 }
 
@@ -150,7 +144,6 @@ async fn handle_move_vault(
 ) -> Result<Response, ServerError> {
     let result =
         run_blocking(move || state.move_vault(&payload.vault_id, &payload.new_parent_path)).await?;
-    middleware::log_debug("transport", "Handled POST /api/vaults/move.");
     Ok(Json(result).into_response())
 }
 
@@ -161,10 +154,15 @@ async fn handle_open_vault(
 ) -> Result<Response, ServerError> {
     let snapshot = run_blocking(move || {
         if payload.must_exist.unwrap_or(false) {
-            let explicit = payload.raw_path.as_deref().ok_or(ServerError::BadRequest {
-                code: "empty_vault_path",
-                message: "Vault path must not be empty.",
-            })?;
+            let explicit = payload
+                .raw_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(ServerError::BadRequest {
+                    code: "empty_vault_path",
+                    message: "Vault path must not be empty.",
+                })?;
             state.open_existing_vault(explicit)
         } else {
             state.open_vault(
@@ -174,7 +172,6 @@ async fn handle_open_vault(
         }
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/vault/open.");
     Ok(Json(snapshot).into_response())
 }
 
@@ -184,7 +181,6 @@ async fn handle_remove_vault(
     BoundedJson(payload): BoundedJson<VaultIdOnlyBody>,
 ) -> Result<Response, ServerError> {
     let registry = run_blocking(move || state.remove_vault_from_list(&payload.vault_id)).await?;
-    middleware::log_debug("transport", "Handled POST /api/vaults/remove.");
     Ok(Json(registry).into_response())
 }
 
@@ -195,7 +191,6 @@ async fn handle_rename_vault(
 ) -> Result<Response, ServerError> {
     let result =
         run_blocking(move || state.rename_vault(&payload.vault_id, &payload.new_name)).await?;
-    middleware::log_debug("transport", "Handled POST /api/vaults/rename.");
     Ok(Json(result).into_response())
 }
 
@@ -229,7 +224,6 @@ async fn handle_set_vault_path(
     BoundedJson(payload): BoundedJson<SetVaultPathBody>,
 ) -> Result<Response, ServerError> {
     let status = run_blocking(move || state.set_vault_path(&payload.raw_path)).await?;
-    middleware::log_debug("transport", "Handled POST /api/runtime/vault-path.");
     Ok(Json(status).into_response())
 }
 
@@ -239,6 +233,5 @@ async fn handle_trim_memory(
     BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let report = run_blocking(move || Ok(state.core().trim_memory()?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/runtime/trim-memory.");
     Ok(Json(report).into_response())
 }

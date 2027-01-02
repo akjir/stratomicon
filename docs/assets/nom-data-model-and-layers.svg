@@ -138,11 +138,11 @@
   <!-- Derived Disposable Cache -->
   <rect x="630" y="430" width="542" height="146" rx="8" class="layer-card-3" />
   <text x="646" y="456" class="title-sm">3. Disposable Index Cache (SQLite v9 WAL + FTS5)</text>
-  <text x="646" y="474" class="mono-green">&lt;app_local_data_dir&gt;/vaults/&lt;vault_id&gt;/index.sqlite3</text>
+  <text x="646" y="474" class="mono-green">&lt;LOCAL_APP_DATA&gt;/vaults/&lt;vault_id&gt;/db/index.sqlite3</text>
   <line x1="646" y1="484" x2="1156" y2="484" stroke="#2c5345" />
   <text x="646" y="504" class="label-muted">• 9 rule-blind tables: entities, entity/block fields, blocks, links, diagnostics, FTS5, XMP media tags.</text>
   <text x="646" y="522" class="label-muted">• Powers instant search, backlinks, outgoing links, and schema-aware VaultQuery + Declarative Views.</text>
-  <text x="646" y="540" class="label-muted">• Rebuilds via bounded rayon chunks honoring core.excluded_paths (exclusion_fingerprint).</text>
+  <text x="646" y="540" class="label-muted">• Ephemeral staging bulk rebuilds (rayon), streaming block diff &amp; PRAGMA shrink_memory.</text>
   <text x="646" y="560" class="mono-green">Delete index.sqlite3 anytime -&gt; rebuilds 100% identically with zero data loss.</text>
 
   <!-- ================= BOTTOM STRIP: PATH-INDEPENDENT INTERLINKS ================= -->

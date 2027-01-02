@@ -583,27 +583,73 @@ function buildToggleControl(documentObject, ui, signal, descriptor) {
         handle.button.id = descriptor.id;
         return handle;
     }
+    let checked = false;
     const root = documentObject.createElement("div");
-    root.className = "settings-row";
-    const checkbox = documentObject.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.id = descriptor.id;
-    checkbox.setAttribute("aria-label", descriptor.label);
-    checkbox.addEventListener("change", () => descriptor.onChange(checkbox.checked), { signal });
-    root.appendChild(checkbox);
-    return /** @type {UiToggleHandle} */ (
-        /** @type {unknown} */ ({
-            button: checkbox,
-            isChecked: () => checkbox.checked,
-            root,
-            setChecked(next) {
-                checkbox.checked = Boolean(next);
-            },
-            setDisabled(next) {
-                checkbox.disabled = Boolean(next);
-            },
-        })
+    root.className = "skit-toggle-row settings-row";
+    const info = documentObject.createElement("div");
+    info.className = "skit-toggle-info";
+    const labelSpan = documentObject.createElement("span");
+    labelSpan.className = "skit-toggle-label";
+    labelSpan.textContent = descriptor.label;
+    info.appendChild(labelSpan);
+    if (typeof descriptor.description === "string" && descriptor.description.length > 0) {
+        const desc = documentObject.createElement("span");
+        desc.className = "skit-toggle-description";
+        desc.textContent = descriptor.description;
+        info.appendChild(desc);
+    }
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.id = descriptor.id;
+    button.className = "skit-toggle";
+    button.setAttribute("role", "switch");
+    button.setAttribute("aria-label", descriptor.label);
+    button.setAttribute("aria-checked", "false");
+    const thumb = documentObject.createElement("span");
+    thumb.className = "skit-toggle-thumb";
+    button.appendChild(thumb);
+    const setChecked = (next) => {
+        checked = Boolean(next);
+        button.setAttribute("aria-checked", String(checked));
+    };
+    Object.defineProperty(button, "checked", {
+        configurable: true,
+        get: () => checked,
+        set: (next) => {
+            setChecked(next);
+        },
+    });
+    button.addEventListener(
+        "click",
+        () => {
+            if (button.disabled) {
+                return;
+            }
+            setChecked(!checked);
+            descriptor.onChange(checked);
+        },
+        { signal }
     );
+    button.addEventListener(
+        "change",
+        () => {
+            if (button.disabled) {
+                return;
+            }
+            descriptor.onChange(checked);
+        },
+        { signal }
+    );
+    root.append(info, button);
+    return {
+        button,
+        isChecked: () => checked,
+        root,
+        setChecked,
+        setDisabled(next) {
+            button.disabled = Boolean(next);
+        },
+    };
 }
 
 /**

@@ -19,6 +19,7 @@ use stratomicon_ruleset::{validate, CompiledRegistry};
 
 use crate::error::CoreError;
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus};
+use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
 use crate::mutation::{
     assemble_entity_detail_degraded, collect_ruleset_authoring_errors,
     has_live_duplicate_nom_on_disk,
@@ -29,22 +30,24 @@ use crate::nom::{
 };
 use crate::query_engine::{QueryResult, VaultQuery};
 use crate::revision::Revision;
-use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
+use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::file_tags::{
     inspect_vault_image_tags_on_disk, VaultFileTagDetail, VaultFileTagFilter, VaultFileTagsListing,
 };
 use crate::storage::files::{
     extract_file_name, FileStore, OpenedVaultFile, VaultFileEntry, VaultFileFilter, VaultFilePage,
-    DEFAULT_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_FILES_PAGE_LIMIT,
 };
 use crate::storage::index::{
-    encode_offset_cursor, resolve_pagination_offset, EntityFilter, EntityPage, IndexReadPool,
-    LinkGraph, LinkGraphRequest, ReadOnlyVaultIndex, VaultReadCheckout,
+    EntityFilter, EntityPage, IndexReadPool, LinkGraph, LinkGraphRequest, ReadOnlyVaultIndex,
+    VaultReadCheckout,
 };
 use crate::storage::vault::VaultSnapshot;
 
 use super::document::ResolvedVaultFileHandle;
-use super::query::{attach_entity_metadata_to_files, attach_sorted_entity_path_metadata_to_files};
+use super::query::{
+    attach_entity_metadata_to_files, attach_sorted_entity_path_metadata_to_files,
+    paginate_vault_files_page, validate_vault_file_page_query,
+};
 
 /// Shared lock-free-on-I/O handle enabling parallel vault reads alongside the single-writer
 /// [`crate::CoreApi`].
@@ -282,9 +285,11 @@ impl CoreReadHandle {
         vault_epoch: u64,
         files: Arc<FileStore>,
         read_pool: Arc<IndexReadPool>,
+        log_queue: Option<DeferredLogQueue>,
     ) {
         let snapshot = Arc::new(VaultReadSnapshot {
             files,
+            log_queue,
             read_pool,
             vault_epoch,
         });
@@ -410,6 +415,10 @@ impl CoreReadSession {
     /// are invalid, the center entity does not exist, or the `SQLite` query fails.
     pub fn get_link_graph(&self, request: &LinkGraphRequest) -> Result<LinkGraph, CoreError> {
         let snapshot = self.active_vault_snapshot()?;
+        let trace_span = snapshot
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         let (connection, wait) = snapshot.read_pool.acquire()?;
         self.record_wait(wait);
         let health_status = connection.health_status();
@@ -419,7 +428,26 @@ impl CoreReadSession {
         ) {
             return Err(CoreError::IndexDegraded);
         }
-        connection.index()?.get_link_graph(request, health_status)
+        let graph = connection.index()?.get_link_graph(request, health_status)?;
+        if let (Some(queue), Some(span)) = (snapshot.log_queue.as_ref(), trace_span) {
+            let node_count = graph.nodes.len();
+            let edge_count = graph.edges.len();
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "read.link_graph",
+                    None,
+                    |fields| {
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("edges".to_owned(), edge_count.to_string());
+                        fields.insert("nodes".to_owned(), node_count.to_string());
+                    },
+                );
+            });
+        }
+        Ok(graph)
     }
 
     /// Builds a complete untruncated [`VaultSnapshot`] over a WAL read-only connection without
@@ -432,6 +460,10 @@ impl CoreReadSession {
     /// index queries or vault traversal fail.
     pub fn get_vault_snapshot(&self) -> Result<VaultSnapshot, CoreError> {
         let snapshot = self.active_vault_snapshot()?;
+        let trace_span = snapshot
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         let (checkout, wait) = snapshot.read_pool.acquire_for_vault_snapshot()?;
         self.record_wait(wait);
         let (entities, mut stats, index_health, mut files, folders) = match checkout {
@@ -463,6 +495,24 @@ impl CoreReadSession {
         };
         stats.index_status = index_health.status;
         attach_entity_metadata_to_files(&mut files, &entities);
+        if let (Some(queue), Some(span)) = (snapshot.log_queue.as_ref(), trace_span) {
+            let entity_count = entities.len();
+            let file_count = files.len();
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "read.vault_snapshot",
+                    None,
+                    |fields| {
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("entities".to_owned(), entity_count.to_string());
+                        fields.insert("files".to_owned(), file_count.to_string());
+                    },
+                );
+            });
+        }
         Ok(VaultSnapshot {
             entities,
             files,
@@ -494,9 +544,32 @@ impl CoreReadSession {
     /// or the `SQLite` query fails.
     pub fn list_entities_page(&self, filter: &EntityFilter) -> Result<EntityPage, CoreError> {
         let snapshot = self.active_vault_snapshot()?;
+        let trace_span = snapshot
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         let (connection, wait) = snapshot.read_pool.acquire()?;
         self.record_wait(wait);
-        connection.index()?.list_entities_page(filter)
+        let page = connection.index()?.list_entities_page(filter)?;
+        if let (Some(queue), Some(span)) = (snapshot.log_queue.as_ref(), trace_span) {
+            let item_count = page.items.len();
+            let total_count = page.total_count;
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "read.list_entities_page",
+                    None,
+                    |fields| {
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("items".to_owned(), item_count.to_string());
+                        fields.insert("total_count".to_owned(), total_count.to_string());
+                    },
+                );
+            });
+        }
+        Ok(page)
     }
 
     /// Lists all non-hidden relative folder paths currently present in the open vault.
@@ -549,7 +622,8 @@ impl CoreReadSession {
         Ok(files)
     }
 
-    /// Lists a paginated, optionally folder-scoped slice of non-hidden regular vault files.
+    /// Lists a paginated, optionally folder-scoped slice of non-hidden regular vault files,
+    /// discovering disk entries first and querying `SQLite` only for `.nom` files on the page.
     ///
     /// # Errors
     ///
@@ -559,80 +633,48 @@ impl CoreReadSession {
         filter: &VaultFileFilter,
     ) -> Result<VaultFilePage, CoreError> {
         let snapshot = self.active_vault_snapshot()?;
-        let effective_limit = filter
-            .limit
-            .unwrap_or(DEFAULT_VAULT_FILES_PAGE_LIMIT)
-            .clamp(1, MAX_VAULT_FILES_PAGE_LIMIT);
-        let effective_offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
-        let recursive = filter.recursive.unwrap_or(true);
-        let validated_prefix = match filter
-            .folder_prefix
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+        let trace_span = snapshot
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
+        let query = validate_vault_file_page_query(&snapshot.files, filter)?;
+        let page = paginate_vault_files_page(&snapshot.files, &query, |nom_paths| match snapshot
+            .read_pool
+            .acquire()
         {
-            Some(raw_prefix) => {
-                let parsed = RelativeFolderPath::parse(raw_prefix)?;
-                snapshot.files.ensure_dir_not_excluded(parsed.as_str())?;
-                Some(parsed)
-            }
-            None => None,
-        };
-
-        let metadata = match snapshot.read_pool.acquire() {
             Ok((connection, wait)) => {
                 self.record_wait(wait);
                 let index = connection.index()?;
-                let query_result = match validated_prefix.as_ref() {
-                    Some(prefix) => index.list_entity_path_metadata_in_folder(prefix.as_str()),
-                    None => index.list_entity_path_metadata(),
-                };
-                match query_result {
-                    Ok(entries) => entries,
-                    Err(CoreError::IndexDegraded) => Vec::new(),
-                    Err(error) => return Err(error),
+                match index.list_entity_path_metadata_for_paths(nom_paths) {
+                    Ok(entries) => Ok(entries),
+                    Err(CoreError::IndexDegraded) => Ok(Vec::new()),
+                    Err(error) => Err(error),
                 }
             }
-            Err(CoreError::IndexDegraded) => Vec::new(),
-            Err(error) => return Err(error),
-        };
-
-        let empty_meta = HashMap::new();
-        let mut all_entries = snapshot.files.discover_files_scoped(
-            validated_prefix.as_ref().map(RelativeFolderPath::as_str),
-            recursive,
-            &empty_meta,
-        )?;
-        let total_count = all_entries.len();
-        if effective_offset >= total_count {
-            return Ok(VaultFilePage {
-                has_more: false,
-                items: Vec::new(),
-                limit: effective_limit,
-                next_cursor: None,
-                next_offset: None,
-                offset: effective_offset,
-                total_count,
+            Err(CoreError::IndexDegraded) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        })?;
+        if let (Some(queue), Some(span)) = (snapshot.log_queue.as_ref(), trace_span) {
+            let item_count = page.items.len();
+            let total_count = page.total_count;
+            let recursive = query.recursive;
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "read.list_vault_files_page",
+                    None,
+                    |fields| {
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("items".to_owned(), item_count.to_string());
+                        fields.insert("recursive".to_owned(), recursive.to_string());
+                        fields.insert("total_count".to_owned(), total_count.to_string());
+                    },
+                );
             });
         }
-        let end_offset = effective_offset
-            .saturating_add(effective_limit)
-            .min(total_count);
-        let mut items: Vec<VaultFileEntry> =
-            all_entries.drain(effective_offset..end_offset).collect();
-        attach_sorted_entity_path_metadata_to_files(&mut items, metadata);
-        let has_more = end_offset < total_count;
-        let next_offset = has_more.then_some(end_offset);
-        let next_cursor = next_offset.map(encode_offset_cursor);
-        Ok(VaultFilePage {
-            has_more,
-            items,
-            limit: effective_limit,
-            next_cursor,
-            next_offset,
-            offset: effective_offset,
-            total_count,
-        })
+        Ok(page)
     }
 
     /// Reads hierarchical XMP tags for one vault image over a WAL read-only connection, falling
@@ -783,6 +825,10 @@ impl CoreReadSession {
     /// is invalid or exceeds limits, or the `SQLite` query fails.
     pub fn query_vault(&self, query: &VaultQuery) -> Result<QueryResult, CoreError> {
         let snapshot = self.active_vault_snapshot()?;
+        let trace_span = snapshot
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         let rulesets = self.ruleset_registry();
         let (connection, wait) = snapshot.read_pool.acquire()?;
         self.record_wait(wait);
@@ -793,9 +839,28 @@ impl CoreReadSession {
         ) {
             return Err(CoreError::IndexDegraded);
         }
-        connection
+        let result = connection
             .index()?
-            .execute_vault_query(query, &rulesets, health_status)
+            .execute_vault_query(query, &rulesets, health_status)?;
+        if let (Some(queue), Some(span)) = (snapshot.log_queue.as_ref(), trace_span) {
+            let item_count = result.items.len();
+            let total_count = result.total_count;
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "read.query_vault",
+                    None,
+                    |fields| {
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("items".to_owned(), item_count.to_string());
+                        fields.insert("total_count".to_owned(), total_count.to_string());
+                    },
+                );
+            });
+        }
+        Ok(result)
     }
 
     /// Resolves and verifies a self-contained handle to an existing regular vault file for off-lock I/O.
@@ -930,6 +995,7 @@ struct CoreReadState {
 /// Immutable per-open-vault read snapshot cloned by parallel readers without acquiring `CoreApi`.
 struct VaultReadSnapshot {
     files: Arc<FileStore>,
+    log_queue: Option<DeferredLogQueue>,
     read_pool: Arc<IndexReadPool>,
     vault_epoch: u64,
 }

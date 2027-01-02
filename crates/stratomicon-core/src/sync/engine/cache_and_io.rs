@@ -6,30 +6,34 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
+use std::sync::Arc;
 
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use stratomicon_library::NomUtcTimestamp;
 use stratomicon_plugin::has_nom_extension;
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
+use crate::fs_util::run_bounded_parallel;
 use crate::logging::LogLevel;
 use crate::revision::Revision;
 use crate::runtime::RelativeNomPath;
 use crate::services::ResolvedVaultFileHandle;
 use crate::sync::conflict::{ConflictKind, SyncConflictBuilder, SyncConflictReport};
 use crate::sync::error::SyncError;
-use crate::sync::remote::RemoteEtag;
+use crate::sync::remote::{PutCondition, RemoteError, RemoteEtag};
 use crate::sync::resolution::format_bounded_conflict_copy_path;
 use crate::sync::store::{
     extract_nom_baseline_metadata, PersistentBaselineEntry, PersistentBaselineState,
-    MAX_STORED_SYNC_CONFLICTS,
+    SyncLocalStore, MAX_STORED_SYNC_CONFLICTS,
 };
 
 use super::types::{
     extract_nom_identity, extract_normalized_extension, is_case_only_same_file_move_alias,
     parse_and_validate_remote_nom, parse_nom_bytes_opt, CachedRemoteObject, LazyLocalRead,
-    LocalTrackedMeta, SyncCoreAccess, SyncCycleRunner, SyncCycleSummary, MAX_REMOTE_CACHE_BYTES,
-    MAX_REMOTE_CACHE_ENTRIES, MAX_SWAP_STAGING_ATTEMPTS, SYNC_ENGINE_HANDLER_ID,
+    LocalTrackedMeta, NomBaselineMeta, SyncCoreAccess, SyncCycleRunner, SyncCycleSummary,
+    MAX_REMOTE_CACHE_BYTES, MAX_REMOTE_CACHE_ENTRIES, MAX_SWAP_STAGING_ATTEMPTS,
+    SYNC_ENGINE_HANDLER_ID,
 };
 
 impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
@@ -127,25 +131,35 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         }
     }
 
-    /// Downloads and caches `path` from remote at most once unless `force_refresh` is set.
+    /// Downloads `path` from remote, returning an [`Arc<CachedRemoteObject>`] without cloning
+    /// payloads, caching entries only when their byte length fits within [`MAX_REMOTE_CACHE_BYTES`].
     pub(super) fn fetch_remote(
         &mut self,
         path: &str,
         force_refresh: bool,
-    ) -> Result<Option<&CachedRemoteObject>, SyncError> {
-        if force_refresh || !self.remote_cache.contains_key(path) {
-            let Some(object) = self.remote.get_object(path)? else {
-                self.remove_remote_cache_entry(path);
-                return Ok(None);
-            };
-            let parsed_nom = parse_and_validate_remote_nom(path, &object.bytes);
-            self.insert_remote_cache_entry(
-                path.to_owned(),
-                CachedRemoteObject { object, parsed_nom },
-            );
-            self.trim_remote_cache_if_needed(Some(path));
+    ) -> Result<Option<Arc<CachedRemoteObject>>, SyncError> {
+        if !force_refresh {
+            if let Some(existing) = self.remote_cache.get(path) {
+                return Ok(Some(Arc::clone(existing)));
+            }
         }
-        Ok(self.remote_cache.get(path))
+        let Some(object) = self.remote.get_object(path)? else {
+            self.remove_remote_cache_entry(path);
+            return Ok(None);
+        };
+        let payload_len = object.bytes.len();
+        self.bytes_downloaded = self
+            .bytes_downloaded
+            .saturating_add(u64::try_from(payload_len).unwrap_or(u64::MAX));
+        let parsed_nom = parse_and_validate_remote_nom(path, &object.bytes);
+        let cached = Arc::new(CachedRemoteObject { object, parsed_nom });
+        if payload_len <= MAX_REMOTE_CACHE_BYTES {
+            self.insert_remote_cache_entry(path.to_owned(), Arc::clone(&cached));
+            self.trim_remote_cache_if_needed(Some(path));
+        } else {
+            self.remove_remote_cache_entry(path);
+        }
+        Ok(Some(cached))
     }
 
     /// Searches probed and unprobed remote `.nom` paths for a moved file carrying `entity_id` at
@@ -211,7 +225,11 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
     }
 
     /// Inserts `cached` for `path`, updating tracked cached byte usage accurately.
-    pub(super) fn insert_remote_cache_entry(&mut self, path: String, cached: CachedRemoteObject) {
+    pub(super) fn insert_remote_cache_entry(
+        &mut self,
+        path: String,
+        cached: Arc<CachedRemoteObject>,
+    ) {
         self.remove_remote_cache_entry(path.as_str());
         self.remote_cache_bytes = self
             .remote_cache_bytes
@@ -314,15 +332,13 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 .is_some_and(|entry| self.is_baseline_entry_excluded(path, entry))
     }
 
-    /// Loads baseline bytes `B` for `entry` from `.stratomicon/sync/blobs/`.
+    /// Loads baseline bytes `B` for `entry` off-lock from `<state_dir>/sync/blobs/`.
     pub(super) fn load_baseline_bytes(
-        &mut self,
+        &self,
         entry: Option<&PersistentBaselineEntry>,
     ) -> Result<Option<Vec<u8>>, SyncError> {
         match entry {
-            Some(base) => self
-                .core_access
-                .with_core(|core| core.sync_store()?.read_baseline_bytes(base)),
+            Some(base) => self.sync_store.read_baseline_bytes(base),
             None => Ok(None),
         }
     }
@@ -376,16 +392,32 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         if let Some(known_id) = self.remote_entity_ids.get(path) {
             return Ok(known_id.clone());
         }
-        let discovered_id = self
-            .fetch_remote(path, false)?
-            .and_then(|dl| dl.parsed_nom.as_ref().ok())
-            .and_then(Option::as_ref)
-            .map(|node| node.entity.id.clone());
+        let discovered_id = self.fetch_remote(path, false)?.and_then(|dl| {
+            dl.parsed_nom
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|node| node.entity.id.clone())
+        });
         self.record_probed_remote_entity_id(path, discovered_id.as_deref());
         Ok(discovered_id)
     }
 
-    /// Streams lossless base/local/remote conflict side payloads directly to content-addressed
+    /// Executes a remote `PUT` and records uploaded bytes in `self.bytes_uploaded` on success.
+    pub(super) fn put_remote_object(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        condition: PutCondition,
+    ) -> Result<RemoteEtag, RemoteError> {
+        let etag = self.remote.put_object(path, bytes, condition)?;
+        self.bytes_uploaded = self
+            .bytes_uploaded
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        Ok(etag)
+    }
+
+    /// Streams lossless base/local/remote conflict side payloads off-lock to content-addressed
     /// storage (bounded by [`MAX_STORED_SYNC_CONFLICTS`]) and records `report` in the cycle summary.
     pub(super) fn record_conflict(
         &mut self,
@@ -395,9 +427,8 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         remote: Option<&[u8]>,
     ) -> Result<(), SyncError> {
         if self.summary.conflicts.len() < MAX_STORED_SYNC_CONFLICTS {
+            self.sync_store.write_conflict_blobs(base, local, remote)?;
             self.core_access.with_core(|core| {
-                core.sync_store()?
-                    .write_conflict_blobs(base, local, remote)?;
                 core.record_sync_log_lazy(
                     LogLevel::Warn,
                     "sync.conflict.detected",
@@ -414,8 +445,32 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 Ok(())
             })?;
             self.summary.conflicts.push(report);
+        } else {
+            self.warn_conflict_limit_dropped_once(&report.relative_path);
         }
         Ok(())
+    }
+
+    /// Emits a `LogLevel::Warn` diagnostic once per cycle when [`MAX_STORED_SYNC_CONFLICTS`]
+    /// prevents persisting additional conflict records.
+    pub(super) fn warn_conflict_limit_dropped_once(&mut self, relative_path: &str) {
+        if self.conflict_limit_warned {
+            return;
+        }
+        self.conflict_limit_warned = true;
+        let path = relative_path.to_owned();
+        let _ = self.core_access.with_core(|core| {
+            core.record_sync_log_lazy(
+                LogLevel::Warn,
+                "sync.conflict.limit_dropped",
+                Some("Unresolved sync conflict limit reached; additional conflicts were dropped."),
+                |fields| {
+                    fields.insert("limit".to_owned(), MAX_STORED_SYNC_CONFLICTS.to_string());
+                    fields.insert("path".to_owned(), path.clone());
+                },
+            );
+            Ok(())
+        });
     }
 
     /// Detects local `.nom` files sharing the same `<entity_id>` (for example after an external
@@ -591,7 +646,8 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         }
     }
 
-    /// Writes `bytes` into the baseline blob store and records an updated baseline entry for `path`.
+    /// Writes `bytes` into the baseline blob store off-lock and records an updated baseline entry
+    /// for `path`, extracting `.nom` metadata when absent.
     pub(super) fn save_baseline_entry(
         &mut self,
         path: &str,
@@ -599,12 +655,29 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         remote_etag: RemoteEtag,
         previous_entry: Option<&PersistentBaselineEntry>,
     ) -> Result<(), SyncError> {
-        let (source_digest, synced_at) = self.core_access.with_core(|core| {
-            let digest = core.sync_store()?.write_baseline_blob(bytes)?;
-            Ok((digest, core.now_utc()))
-        })?;
-        let (entity_id, entity_modified, max_block_modified) =
-            extract_nom_baseline_metadata(path, bytes);
+        self.save_baseline_entry_with_meta(path, bytes, remote_etag, previous_entry, None)
+    }
+
+    /// Writes `bytes` into the baseline blob store off-lock and records an updated baseline entry
+    /// for `path`, reusing `precomputed_nom` metadata when available to avoid re-parsing `.nom`.
+    pub(super) fn save_baseline_entry_with_meta(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        remote_etag: RemoteEtag,
+        previous_entry: Option<&PersistentBaselineEntry>,
+        precomputed_nom: Option<NomBaselineMeta>,
+    ) -> Result<(), SyncError> {
+        let source_digest = self.sync_store.write_baseline_blob(bytes)?;
+        let synced_at = self.now_utc()?;
+        let (entity_id, entity_modified, max_block_modified) = match precomputed_nom {
+            Some(meta) => (
+                meta.entity_id,
+                meta.entity_modified,
+                meta.max_block_modified,
+            ),
+            None => extract_nom_baseline_metadata(path, bytes),
+        };
         let mut entry = PersistentBaselineEntry {
             byte_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             entity_id,
@@ -686,38 +759,14 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
     }
 }
 
-/// Persists `baseline_state` and records a `LogLevel::Warn` entry when companion `conflicts.json`
-/// failed to load and blob garbage collection was skipped to preserve blobs.
-pub(super) fn persist_baseline_with_gc_warning(
-    core: &mut CoreApi,
-    baseline_state: &PersistentBaselineState,
-) -> Result<(), SyncError> {
-    if let Some(warning) = core
-        .sync_store()?
-        .save_baseline_state_reporting_gc_warning(baseline_state)?
-    {
-        core.record_sync_log_lazy(
-            LogLevel::Warn,
-            "sync.store.blob_gc_skipped",
-            Some(&warning),
-            |_| {},
-        );
-    }
-    Ok(())
-}
-
-/// Persists unresolved conflicts from `summary` (whose side blobs were already streamed directly
-/// to content-addressed storage during the cycle) while pruning conflicts for paths cleanly
-/// synchronized in this cycle, emitting [`crate::CoreEvent::SyncConflictsChanged`] on change.
-pub(super) fn persist_cycle_conflicts(
-    core: &mut CoreApi,
+/// Computes the next unresolved conflict map from the already-loaded `previous` map without
+/// re-reading `conflicts.json` from disk, returning `(next_map, conflicts_changed)`.
+pub(super) fn build_next_conflicts_map(
+    previous: &BTreeMap<String, SyncConflictReport>,
     cleanly_synced_paths: &BTreeSet<String>,
     summary: &SyncCycleSummary,
-    run_gc: bool,
-) -> Result<(), SyncError> {
-    let previous = core.sync_store()?.load_conflict_map()?;
+) -> (BTreeMap<String, SyncConflictReport>, bool) {
     let mut next = previous.clone();
-
     let active_conflict_paths: BTreeSet<&str> = summary
         .conflicts
         .iter()
@@ -733,25 +782,20 @@ pub(super) fn persist_cycle_conflicts(
     for report in &summary.conflicts {
         next.insert(report.conflict_id.clone(), report.clone());
     }
+    let changed = next != *previous;
+    (next, changed)
+}
 
-    if next != previous {
-        if run_gc {
-            if let Some(warning) = core
-                .sync_store()?
-                .save_conflict_map_reporting_gc_warning(&next)?
-            {
-                core.record_sync_log_lazy(
-                    LogLevel::Warn,
-                    "sync.store.blob_gc_skipped",
-                    Some(&warning),
-                    |_| {},
-                );
-            }
-        } else {
-            core.sync_store()?.save_conflict_map_without_gc(&next)?;
-        }
+/// Emits conflict change events and aggregate conflict summary diagnostics under a brief `CoreApi` lock.
+pub(super) fn emit_cycle_conflict_notifications(
+    core: &mut CoreApi,
+    next_conflicts: &BTreeMap<String, SyncConflictReport>,
+    conflicts_changed: bool,
+    summary: &SyncCycleSummary,
+) {
+    if conflicts_changed {
         let exclusions = core.vault_exclusions_arc();
-        let conflict_ids: Vec<String> = next
+        let conflict_ids: Vec<String> = next_conflicts
             .values()
             .filter(|report| !report.matches_exclusions(&exclusions))
             .map(|report| report.conflict_id.clone())
@@ -761,7 +805,7 @@ pub(super) fn persist_cycle_conflicts(
 
     if !summary.conflicts.is_empty() {
         let cycle_count = summary.conflicts.len();
-        let total_unresolved = next.len();
+        let total_unresolved = next_conflicts.len();
         core.record_sync_log_lazy(LogLevel::Warn, "sync.conflict.summary", None, |fields| {
             let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
             for report in &summary.conflicts {
@@ -777,94 +821,157 @@ pub(super) fn persist_cycle_conflicts(
             }
         });
     }
-    Ok(())
 }
 
-/// Persists already-committed baseline and conflict updates on a best-effort basis after a
-/// mid-cycle or post-cycle transport error without advancing `last_sync_generation` or
-/// `last_synced_at`.
+/// Bundled state snapshot passed to [`persist_partial_cycle_state`] on mid-cycle transport errors.
+pub(super) struct PartialCyclePersistContext<'a> {
+    pub(super) baseline_dirty: bool,
+    pub(super) baseline_state: &'a PersistentBaselineState,
+    pub(super) cleanly_synced: &'a BTreeSet<String>,
+    pub(super) initial_conflicts: &'a BTreeMap<String, SyncConflictReport>,
+    pub(super) summary: &'a SyncCycleSummary,
+    pub(super) sync_store: &'a SyncLocalStore,
+}
+
+/// Persists already-committed baseline and conflict updates strictly inside
+/// `core_access.with_core(...)` (guarded by `Mutex<CoreApi>` and `vault_epoch`) on a best-effort
+/// basis after a mid-cycle or post-cycle transport error without advancing `last_sync_generation`
+/// or `last_synced_at`, logging `Warn` diagnostics whenever persistence fails.
 pub(super) fn persist_partial_cycle_state<A: SyncCoreAccess>(
     core_access: &mut A,
     cycle_error: &SyncError,
-    baseline_dirty: bool,
-    baseline_state: &PersistentBaselineState,
-    cleanly_synced: &BTreeSet<String>,
-    summary: &SyncCycleSummary,
+    context: &PartialCyclePersistContext<'_>,
 ) {
-    let can_persist_partial =
-        !matches!(
-            cycle_error,
-            SyncError::Core(CoreError::StaleVaultEpoch | CoreError::VaultNotOpen)
-        ) && (baseline_dirty || !summary.conflicts.is_empty() || !cleanly_synced.is_empty());
+    let can_persist_partial = !matches!(
+        cycle_error,
+        SyncError::Core(CoreError::StaleVaultEpoch | CoreError::VaultNotOpen)
+    ) && (context.baseline_dirty
+        || !context.summary.conflicts.is_empty()
+        || !context.cleanly_synced.is_empty());
     if !can_persist_partial {
         return;
     }
-    let _ = core_access.with_core(|core| {
-        if !summary.conflicts.is_empty() || !cleanly_synced.is_empty() {
-            if let Err(conflict_error) =
-                persist_cycle_conflicts(core, cleanly_synced, summary, !baseline_dirty)
+
+    let (next_conflicts, conflicts_changed) = build_next_conflicts_map(
+        context.initial_conflicts,
+        context.cleanly_synced,
+        context.summary,
+    );
+
+    let persist_result = core_access.with_core(|core| {
+        let mut conflicts_saved_ok = true;
+        let mut baseline_saved_ok = true;
+
+        if conflicts_changed {
+            if let Err(conflict_error) = context
+                .sync_store
+                .save_conflict_map_without_gc(&next_conflicts)
             {
-                record_partial_persist_warning(core, "conflicts", &conflict_error);
+                conflicts_saved_ok = false;
+                record_partial_persist_warning(core, "conflicts", &conflict_error.to_string());
             }
         }
-        if baseline_dirty {
-            if let Err(save_error) = persist_baseline_with_gc_warning(core, baseline_state) {
-                record_partial_persist_warning(core, "baseline", &save_error);
+        if context.baseline_dirty {
+            if let Err(save_error) = context
+                .sync_store
+                .save_baseline_state_without_gc(context.baseline_state)
+            {
+                baseline_saved_ok = false;
+                record_partial_persist_warning(core, "baseline", &save_error.to_string());
             }
+        }
+        if (conflicts_changed || context.baseline_dirty) && conflicts_saved_ok && baseline_saved_ok
+        {
+            if let Err(gc_error) = context
+                .sync_store
+                .gc_unreferenced_blobs(context.baseline_state, &next_conflicts)
+            {
+                record_partial_persist_warning(core, "blob_gc", &gc_error.to_string());
+            }
+        }
+        if conflicts_saved_ok {
+            emit_cycle_conflict_notifications(
+                core,
+                &next_conflicts,
+                conflicts_changed,
+                context.summary,
+            );
         }
         Ok(())
     });
+    if let Err(lock_error) = persist_result {
+        let _ = core_access.with_core(|core| {
+            record_partial_persist_warning(core, "core_persist", &lock_error.to_string());
+            Ok(())
+        });
+    }
 }
 
-/// Scans resolved vault file handles off-lock, streaming SHA-256 digests for non-`.nom` files and
-/// immediately dropping `.nom` byte buffers after extracting `<entity_id>` and revision.
+/// Scans resolved vault file handles in parallel off-lock via bounded `rayon`, streaming SHA-256
+/// digests for non-`.nom` files and validating full Layer-1 `.nom` identity via
+/// [`extract_nom_identity`] while producing a deterministic [`BTreeMap`].
 pub(super) fn scan_local_vault_handles(
     handles: Vec<ResolvedVaultFileHandle>,
 ) -> Result<BTreeMap<String, LocalTrackedMeta>, SyncError> {
+    let scanned: Vec<Option<(String, LocalTrackedMeta)>> = run_bounded_parallel(|| {
+        handles
+            .into_par_iter()
+            .map(
+                |handle| -> Result<Option<(String, LocalTrackedMeta)>, SyncError> {
+                    let relative_path = handle.relative_path().to_owned();
+                    if has_nom_extension(&relative_path) {
+                        let bytes = match handle.read_bounded_bytes() {
+                            Ok(bytes) => bytes,
+                            Err(CoreError::FileNotFound) => return Ok(None),
+                            Err(CoreError::Io(ref io_error))
+                                if io_error.kind() == ErrorKind::NotFound =>
+                            {
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(SyncError::Core(error)),
+                        };
+                        let revision = Revision::from_bytes(&bytes);
+                        let (entity_id, entity_directive) =
+                            extract_nom_identity(&relative_path, &bytes);
+                        Ok(Some((
+                            relative_path,
+                            LocalTrackedMeta {
+                                entity_directive,
+                                entity_id,
+                                handle,
+                                revision,
+                            },
+                        )))
+                    } else {
+                        let Some(revision) = handle.compute_bounded_revision()? else {
+                            return Ok(None);
+                        };
+                        Ok(Some((
+                            relative_path,
+                            LocalTrackedMeta {
+                                entity_directive: None,
+                                entity_id: None,
+                                handle,
+                                revision,
+                            },
+                        )))
+                    }
+                },
+            )
+            .collect::<Result<Vec<_>, SyncError>>()
+    })?;
+
     let mut snapshots = BTreeMap::new();
-    for handle in handles {
-        let relative_path = handle.relative_path().to_owned();
-        if has_nom_extension(&relative_path) {
-            let bytes = match handle.read_bounded_bytes() {
-                Ok(bytes) => bytes,
-                Err(CoreError::FileNotFound) => continue,
-                Err(CoreError::Io(ref io_error)) if io_error.kind() == ErrorKind::NotFound => {
-                    continue;
-                }
-                Err(error) => return Err(SyncError::Core(error)),
-            };
-            let revision = Revision::from_bytes(&bytes);
-            let (entity_id, entity_directive) = extract_nom_identity(&relative_path, &bytes);
-            snapshots.insert(
-                relative_path,
-                LocalTrackedMeta {
-                    entity_directive,
-                    entity_id,
-                    handle,
-                    revision,
-                },
-            );
-        } else {
-            let Some(revision) = handle.compute_bounded_revision()? else {
-                continue;
-            };
-            snapshots.insert(
-                relative_path,
-                LocalTrackedMeta {
-                    entity_directive: None,
-                    entity_id: None,
-                    handle,
-                    revision,
-                },
-            );
-        }
+    for entry in scanned.into_iter().flatten() {
+        snapshots.insert(entry.0, entry.1);
     }
     Ok(snapshots)
 }
 
 /// Logs a warning when best-effort persistence of partial sync progress after a mid-cycle error fails.
-fn record_partial_persist_warning(core: &mut CoreApi, target: &str, error: &SyncError) {
-    let detail = format!("Failed to persist partial sync {target} after mid-cycle error: {error}");
+fn record_partial_persist_warning(core: &mut CoreApi, target: &str, error_detail: &str) {
+    let detail =
+        format!("Failed to persist partial sync {target} after mid-cycle error: {error_detail}");
     core.record_sync_log_lazy(
         LogLevel::Warn,
         "sync.cycle.partial_persist_failed",

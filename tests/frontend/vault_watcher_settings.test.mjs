@@ -10,9 +10,9 @@ import { createShellEventController } from "../../frontend/shell/events.js";
 import { TransportError } from "../../frontend/transport/errors.js";
 import { normalizePlatformCapabilities } from "../../frontend/transport/norm_platform.js";
 import {
-    createSettingsFileHandlingController,
-    renderFileHandlingOverview,
-} from "../../frontend/views/file_handling.js";
+    createSettingsVaultStorageController,
+    renderVaultStorageSettings,
+} from "../../frontend/views/vault_storage_settings.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 
 test("normalizePlatformCapabilities validates vaultWatcherSupported with false fallback", () => {
@@ -43,16 +43,15 @@ test("normalizePlatformCapabilities validates vaultWatcherSupported with false f
     );
 });
 
-test("renderFileHandlingOverview hides Live vault watcher on unsupported platforms and shows desktop toggle", () => {
+test("renderVaultStorageSettings hides Live vault watcher on unsupported platforms and shows desktop toggle", () => {
     const doc = createMockDocument();
     const container = doc.createElement("div");
     doc.body.appendChild(container);
     /** @type {Array<boolean>} */
     const toggledValues = [];
 
-    renderFileHandlingOverview(container, [], {
+    renderVaultStorageSettings(container, {
         hasActiveVault: true,
-        linkHandlers: [],
         onToggleVaultWatch(enabled) {
             toggledValues.push(enabled);
         },
@@ -76,9 +75,8 @@ test("renderFileHandlingOverview hides Live vault watcher on unsupported platfor
     assert.equal(scopeBadge.getAttribute("data-settings-scope-badge"), "vault_local");
     assert.equal(scopeBadge.textContent, "This vault (local)");
 
-    renderFileHandlingOverview(container, [], {
+    renderVaultStorageSettings(container, {
         hasActiveVault: false,
-        linkHandlers: [],
         onToggleVaultWatch(enabled) {
             toggledValues.push(enabled);
         },
@@ -99,9 +97,8 @@ test("renderFileHandlingOverview hides Live vault watcher on unsupported platfor
     assert.equal(toggleButton.getAttribute("aria-checked"), "false");
     assert.equal(scopeNote.textContent, "Sets the default for vaults on this device.");
 
-    renderFileHandlingOverview(container, [], {
+    renderVaultStorageSettings(container, {
         hasActiveVault: true,
-        linkHandlers: [],
         onToggleVaultWatch(enabled) {
             toggledValues.push(enabled);
         },
@@ -115,7 +112,7 @@ test("renderFileHandlingOverview hides Live vault watcher on unsupported platfor
     assert.deepEqual(toggledValues, [false]);
 });
 
-test("createSettingsFileHandlingController persists app.vault_watch_enabled and guards errors and vault switches", async () => {
+test("createSettingsVaultStorageController persists app.vault_watch_enabled and guards errors and vault switches", async () => {
     const doc = createMockDocument();
     const container = doc.createElement("div");
     doc.body.appendChild(container);
@@ -169,14 +166,14 @@ test("createSettingsFileHandlingController persists app.vault_watch_enabled and 
         vaultWatchSupported: true,
     };
 
-    const controller = createSettingsFileHandlingController({
-        elements: { fileHandlingListContainer: container },
+    const controller = createSettingsVaultStorageController({
+        elements: { vaultStorageSettingsContainer: container },
         formatError: (error) => String(error instanceof Error ? error.message : error),
         onNotify: (message, tone) => notices.push({ message, tone }),
         state,
     });
 
-    await controller.refreshFileHandlers();
+    await controller.refreshVaultStorage();
     const toggleButton = container.querySelector('[data-action="toggle-vault-watch-enabled"]');
     const errorNote = container.querySelector(".vault-watcher-settings-error");
     assert.equal(toggleButton !== null && errorNote !== null, true);

@@ -7,10 +7,10 @@
 //! SHA-256-verify the first-party Core plugins (`app-docs`, `app-gallery`, `app-graph`, `app-infobox`, `app-log`, `app-media`, `app-pdf`, `app-screenshot`, `app-sync`, `app-table`) inside platform
 //! app-local storage without depending on workspace paths or Android virtual `AssetManager` URIs.
 
-use std::fs::{self, File, FileType, Metadata};
+use std::fs::{self, File, FileType};
 use std::io::{self, Error as IoError, ErrorKind, Read};
 #[cfg(windows)]
-use std::os::windows::fs::{FileTypeExt, MetadataExt};
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,7 @@ use flate2::read::DeflateDecoder;
 use stratomicon_library::{has_unsafe_relative_path_pattern, is_valid_plugin_id};
 
 use crate::core_plugins::whitelist::CORE_PLUGIN_WHITELIST_ENTRIES;
+use crate::fs_open_flags::is_symlink_or_reparse_point;
 
 /// Prefix for temporary sibling backup directories created during atomic bundle refreshes.
 const BACKUP_DIR_PREFIX: &str = ".backup-";
@@ -45,10 +46,6 @@ const STAGING_DIR_PREFIX: &str = ".staging-";
 
 /// Grace period protecting active sibling `.staging-*` and `.backup-*` directories from concurrent pruning.
 const TEMP_BUNDLE_PRUNE_GRACE_PERIOD: Duration = Duration::from_mins(5);
-
-/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
-#[cfg(windows)]
-const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Base exponential backoff delay in milliseconds between Windows atomic rename retries.
 #[cfg(any(test, windows))]
@@ -301,19 +298,6 @@ fn is_safe_plugin_id(plugin_id: &str) -> bool {
 /// Validates a normalized forward-slash relative asset path against traversal and hidden segments.
 fn is_safe_relative_asset_path(relative_path: &str) -> bool {
     !has_unsafe_relative_path_pattern(relative_path)
-}
-
-/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
-fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        metadata.file_type().is_symlink()
-            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
 }
 
 /// Returns true on Windows when `file_type` is a directory symlink or NTFS junction.

@@ -321,7 +321,7 @@ export function createGalleryGridSurface(options) {
         label: "Tag selected",
         onClick: () => onOpenBatchTags(),
         signal: surfaceController.signal,
-        variant: "primary",
+        variant: "default",
     });
     const batchCopyBtn = buildToolbarButton(documentObject, components, {
         action: "batch-copy-selected",

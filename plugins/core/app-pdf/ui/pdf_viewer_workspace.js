@@ -102,8 +102,14 @@ export function createPdfViewerWorkspaceController(options) {
     };
 
     const revokeSystemFileDescriptor = (descriptor) => {
-        if (descriptor !== null && typeof descriptor.revoke === "function") {
-            void Promise.resolve(descriptor.revoke()).catch(() => {});
+        if (
+            descriptor &&
+            typeof descriptor === "object" &&
+            typeof (/** @type {{ revoke?: unknown }} */ (descriptor).revoke) === "function"
+        ) {
+            void Promise.resolve(/** @type {{ revoke: () => unknown }} */ (descriptor).revoke()).catch(
+                () => {}
+            );
         }
     };
 
@@ -594,9 +600,13 @@ export function createPdfViewerWorkspaceController(options) {
             wasmEnabled = launchOpened.wasmEnabled;
         }
 
-        const seededSystemFile = isValidSystemFileDescriptor(launch?.systemFile)
-            ? launch.systemFile
+        const rawSystemFile = launch?.systemFile ?? null;
+        const seededSystemFile = isValidSystemFileDescriptor(rawSystemFile)
+            ? rawSystemFile
             : null;
+        if (seededSystemFile === null && rawSystemFile !== null) {
+            revokeSystemFileDescriptor(rawSystemFile);
+        }
         if (disposed || signal?.aborted || context.signal?.aborted) {
             revokeSystemFileDescriptor(seededSystemFile);
             return () => {};
@@ -656,6 +666,11 @@ export function createPdfViewerWorkspaceController(options) {
             windowId,
             windowShell,
         };
+        const existingPane = openWindows.get(windowId);
+        if (existingPane !== undefined) {
+            openWindows.delete(windowId);
+            cleanupPane(existingPane);
+        }
         openWindows.set(windowId, pane);
 
         if (typeof windowShell.registerDrawerView === "function") {
@@ -985,12 +1000,13 @@ export function createPdfViewerWorkspaceController(options) {
         mount,
         openSystemFile(payload) {
             const windowId = typeof payload?.windowId === "string" ? payload.windowId : "";
-            const nextSystemFile = isValidSystemFileDescriptor(payload?.systemFile)
-                ? payload.systemFile
+            const rawSystemFile = payload?.systemFile ?? null;
+            const nextSystemFile = isValidSystemFileDescriptor(rawSystemFile)
+                ? rawSystemFile
                 : null;
             const pane = openWindows.get(windowId);
             if (disposed || !pane || nextSystemFile === null) {
-                revokeSystemFileDescriptor(nextSystemFile);
+                revokeSystemFileDescriptor(rawSystemFile);
                 return;
             }
             const unchangedGrant =

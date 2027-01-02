@@ -23,6 +23,7 @@ Details for Section 3 of [SKILL.md](../SKILL.md).
 - **Loops & dispatchers:** Nested loops are fine on bounded sets; check `O(n * m)` on large inputs (use maps/sets). Treat `<= 3` indent and loops `> 25`L as review cues; central dispatchers may exceed `40`L when cohesive. Prefer early exits and flat `for`.
 - **Attributes & traits:** Put `#[inline]` ONLY on trivial getters or proven hot paths (never on allocs, I/O, spawns, parsing, or large `match`). Implement `Default`, `Display`/`FromStr`, `#[must_use]`, `const fn`, and `BTreeMap`/`BTreeSet`/`.sort_unstable()`.
 - **Monomorphization erasure:** At high-fan-out async/IPC layers, erase closures (`Box<dyn FnOnce() -> ... + Send + 'static>`) and return payloads before `spawn_blocking` to share one executor vtable.
+- **Benchmark peak-RSS measurement:** Prefer `scripts/run-scale-benchmarks.sh --rss` (never `/usr/bin/time`, which may be absent, and never wrap `cargo test` in `ru_maxrss`, which measures `cargo`'s own `~81 MiB` RSS). For custom targets, resolve the compiled executable via `cargo test --release --no-run --message-format=json`, run it directly inside an isolated Python child reading `resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss`, and omit `--exact` unless passing full module paths (`tests::<fn>`).
 
 ## 5. Pragmatic Boundary
 Never sacrifice `P-VERTICAL-CLARITY` or `P-IMMUTABLE-MODELS` for contrived lifetimes. Bounded required allocations (`Cow::Owned` unescaped text, `P-BOUND-ALLOC` ASTs, `OsString` args, `format!` errors) are acceptable.

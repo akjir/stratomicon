@@ -13,14 +13,16 @@ import { createSyncConflictController } from "./sync_conflict_controller.js";
 import { formatSyncCycleSummary, formatSyncError } from "./sync_conflict_model.js";
 import { createSyncSettingsViewController } from "./sync_settings_view.js";
 
+const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
 /**
  * Activates the core `app-sync` plugin inside the Stratomicon Tile App Shell.
  * @param {ShellPluginContext} context Host-supplied plugin context.
- * @returns {Promise<{ dispose: () => void }>}
+ * @returns {Promise<{ dispose: () => void, trimMemory: () => void }>}
  */
 export async function activate(context) {
     if (context.signal?.aborted) {
-        return { dispose() {} };
+        return { dispose() {}, trimMemory() {} };
     }
 
     const documentObject = context.documentObject ?? globalThis.document;
@@ -156,9 +158,13 @@ export async function activate(context) {
                 getVaultEpoch() === capturedEpoch &&
                 requestGeneration === statusGeneration
             ) {
-                void context.log?.warn?.("sync.status_fetch_failed", {
-                    reason: formatSyncError(error, "Sync status unavailable."),
-                });
+                emitSyncPluginLog(
+                    context.log,
+                    "warn",
+                    "sync.status_fetch_failed",
+                    { code: extractSafeSyncErrorCode(error) },
+                    "Sync status unavailable."
+                );
                 currentStatus = null;
                 syncAllIndicators();
             }
@@ -220,6 +226,7 @@ export async function activate(context) {
             return null;
         }
         const capturedEpoch = getVaultEpoch();
+        const startedAtMs = readSyncMonotonicMs();
         markSyncInProgress();
         try {
             const summary = await transport.triggerSync();
@@ -227,8 +234,18 @@ export async function activate(context) {
                 return null;
             }
             const conflictCount = Array.isArray(summary?.conflicts) ? summary.conflicts.length : 0;
+            const pulledCount = Array.isArray(summary?.pulled) ? summary.pulled.length : 0;
+            const pushedCount = Array.isArray(summary?.pushed) ? summary.pushed.length : 0;
+            emitSyncPluginLog(context.log, "trace", "sync.run_manual", {
+                conflict_count: conflictCount,
+                duration_ms: Math.max(0, Math.round(readSyncMonotonicMs() - startedAtMs)),
+                pulled_count: pulledCount,
+                pushed_count: pushedCount,
+            });
             if (conflictCount > 0) {
-                void context.log?.warn?.("sync.conflicts_present", { conflictCount });
+                emitSyncPluginLog(context.log, "warn", "sync.conflicts_present", {
+                    conflictCount,
+                });
             }
             shell.notify(
                 formatSyncCycleSummary(summary),
@@ -239,7 +256,13 @@ export async function activate(context) {
         } catch (error) {
             if (!disposed && getVaultEpoch() === capturedEpoch) {
                 const reason = formatSyncError(error, "Sync failed.");
-                void context.log?.error?.("sync.manual_trigger_failed", { reason });
+                emitSyncPluginLog(
+                    context.log,
+                    "error",
+                    "sync.manual_trigger_failed",
+                    { code: extractSafeSyncErrorCode(error) },
+                    "Manual sync failed."
+                );
                 shell.notify(reason, "error");
                 await refreshAll();
             }
@@ -457,8 +480,60 @@ export async function activate(context) {
         context.signal.addEventListener("abort", dispose, { once: true });
     }
 
+    const trimMemory = () => {
+        if (disposed) {
+            return;
+        }
+        conflictController.trimMemory();
+    };
+
     await refreshAll();
-    return { dispose };
+    return { dispose, trimMemory };
+}
+
+/**
+ * Emits a secret-free structured plugin log entry safely when the host log bridge is available.
+ * @param {ShellPluginContext["log"] | null | undefined} log Optional plugin log API.
+ * @param {"error" | "info" | "trace" | "warn"} level Severity level.
+ * @param {string} event Structured event name.
+ * @param {Record<string, boolean | number | string | null>} fields Sanitized scalar metadata.
+ * @param {string | null} [message] Optional human summary.
+ */
+function emitSyncPluginLog(log, level, event, fields, message = null) {
+    const sink = log?.[level];
+    if (typeof sink !== "function") {
+        return;
+    }
+    try {
+        void Promise.resolve(sink.call(log, event, fields, message)).catch(() => {});
+    } catch {
+        // Isolate diagnostic logging failures from sync runtime.
+    }
+}
+
+/**
+ * Extracts a sanitized machine-readable error code without leaking credentials or raw messages.
+ * @param {unknown} error Caught error object.
+ * @returns {string}
+ */
+function extractSafeSyncErrorCode(error) {
+    if (error && typeof error === "object") {
+        const rawCode = /** @type {{ code?: unknown }} */ (error).code;
+        if (typeof rawCode === "string") {
+            const trimmed = rawCode.trim();
+            if (SAFE_ERROR_CODE_PATTERN.test(trimmed)) {
+                return trimmed;
+            }
+        }
+    }
+    return "unknown_error";
+}
+
+function readSyncMonotonicMs() {
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
 }
 
 /**

@@ -23,23 +23,25 @@ use crate::screenshot;
 #[cfg(not(target_os = "android"))]
 use crate::window_state::{LiveWindowSample, WindowStartupState, WindowStateTracker};
 
-/// Applies the configured `app.window_frame` decoration state to the main desktop window.
+/// Refreshes the cached `app.window_frame` mode from `CoreApi` and dispatches
+/// `window.set_decorations` through serialized OS main-thread execution so concurrent settings
+/// updates and resyncs always apply the latest committed frame mode in order.
 pub(crate) fn apply_configured_window_frame(app_handle: &AppHandle, state: &AppState) {
     let _ = configured_window_frame_mode(state);
-    apply_window_frame_mode(app_handle, state.cached_window_frame_mode());
-}
-
-/// Applies a resolved desktop window frame mode (`"custom"` or `"native"`) to the main window.
-pub(crate) fn apply_window_frame_mode(app_handle: &AppHandle, frame_mode: &str) {
     #[cfg(not(target_os = "android"))]
     {
-        if let Some(window) = app_handle.get_webview_window("main") {
-            let _ = window.set_decorations(frame_mode == "native");
-        }
+        let handle = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            let main_state = handle.state::<AppState>();
+            let is_native = main_state.cached_window_frame_mode() == "native";
+            if let Some(window) = handle.get_webview_window("main") {
+                let _ = window.set_decorations(is_native);
+            }
+        });
     }
     #[cfg(target_os = "android")]
     {
-        let _ = (app_handle, frame_mode);
+        let _ = app_handle;
     }
 }
 
@@ -91,7 +93,6 @@ pub(crate) async fn get_media_stream_origin(
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub(crate) fn get_media_stream_origin() -> Option<String> {
-    commands::log_debug("transport", "Handled get_media_stream_origin IPC request.");
     None
 }
 
@@ -103,7 +104,8 @@ pub(crate) async fn capture_window_screenshot(
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ScreenshotCaptureFailed,
         "transport",
         "Handled capture_window_screenshot IPC request.",
@@ -119,12 +121,7 @@ pub(crate) async fn capture_window_screenshot(
 /// Handles the `get_platform_capabilities` IPC command reporting native OS integration support.
 #[tauri::command]
 pub(crate) fn get_platform_capabilities() -> PlatformCapabilitiesDto {
-    let capabilities = platform_os::current_platform_capabilities();
-    commands::log_debug(
-        "transport",
-        "Handled get_platform_capabilities IPC request.",
-    );
-    capabilities
+    platform_os::current_platform_capabilities()
 }
 
 /// Handles the `media_session_clear` IPC command clearing active native OS media session metadata.
@@ -170,7 +167,8 @@ pub(crate) async fn open_external_url(
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ExternalOpenFailed,
         "transport",
         "Handled open_external_url IPC request.",
@@ -191,7 +189,8 @@ pub(crate) async fn open_file_externally(
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ExternalOpenFailed,
         "transport",
         "Handled open_file_externally IPC request.",
@@ -213,7 +212,8 @@ pub(crate) async fn open_local_path_in_file_manager(
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ExternalOpenFailed,
         "transport",
         "Handled open_local_path_in_file_manager IPC request.",
@@ -298,7 +298,8 @@ pub(crate) async fn read_clipboard_fingerprint(
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ClipboardReadFailed,
         "transport",
         "Handled read_clipboard_fingerprint IPC request.",
@@ -324,7 +325,8 @@ pub(crate) async fn read_clipboard_snapshot(
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ClipboardReadFailed,
         "transport",
         "Handled read_clipboard_snapshot IPC request.",
@@ -351,7 +353,8 @@ pub(crate) async fn reveal_file_in_explorer(
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ExternalOpenFailed,
         "transport",
         "Handled reveal_file_in_explorer IPC request.",
@@ -373,7 +376,8 @@ pub(crate) async fn reveal_vault_in_explorer(
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ExternalOpenFailed,
         "transport",
         "Handled reveal_vault_in_explorer IPC request.",
@@ -403,15 +407,21 @@ pub(crate) async fn save_file(
     .await
 }
 
-/// Closes the main desktop window cleanly after flushing window state and allowing close (no-op on Android).
+/// Closes the main desktop window cleanly after flushing window state off the UI thread and
+/// allowing close (no-op on Android).
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn window_close(window: WebviewWindow, state: State<'_, AppState>) {
+pub(crate) async fn window_close(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
     #[cfg(not(target_os = "android"))]
     {
         let tracker = state.window_state();
         let _ = tracker.record_explicit_sample(sample_webview_window(&window));
-        let _ = tracker.flush_now();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = tracker.flush_now();
+        })
+        .await;
         state.mark_window_close_allowed();
         let _ = window.close();
     }
@@ -419,22 +429,24 @@ pub(crate) fn window_close(window: WebviewWindow, state: State<'_, AppState>) {
     {
         let _ = (window, state);
     }
+    commands::encode_ipc_json(&())
 }
 
 /// Returns the current desktop/mobile window frame and maximize state.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn window_get_state(
+pub(crate) async fn window_get_state(
     window: WebviewWindow,
     state: State<'_, AppState>,
-) -> WindowStateDto {
-    build_window_state(&window, state.inner())
+) -> Result<Response, IpcError> {
+    commands::encode_ipc_json(&build_window_state(&window, state.inner()))
 }
 
 /// Minimizes the main desktop window and persists the minimized startup state (no-op on Android).
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn window_minimize(window: WebviewWindow, state: State<'_, AppState>) {
+pub(crate) async fn window_minimize(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
     #[cfg(not(target_os = "android"))]
     {
         let tracker = state.window_state();
@@ -456,19 +468,19 @@ pub(crate) fn window_minimize(window: WebviewWindow, state: State<'_, AppState>)
     {
         let _ = (window, state);
     }
+    commands::encode_ipc_json(&())
 }
 
 /// Sets or clears native OS fullscreen mode on the main desktop window without altering saved
 /// normal window geometry (no-op on Android).
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn window_set_fullscreen(
+pub(crate) async fn window_set_fullscreen(
     fullscreen: bool,
     window: WebviewWindow,
     state: State<'_, AppState>,
-) -> WindowStateDto {
+) -> Result<Response, IpcError> {
     #[cfg(not(target_os = "android"))]
-    {
+    let dto = {
         let tracker = state.window_state();
         let was_fullscreen = window.is_fullscreen().unwrap_or(false);
         if fullscreen && !was_fullscreen {
@@ -481,18 +493,18 @@ pub(crate) fn window_set_fullscreen(
         let dto = build_window_state(&window, state.inner());
         let _ = tracker.take_fullscreen_change(dto.fullscreen);
         dto
-    }
+    };
     #[cfg(target_os = "android")]
-    {
+    let dto = {
         let _ = fullscreen;
         build_window_state(&window, state.inner())
-    }
+    };
+    commands::encode_ipc_json(&dto)
 }
 
 /// Begins an OS-native drag operation on the main desktop window (no-op on Android).
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn window_start_dragging(window: WebviewWindow) {
+pub(crate) async fn window_start_dragging(window: WebviewWindow) -> Result<Response, IpcError> {
     #[cfg(not(target_os = "android"))]
     {
         let _ = window.start_dragging();
@@ -501,17 +513,17 @@ pub(crate) fn window_start_dragging(window: WebviewWindow) {
     {
         let _ = window;
     }
+    commands::encode_ipc_json(&())
 }
 
 /// Toggles maximized state on the main desktop window, persists updated state, and returns it.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn window_toggle_maximize(
+pub(crate) async fn window_toggle_maximize(
     window: WebviewWindow,
     state: State<'_, AppState>,
-) -> WindowStateDto {
+) -> Result<Response, IpcError> {
     #[cfg(not(target_os = "android"))]
-    {
+    let dto = {
         let tracker = state.window_state();
         let was_maximized = window.is_maximized().unwrap_or(false);
         let toggle_succeeded = if was_maximized {
@@ -535,11 +547,10 @@ pub(crate) fn window_toggle_maximize(
             }));
         }
         dto
-    }
+    };
     #[cfg(target_os = "android")]
-    {
-        build_window_state(&window, state.inner())
-    }
+    let dto = build_window_state(&window, state.inner());
+    commands::encode_ipc_json(&dto)
 }
 
 /// Handles the `write_clipboard_files` IPC command writing a bounded local file list to the native
@@ -563,7 +574,8 @@ pub(crate) async fn write_clipboard_files(
             return Err(outcome.err().unwrap_or(IpcError::InvalidClipboardFiles));
         }
     };
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ClipboardWriteFailed,
         "transport",
         "Handled write_clipboard_files IPC request.",
@@ -587,7 +599,8 @@ pub(crate) async fn write_clipboard_image(
 ) -> Result<Response, IpcError> {
     let base64_bytes = png_base64.len();
     let core = state.inner().core().clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ClipboardWriteFailed,
         "transport",
         "Handled write_clipboard_image IPC request.",
@@ -632,7 +645,8 @@ pub(crate) async fn write_clipboard_text(
         record_clipboard_write_log(&core, byte_length, &outcome);
         return Err(outcome.err().unwrap_or(IpcError::InvalidClipboardText));
     }
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state.inner(),
         IpcError::ClipboardWriteFailed,
         "transport",
         "Handled write_clipboard_text IPC request.",

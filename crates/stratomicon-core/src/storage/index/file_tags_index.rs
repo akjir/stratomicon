@@ -27,7 +27,7 @@ use crate::storage::file_tags::{
 use super::query::folder_prefix_bounds;
 use super::schema::{
     discover_vault_entries_under, run_bounded_parallel, wrap_sqlite_error, DiscoveredImageEntry,
-    INDEX_BATCH_SIZE,
+    ReadSnapshotGuard, INDEX_BATCH_SIZE,
 };
 
 /// Maximum matched image paths bound per chunked `IN (?, ...)` `vault_file_tags` lookup.
@@ -301,11 +301,13 @@ pub(super) fn rename_vault_file_tags_folder_on_connection(
     Ok(())
 }
 
-/// Queries a single vault image's indexed tags from a read-only or writable `SQLite` connection.
+/// Queries a single vault image's indexed tags from a read-only or writable `SQLite` connection
+/// inside one atomic `SQLite` WAL read snapshot.
 pub(super) fn query_vault_file_tags_by_path(
     connection: &Connection,
     relative_path: &str,
 ) -> Result<Option<VaultFileTagDetail>, CoreError> {
+    let snapshot = ReadSnapshotGuard::begin(connection)?;
     let meta: Option<(Option<String>, String)> = {
         let mut meta_stmt = connection
             .prepare(
@@ -319,18 +321,22 @@ pub(super) fn query_vault_file_tags_by_path(
     };
 
     let Some((sidecar_path, source_str)) = meta else {
+        snapshot.finish()?;
         return Ok(None);
     };
-    let mut stmt = connection
-        .prepare(
-            "SELECT tag_display FROM vault_file_tags WHERE relative_path = ?1 ORDER BY tag_key ASC",
-        )
-        .map_err(wrap_sqlite_error)?;
-    let tags = stmt
-        .query_map(params![relative_path], |row| row.get::<_, String>(0))
-        .map_err(wrap_sqlite_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(wrap_sqlite_error)?;
+    let tags = {
+        let mut stmt = connection
+            .prepare(
+                "SELECT tag_display FROM vault_file_tags WHERE relative_path = ?1 ORDER BY tag_key ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = stmt
+            .query_map(params![relative_path], |row| row.get::<_, String>(0))
+            .map_err(wrap_sqlite_error)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(wrap_sqlite_error)?
+    };
+    snapshot.finish()?;
 
     Ok(Some(VaultFileTagDetail {
         relative_path: relative_path.to_owned(),
@@ -340,9 +346,10 @@ pub(super) fn query_vault_file_tags_by_path(
     }))
 }
 
-/// Queries all indexed vault images matching `filter` along with rolled-up hierarchical tag counts,
-/// pushing `folder_prefix`, `tag_prefix`, and `include_untagged` predicates down into `SQLite`
-/// and aggregating ancestor counts with a reusable per-file scratch `HashSet` (zero path cloning).
+/// Queries all indexed vault images matching `filter` along with rolled-up hierarchical tag counts
+/// inside one atomic `SQLite` WAL read snapshot, pushing `folder_prefix`, `tag_prefix`, and
+/// `include_untagged` predicates down into `SQLite` and aggregating ancestor counts with a
+/// reusable per-file scratch `HashSet` (zero path cloning).
 pub(super) fn query_vault_file_tags_listing(
     connection: &Connection,
     filter: &VaultFileTagFilter,
@@ -362,28 +369,32 @@ pub(super) fn query_vault_file_tags_listing(
         }
     };
 
+    let snapshot = ReadSnapshotGuard::begin(connection)?;
     let (meta_sql, meta_params) = build_vault_file_tags_meta_query(
         normalized_folder.as_deref(),
         normalized_tag_prefix_key.as_deref(),
         filter.include_untagged,
     );
-    let mut meta_stmt = connection.prepare(&meta_sql).map_err(wrap_sqlite_error)?;
-    let meta_rows: Vec<(String, Option<String>, FileTagSource)> = meta_stmt
-        .query_map(params_from_iter(meta_params), |row| {
-            let path: String = row.get(0)?;
-            let sidecar: Option<String> = row.get(1)?;
-            let source_raw: String = row.get(2)?;
-            Ok((
-                path,
-                sidecar,
-                FileTagSource::from_str_name(&source_raw).unwrap_or(FileTagSource::None),
-            ))
-        })
-        .map_err(wrap_sqlite_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(wrap_sqlite_error)?;
+    let meta_rows: Vec<(String, Option<String>, FileTagSource)> = {
+        let mut meta_stmt = connection.prepare(&meta_sql).map_err(wrap_sqlite_error)?;
+        let rows = meta_stmt
+            .query_map(params_from_iter(meta_params), |row| {
+                let path: String = row.get(0)?;
+                let sidecar: Option<String> = row.get(1)?;
+                let source_raw: String = row.get(2)?;
+                Ok((
+                    path,
+                    sidecar,
+                    FileTagSource::from_str_name(&source_raw).unwrap_or(FileTagSource::None),
+                ))
+            })
+            .map_err(wrap_sqlite_error)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(wrap_sqlite_error)?
+    };
 
     if meta_rows.is_empty() {
+        snapshot.finish()?;
         return Ok(VaultFileTagsListing {
             files: Vec::new(),
             index_status,
@@ -431,6 +442,7 @@ pub(super) fn query_vault_file_tags_listing(
             tags_by_path.entry(path).or_default().push(display);
         }
     }
+    snapshot.finish()?;
 
     let mut files = Vec::with_capacity(meta_rows.len());
     let mut rolled_up: BTreeMap<String, (String, usize)> = BTreeMap::new();
@@ -707,7 +719,7 @@ fn insert_extracted_ref_chunks_in_tx(
     Ok(())
 }
 
-/// Prepares the `vault_file_metadata` `INSERT` statement.
+/// Prepares the `vault_file_metadata` `INSERT` statement from `connection`'s statement cache.
 fn prepare_meta_insert(connection: &Connection) -> Result<Statement<'_>, CoreError> {
     connection
         .prepare(
@@ -719,7 +731,7 @@ fn prepare_meta_insert(connection: &Connection) -> Result<Statement<'_>, CoreErr
         .map_err(wrap_sqlite_error)
 }
 
-/// Prepares the `vault_file_tags` `INSERT` statement.
+/// Prepares the `vault_file_tags` `INSERT` statement from `connection`'s statement cache.
 fn prepare_tag_insert(connection: &Connection) -> Result<Statement<'_>, CoreError> {
     connection
         .prepare(
@@ -760,4 +772,77 @@ fn insert_single_prepared(
 /// Ensures `relative_path` is a valid non-empty vault path before executing indexed lookups.
 pub(super) fn validate_lookup_relative_path(relative_path: &str) -> Result<String, CoreError> {
     Ok(RelativeVaultPath::parse(relative_path)?.as_str().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::schema::{INDEX_SECONDARY_INDEXES_SQL, INDEX_TABLES_SQL};
+    use super::*;
+
+    #[test]
+    fn tag_queries_run_inside_read_snapshot_and_restore_autocommit() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        conn.execute_batch(INDEX_TABLES_SQL).expect("init tables");
+        conn.execute_batch(INDEX_SECONDARY_INDEXES_SQL)
+            .expect("init indexes");
+
+        let prepared = PreparedVaultFileTags {
+            file_stat: FileStatSignature {
+                mtime_ns: 1_700_000_000,
+                size_bytes: 2_048,
+            },
+            relative_path: "photos/Sunset.jpg".to_owned(),
+            relative_path_lower: "photos/sunset.jpg".to_owned(),
+            sidecar_path: None,
+            sidecar_stat: None,
+            source: FileTagSource::Embedded,
+            tags: vec!["Nature/Sunset".to_owned(), "Travel".to_owned()],
+        };
+        upsert_vault_file_tags_on_connection(&mut conn, &prepared).expect("upsert image tags");
+
+        assert!(conn.is_autocommit());
+        let detail = query_vault_file_tags_by_path(&conn, "photos/Sunset.jpg")
+            .expect("query by path")
+            .expect("existing image row");
+        assert_eq!(detail.tags, vec!["Nature/Sunset", "Travel"]);
+        assert!(conn.is_autocommit(), "snapshot must commit cleanly on hit");
+
+        assert!(query_vault_file_tags_by_path(&conn, "photos/Missing.jpg")
+            .expect("query missing")
+            .is_none());
+        assert!(conn.is_autocommit(), "snapshot must commit cleanly on miss");
+
+        let listing = query_vault_file_tags_listing(
+            &conn,
+            &VaultFileTagFilter {
+                folder_prefix: Some("photos".to_owned()),
+                include_untagged: true,
+                tag_prefix: None,
+            },
+            IndexHealthStatus::Current,
+        )
+        .expect("query listing");
+        assert_eq!(listing.files.len(), 1);
+        assert_eq!(listing.tag_counts.len(), 3);
+        assert!(
+            conn.is_autocommit(),
+            "listing query must commit its snapshot cleanly"
+        );
+
+        let empty_listing = query_vault_file_tags_listing(
+            &conn,
+            &VaultFileTagFilter {
+                folder_prefix: Some("nonexistent".to_owned()),
+                include_untagged: false,
+                tag_prefix: None,
+            },
+            IndexHealthStatus::Current,
+        )
+        .expect("query empty listing");
+        assert_eq!(empty_listing.files.len(), 0);
+        assert!(
+            conn.is_autocommit(),
+            "empty listing query must commit its snapshot cleanly"
+        );
+    }
 }

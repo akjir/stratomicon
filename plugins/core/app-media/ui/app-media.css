@@ -1377,6 +1377,8 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
 
 .video-block-checkbox {
     font-size: 12px;
+    gap: 8px;
+    padding: 0;
 }
 
 /* .nom app-media::audio block facade and player */

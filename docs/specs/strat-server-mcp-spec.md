@@ -1,6 +1,6 @@
 # Stratomicon Server HTTP API and MCP Specification
 
-**Version:** 0.20.0
+**Version:** 0.21.0
 **Status:** Active (HTTP/SSE REST API and stateless MCP `2026-07-28`)
 
 Defines `stratomicon-server`, Stratomicon's local-first `axum` HTTP/SSE REST API and stateless Model Context Protocol (MCP) `2026-07-28` JSON-RPC 2.0 server wrapping `CoreApi` via `CoreBridge`.
@@ -21,7 +21,9 @@ Defines `stratomicon-server`, Stratomicon's local-first `axum` HTTP/SSE REST API
 
 ### 1.1 Host Modes and Transport Boundaries
 
-- **HTTP API parity (`frontend/transport/index.js`):** Exposes all `http.enabled` RPC routes and auxiliary endpoints (`GET /health`, `GET /api/events`, `POST /mcp`, conditional `304`/`206` raw file, plugin asset, and vault thumbnail routes) documented in [`docs/contracts/api-overview.md`](../contracts/api-overview.md).
+- **HTTP API parity (`frontend/transport/index.js`):** Exposes all `http.enabled` RPC routes (including `POST /api/vault/open` and `POST /api/sync/webdav/test` matching Tauri IPC semantics, where `POST /api/sync/webdav/test` accepts empty/omitted, direct `{}`, or wrapped JSON request bodies) and auxiliary endpoints (`GET /health`, `GET /api/events`, `POST /mcp`, conditional `304`/`206` raw file, plugin asset, and vault thumbnail routes) documented in [`docs/contracts/api-overview.md`](../contracts/api-overview.md).
+- **Async bounded binary streaming & active-document hardening (`http/binary.rs`):** Raw vault file and plugin asset streaming uses async bounded `FileChunkStream` (`tokio::sync::mpsc` channel over Tokio async file I/O under a stream semaphore) so stalled HTTP consumers never pin Tokio blocking threads and mid-stream truncations fail closed with `UnexpectedEof`. Active documents receive `Content-Security-Policy: sandbox; default-src 'none'` (`ACTIVE_DOCUMENT_SANDBOX_CSP`), and untrusted non-SVG HTML/XHTML/XML vault files additionally carry `Content-Disposition: attachment` (keeping `image/svg+xml` inline so sandboxed `<img>` previews continue working).
+- **Zero-alloc `Trace` timing spans:** HTTP middleware (`server.http.request`) and MCP dispatchers (`mcp.request` across both Streamable HTTP `/mcp` and `--stdio`) wrap requests in `PerfTraceSpan` (zero allocations and zero clock syscalls unless `LogLevel::Trace` is enabled), emitting `duration_us` and `duration_ms` fields ([Diagnostic Logging](strat-logging-spec.md)).
 - **Epoch safety:** Off-lock HTTP operations racing a vault switch fail deterministically with HTTP `409 Conflict` (`stale_vault_epoch`).
 - **Tauri-only exclusions (never exposed over HTTP):** Desktop `context.systemFs` OS filesystem/device/process operations (HTTP reports all-false capabilities) and per-plugin OS secret storage (`plugin_*_secret*`, returning `transport_unavailable`).
 - **Embedded desktop mode (`ServerHostMode::Embedded`):** Runs in-process on Linux and Windows sharing live `CoreBridge` and lock telemetry (`ServerState::from_shared_bridge`, manual or `global:server.auto_start`; excluded on Android). Remote vault switches, exclusions, and plugin policies are locked by default (Section 1.6).
@@ -61,7 +63,7 @@ Atomic disk persistence (Stage 3 in `MutationCoordinator`) is the commit point; 
 - **Paginated entities (`POST /api/entities/page`):** `limit <= 200`, `offset`, `"offset:<N>"` cursor -> `EntityPageDto` (`400` `invalid_identifier` on bad cursor). `POST /api/entities/list` stays backward-compatible.
 - **Paginated files (`POST /api/files/page`):** `folderPrefix`, `recursive`, `limit <= 1_000`, `offset`, `cursor` -> `VaultFilePageDto`. `GET /api/files` stays backward-compatible.
 - **Declarative `POST /api/query`:** Accepts `{ "query": VaultQueryDto }` or flattened `VaultQueryDto` (`entities` or `blocks`) over WAL `IndexReadPool` (100% parameterized, zero raw SQL; `400` `invalid_query`, `503` `index_degraded`).
-- **`VaultQuery` bounds:** `limit 1..=200` (default `50`), `offset <= 250_000`, depth `<= 8`, predicates `<= 64`, `in <= 64`, sort `<= 4`, select `<= 64`, values `<= 1_024` B, params `<= 512`.
+- **`VaultQuery` bounds:** `limit 1..=200` (default `50`), `offset <= 250_000`, depth `<= 8`, predicates `<= 64`, total filter AST nodes `<= MAX_QUERY_FILTER_NODES` (`128`), `in <= 64`, sort `<= 4`, select `<= 64`, values `<= 1_024` B, params `<= 512`.
 - **Lock telemetry:** `GET /api/diagnostics/lock-telemetry` and `POST /api/diagnostics/lock-telemetry/reset` return bounded `CoreBridge` wait/hold latency stats (excluded from MCP).
 - **API contract opt-in:** [`docs/contracts/api-contract.json`](../contracts/api-contract.json) ([`api-overview.md`](../contracts/api-overview.md)) is the SSOT. HTTP routes and MCP tools MUST NOT auto-expose from `CoreApi`.
 - **Parity gates:** `scripts/check-rules.py` and contract tests enforce parity across `CoreBridge`, Tauri, HTTP, MCP, `frontend/transport/`, and `runtime_transport.d.ts`.

@@ -8,7 +8,7 @@
 
 import { UI_TOKENS, getActiveTheme } from "../stratomicon-ui/theme_helpers.js";
 import { fetchPluginAssetText, fetchUiKitStylesText } from "../transport/plugin_assets.js";
-import { appendPackageVersionQuery } from "./helpers.js";
+import { ByteBoundedLruMap, appendPackageVersionQuery } from "./helpers.js";
 import { PLUGIN_BRIDGE_PROTOCOL, SANDBOX_BASE_STYLES } from "./sandbox_crypto.js";
 import { loadPluginModuleGraph, normalizeContainedModulePath } from "./sandbox_modules.js";
 
@@ -20,15 +20,20 @@ const ALLOWED_SANDBOX_FRAME_URLS = new Set([
 const ALL_SANDBOX_THEME_VARS = Object.freeze(Object.values(UI_TOKENS));
 const HOST_BOUND_FETCH_CACHE = new WeakMap();
 const MAX_CACHED_PLUGIN_ASSETS = 256;
+const MAX_CACHED_PLUGIN_GRAPHS = 128;
+const MAX_CACHED_REWRITTEN_MODULES = 512;
+export const MAX_PLUGIN_ASSET_TEXT_CACHE_BYTES = 8 * 1024 * 1024;
+export const MAX_PLUGIN_MODULE_GRAPH_CACHE_BYTES = 8 * 1024 * 1024;
+export const MAX_PLUGIN_REWRITTEN_MODULE_CACHE_BYTES = 8 * 1024 * 1024;
 const MAX_SANDBOX_RUNTIME_CACHE_ENTRIES = 16;
 const PLUGIN_ASSET_INFLIGHT_CACHE = new WeakMap();
-const PLUGIN_ASSET_TEXT_CACHE = new WeakMap();
-const PLUGIN_MODULE_GRAPH_CACHE = new WeakMap();
-const PLUGIN_REWRITTEN_MODULE_CACHE = new WeakMap();
+const PLUGIN_CACHE_BUCKETS_BY_FETCHER = new WeakMap();
 const SANDBOX_RUNTIME_ENTRY_PATH = "plugin-host/sandbox_kit_entry.js";
 const SANDBOX_RUNTIME_GRAPH_CACHE = new WeakMap();
 const SANDBOX_RUNTIME_GRAPH_INFLIGHT = new WeakMap();
 const THEME_PAYLOAD_CACHE = new WeakMap();
+/** @type {Set<WeakRef<{ graphCache: ByteBoundedLruMap<string, Readonly<{ entryPath: string, modules: ReadonlyArray<import("./sandbox_modules.js").RewrittenPluginModule> }>>, rewriteCache: ByteBoundedLruMap<string, import("./sandbox_modules.js").RewrittenPluginModule>, textCache: ByteBoundedLruMap<string, string> }> | { graphCache: ByteBoundedLruMap<string, Readonly<{ entryPath: string, modules: ReadonlyArray<import("./sandbox_modules.js").RewrittenPluginModule> }>>, rewriteCache: ByteBoundedLruMap<string, import("./sandbox_modules.js").RewrittenPluginModule>, textCache: ByteBoundedLruMap<string, string> }>} */
+const TRACKED_PLUGIN_CACHE_BUCKETS = new Set();
 
 /**
  * Reads and caches the active theme polarity, reduced-motion preference, and Tier 2 CSS
@@ -135,6 +140,26 @@ export function createPluginModuleFetcher(options) {
 }
 
 /**
+ * Evicts all cached raw asset texts, rewritten ES modules, and transitive module graphs belonging
+ * to `pluginId` across every active asset fetcher cache bucket.
+ * @param {string} pluginId Plugin identifier to evict.
+ * @returns {number} Total evicted cache entries across text, rewrite, and graph caches.
+ */
+export function evictPluginAssetCaches(pluginId) {
+    if (typeof pluginId !== "string" || pluginId.length === 0) {
+        return 0;
+    }
+    const prefix = `${pluginId}\u0000`;
+    let removed = 0;
+    for (const bucket of collectLivePluginCacheBuckets()) {
+        removed += bucket.textCache.deleteByPrefix(prefix);
+        removed += bucket.rewriteCache.deleteByPrefix(prefix);
+        removed += bucket.graphCache.deleteByPrefix(prefix);
+    }
+    return removed;
+}
+
+/**
  * Returns hash-scoped rewrite and full-graph cache bindings for verified external plugin packages
  * so repeated block mounts and window opens reuse frozen rewritten ES modules and complete module
  * graphs without re-fetching or re-lexing vendor bundles.
@@ -154,19 +179,10 @@ export function getPluginModuleRewriteCache(plugin, fetchAsset) {
     if (packageSha256 === null || typeof fetchAsset !== "function") {
         return { graphCache: null, rewriteCache: null, rewriteCacheKeyPrefix: null };
     }
-    let cacheForFetcher = PLUGIN_REWRITTEN_MODULE_CACHE.get(fetchAsset);
-    if (!cacheForFetcher) {
-        cacheForFetcher = new Map();
-        PLUGIN_REWRITTEN_MODULE_CACHE.set(fetchAsset, cacheForFetcher);
-    }
-    let graphCacheForFetcher = PLUGIN_MODULE_GRAPH_CACHE.get(fetchAsset);
-    if (!graphCacheForFetcher) {
-        graphCacheForFetcher = new Map();
-        PLUGIN_MODULE_GRAPH_CACHE.set(fetchAsset, graphCacheForFetcher);
-    }
+    const bucket = getOrCreatePluginCacheBucket(fetchAsset);
     return {
-        graphCache: graphCacheForFetcher,
-        rewriteCache: cacheForFetcher,
+        graphCache: bucket.graphCache,
+        rewriteCache: bucket.rewriteCache,
         rewriteCacheKeyPrefix: `${String(plugin?.id ?? "")}\u0000${packageSha256}`,
     };
 }
@@ -346,16 +362,18 @@ export async function initializeSandboxSession(context) {
         }
     }
 
+    const isBackgroundSurface = surface === "background";
     const hostFetch = resolveHostFetchImpl(globalObject);
     /** @type {Promise<string | null>} */
-    const uiKitFetchPromise =
-        uiKitStylesSource === null && baseHref && hostFetch !== null
-            ? fetchUiKitStylesText({
-                  baseHref,
-                  fetchImpl: hostFetch,
-                  signal: fetchAbortController.signal,
-              }).catch(() => null)
-            : Promise.resolve(uiKitStylesSource);
+    const uiKitFetchPromise = isBackgroundSurface
+        ? Promise.resolve(null)
+        : uiKitStylesSource === null && baseHref && hostFetch !== null
+          ? fetchUiKitStylesText({
+                baseHref,
+                fetchImpl: hostFetch,
+                signal: fetchAbortController.signal,
+            }).catch(() => null)
+          : Promise.resolve(uiKitStylesSource);
 
     /** @type {Promise<{ entryPath: string, modules: Array<import("./sandbox_modules.js").RewrittenPluginModule> } | null>} */
     const sandboxRuntimeFetchPromise =
@@ -689,6 +707,88 @@ export function serializeNomContextSnapshot(nomContext, surface = null) {
     return snapshot;
 }
 
+/**
+ * Clears cached external plugin raw asset texts, rewritten ES modules, and transitive module
+ * graphs across every active asset fetcher cache bucket to reclaim host memory during idle trims.
+ * @returns {number} Total cleared cache entries across text, rewrite, and graph caches.
+ */
+export function trimPluginAssetCaches() {
+    let cleared = 0;
+    for (const bucket of collectLivePluginCacheBuckets()) {
+        cleared += bucket.textCache.trimToBytes(0);
+        cleared += bucket.rewriteCache.trimToBytes(0);
+        cleared += bucket.graphCache.trimToBytes(0);
+    }
+    return cleared;
+}
+
+function collectLivePluginCacheBuckets() {
+    const liveBuckets = [];
+    for (const entry of [...TRACKED_PLUGIN_CACHE_BUCKETS]) {
+        if (typeof WeakRef === "function" && entry instanceof WeakRef) {
+            const deref = entry.deref();
+            if (deref === undefined) {
+                TRACKED_PLUGIN_CACHE_BUCKETS.delete(entry);
+            } else {
+                liveBuckets.push(deref);
+            }
+        } else {
+            liveBuckets.push(entry);
+        }
+    }
+    return liveBuckets;
+}
+
+function getOrCreatePluginCacheBucket(fetchAsset) {
+    let bucket = PLUGIN_CACHE_BUCKETS_BY_FETCHER.get(fetchAsset);
+    if (bucket !== undefined) {
+        return bucket;
+    }
+    bucket = {
+        graphCache: new ByteBoundedLruMap({
+            maxBytes: MAX_PLUGIN_MODULE_GRAPH_CACHE_BYTES,
+            maxEntries: MAX_CACHED_PLUGIN_GRAPHS,
+            measureBytes: measureModuleGraphBytes,
+        }),
+        rewriteCache: new ByteBoundedLruMap({
+            maxBytes: MAX_PLUGIN_REWRITTEN_MODULE_CACHE_BYTES,
+            maxEntries: MAX_CACHED_REWRITTEN_MODULES,
+            measureBytes: measureRewrittenModuleBytes,
+        }),
+        textCache: new ByteBoundedLruMap({
+            maxBytes: MAX_PLUGIN_ASSET_TEXT_CACHE_BYTES,
+            maxEntries: MAX_CACHED_PLUGIN_ASSETS,
+            measureBytes: (assetText) => (typeof assetText === "string" ? assetText.length : 0),
+        }),
+    };
+    PLUGIN_CACHE_BUCKETS_BY_FETCHER.set(fetchAsset, bucket);
+    TRACKED_PLUGIN_CACHE_BUCKETS.add(typeof WeakRef === "function" ? new WeakRef(bucket) : bucket);
+    return bucket;
+}
+
+function measureModuleGraphBytes(graph) {
+    if (!graph || !Array.isArray(graph.modules)) {
+        return 0;
+    }
+    let total = 0;
+    for (const mod of graph.modules) {
+        total += measureRewrittenModuleBytes(mod);
+    }
+    return total;
+}
+
+function measureRewrittenModuleBytes(mod) {
+    if (!mod || typeof mod !== "object") {
+        return 0;
+    }
+    const sourceLength = typeof mod.source === "string" ? mod.source.length : 0;
+    const depsOverhead = Array.isArray(mod.staticDeps) ? mod.staticDeps.length * 32 : 0;
+    const spansOverhead = Array.isArray(mod.staticReplacements)
+        ? mod.staticReplacements.length * 32
+        : 0;
+    return sourceLength + depsOverhead + spansOverhead;
+}
+
 function awaitSharedInflightAsset(inflightEntry, callerSignal, onAllWaitersAborted) {
     if (callerSignal?.aborted) {
         return Promise.reject(new Error("Plugin asset fetch aborted."));
@@ -766,17 +866,10 @@ function fetchCachedPluginAssetText(fetchAsset, plugin, assetPath, assetUrl, fet
     if (packageSha256 === null || typeof assetPath !== "string" || assetPath.length === 0) {
         return fetchAsset(assetUrl, fetchOptions);
     }
-    let cacheForFetcher = PLUGIN_ASSET_TEXT_CACHE.get(fetchAsset);
-    if (!cacheForFetcher) {
-        cacheForFetcher = new Map();
-        PLUGIN_ASSET_TEXT_CACHE.set(fetchAsset, cacheForFetcher);
-    }
+    const cacheForFetcher = getOrCreatePluginCacheBucket(fetchAsset).textCache;
     const cacheKey = `${String(plugin?.id ?? "")}\u0000${packageSha256}\u0000${assetPath}`;
     if (cacheForFetcher.has(cacheKey)) {
-        const cachedValue = cacheForFetcher.get(cacheKey);
-        cacheForFetcher.delete(cacheKey);
-        cacheForFetcher.set(cacheKey, cachedValue);
-        return Promise.resolve(cachedValue);
+        return Promise.resolve(cacheForFetcher.get(cacheKey));
     }
     let inflightForFetcher = PLUGIN_ASSET_INFLIGHT_CACHE.get(fetchAsset);
     if (!inflightForFetcher) {
@@ -797,12 +890,6 @@ function fetchCachedPluginAssetText(fetchAsset, plugin, assetPath, assetUrl, fet
                     inflightForFetcher.delete(cacheKey);
                 }
                 if (typeof assetText === "string") {
-                    if (cacheForFetcher.size >= MAX_CACHED_PLUGIN_ASSETS) {
-                        const oldestKey = cacheForFetcher.keys().next().value;
-                        if (oldestKey !== undefined) {
-                            cacheForFetcher.delete(oldestKey);
-                        }
-                    }
                     cacheForFetcher.set(cacheKey, assetText);
                 }
                 return assetText;

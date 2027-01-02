@@ -14,6 +14,7 @@ use stratomicon_ruleset::CompiledRegistry;
 use crate::error::CoreError;
 use crate::history::HistoryStore;
 use crate::index_health::IndexHealthSnapshot;
+use crate::logging::DeferredLogQueue;
 use crate::nom::{EntitySummary, IndexStats};
 use crate::storage::files::{FileStore, VaultFileEntry};
 use crate::storage::index::{IndexService, StartupRecoveryOutcome};
@@ -83,6 +84,7 @@ impl OpenVault {
             core_seeds,
             registry,
             Arc::new(PathExclusionSet::empty()),
+            None,
         )
     }
 
@@ -101,12 +103,12 @@ impl OpenVault {
         core_seeds: &[ActiveCoreVaultSeed],
         registry: &CompiledRegistry,
         exclusions: Arc<PathExclusionSet>,
+        log_queue: Option<&DeferredLogQueue>,
     ) -> Result<(Self, StartupRecoveryOutcome), CoreError> {
-        let files = Arc::new(FileStore::open_with_exclusions(
-            raw_vault_path,
-            core_seeds,
-            Arc::clone(&exclusions),
-        )?);
+        let files = Arc::new(
+            FileStore::open_with_exclusions(raw_vault_path, core_seeds, Arc::clone(&exclusions))?
+                .with_log_queue(log_queue.cloned()),
+        );
         let runtime_state_dir = match runtime_state_target {
             VaultRuntimeStateTarget::FixedDir(dir) => dir,
             VaultRuntimeStateTarget::LocalDataRoot(local_root) => {
@@ -115,13 +117,14 @@ impl OpenVault {
             }
         };
         let db_dir = StorageLayout::vault_db_dir_under(&runtime_state_dir);
-        let history = HistoryStore::new(&runtime_state_dir);
+        let history = HistoryStore::new(&runtime_state_dir).with_log_queue(log_queue.cloned());
         let sync_store = SyncLocalStore::new(&runtime_state_dir);
         let (index, recovery) = IndexService::open_with_recovery_and_exclusions(
             files.root_directory(),
             &db_dir,
             registry,
             exclusions,
+            log_queue,
         );
         Ok((
             Self {

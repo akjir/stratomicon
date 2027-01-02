@@ -23,8 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{
-    CoreApi, CoreError, CoreReadHandle, CoreReadSession, EventCallback, EventSubscriptionId,
-    LogFilterGate, LogLevel, LogSubsystem, McpEnabledGate, MutationSource, RuntimeMode,
+    format_duration_ms, CoreApi, CoreError, CoreReadHandle, CoreReadSession, EventCallback,
+    EventSubscriptionId, LogFilterGate, LogLevel, LogSubsystem, McpEnabledGate, MutationSource,
+    PerfTraceSpan, RuntimeMode,
 };
 
 use crate::telemetry::{
@@ -271,6 +272,17 @@ impl CoreBridge {
         self.read_handle.get()
     }
 
+    /// Returns true when core subsystem diagnostic logging currently accepts `Trace` events,
+    /// reading the lazily cached atomic filter gate without blocking on [`CoreApi`].
+    #[must_use]
+    pub(super) fn is_trace_enabled(&self) -> bool {
+        if self.core.is_poisoned() {
+            return false;
+        }
+        self.log_filter_gate()
+            .is_some_and(|gate| gate.allows_core(LogLevel::Trace))
+    }
+
     /// Executes a mutating [`CoreApi`] operation stamped with `self.source`, recording mutex wait
     /// and hold durations off-lock after releasing the guard.
     pub(super) fn mutate_core<T>(
@@ -278,17 +290,32 @@ impl CoreBridge {
         operation_name: &'static str,
         operation: impl FnOnce(&mut CoreApi) -> Result<T, CoreError>,
     ) -> Result<T, CoreBridgeError> {
+        let (outcome, ()) =
+            self.mutate_core_with_side_output(operation_name, |api| (operation(api), ()))?;
+        outcome
+    }
+
+    /// Executes a mutating [`CoreApi`] operation stamped with `self.source` that also produces a
+    /// side output `S` (such as deferred off-lock credential clears) even on `Err`, while
+    /// reporting the true `Result::is_ok()` status in bridge trace telemetry.
+    pub(super) fn mutate_core_with_side_output<T, S>(
+        &self,
+        operation_name: &'static str,
+        operation: impl FnOnce(&mut CoreApi) -> (Result<T, CoreError>, S),
+    ) -> Result<(Result<T, CoreBridgeError>, S), CoreBridgeError> {
         let wait_started = Instant::now();
         let mut core = self.lock_core()?;
         let acquired = Instant::now();
         let wait_ns = duration_to_ns(acquired.saturating_duration_since(wait_started));
-        let outcome = core.with_mutation_source(self.source, operation);
+        let (outcome, side_output) = core.with_mutation_source(self.source, operation);
         drop(core);
         let hold_ns = duration_to_ns(acquired.elapsed());
+        let ok = outcome.is_ok();
         self.telemetry
             .record(operation_name, LockAccessKind::Write, wait_ns, hold_ns);
         self.maybe_log_slow_lock(operation_name, LockAccessKind::Write, wait_ns, hold_ns);
-        Ok(outcome?)
+        self.maybe_log_bridge_trace(operation_name, LockAccessKind::Write, wait_ns, hold_ns, ok);
+        Ok((outcome.map_err(CoreBridgeError::from), side_output))
     }
 
     /// Executes a read-only [`CoreApi`] operation, recording mutex wait and hold durations
@@ -305,10 +332,50 @@ impl CoreBridge {
         let outcome = operation(&core);
         drop(core);
         let hold_ns = duration_to_ns(acquired.elapsed());
+        let ok = outcome.is_ok();
         self.telemetry
             .record(operation_name, LockAccessKind::Read, wait_ns, hold_ns);
         self.maybe_log_slow_lock(operation_name, LockAccessKind::Read, wait_ns, hold_ns);
+        self.maybe_log_bridge_trace(operation_name, LockAccessKind::Read, wait_ns, hold_ns, ok);
         Ok(outcome?)
+    }
+
+    /// Emits a zero-allocation-when-disabled `Trace` latency record for non-logging bridge calls.
+    fn maybe_log_bridge_trace(
+        &self,
+        operation_name: &'static str,
+        access_kind: LockAccessKind,
+        wait_ns: u64,
+        hold_ns: u64,
+        ok: bool,
+    ) {
+        if is_logging_bridge_operation(operation_name) || !self.is_trace_enabled() {
+            return;
+        }
+        let wait_micros = wait_ns / 1_000;
+        let hold_micros = hold_ns / 1_000;
+        let total_micros = wait_micros.saturating_add(hold_micros);
+        let formatted_ms = format_duration_ms(total_micros);
+        let access_label = match access_kind {
+            LockAccessKind::ParallelRead => "parallel_read",
+            LockAccessKind::Read => "read",
+            LockAccessKind::Write => "write",
+        };
+        let _ = self.log_event_lazy(
+            LogLevel::Trace,
+            LogSubsystem::Transport,
+            "transport.bridge.call",
+            None,
+            |fields| {
+                fields.insert("operation".to_owned(), operation_name.to_owned());
+                fields.insert("access_kind".to_owned(), access_label.to_owned());
+                fields.insert("wait_us".to_owned(), wait_micros.to_string());
+                fields.insert("hold_us".to_owned(), hold_micros.to_string());
+                fields.insert("duration_ms".to_owned(), formatted_ms);
+                fields.insert("duration_us".to_owned(), total_micros.to_string());
+                fields.insert("ok".to_owned(), ok.to_string());
+            },
+        );
     }
 
     /// Emits a cooldown-throttled `WARN` log when a non-logging `CoreApi` mutex wait or hold
@@ -379,11 +446,33 @@ impl CoreBridge {
             return Err(CoreBridgeError::StateUnavailable);
         }
         if let Some(handle) = self.read_handle_nonblocking() {
+            let trace_span = PerfTraceSpan::start_if(
+                !is_logging_bridge_operation(operation_name) && self.is_trace_enabled(),
+            );
             let session = handle.begin_read();
             let outcome = parallel_operation(&session);
             let wait_ns = session.sync_wait_ns();
+            let ok = outcome.is_ok();
             self.telemetry
                 .record(operation_name, LockAccessKind::ParallelRead, wait_ns, 0);
+            trace_span.finish_with(|elapsed_micros, formatted_ms| {
+                let wait_micros = wait_ns / 1_000;
+                let _ = self.log_event_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Transport,
+                    "transport.bridge.call",
+                    None,
+                    |fields| {
+                        fields.insert("operation".to_owned(), operation_name.to_owned());
+                        fields.insert("access_kind".to_owned(), "parallel_read".to_owned());
+                        fields.insert("wait_us".to_owned(), wait_micros.to_string());
+                        fields.insert("hold_us".to_owned(), "0".to_owned());
+                        fields.insert("duration_ms".to_owned(), formatted_ms);
+                        fields.insert("duration_us".to_owned(), elapsed_micros.to_string());
+                        fields.insert("ok".to_owned(), ok.to_string());
+                    },
+                );
+            });
             return Ok(outcome?);
         }
         self.read_core(operation_name, fallback_operation)

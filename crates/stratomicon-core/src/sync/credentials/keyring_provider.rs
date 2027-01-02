@@ -12,14 +12,16 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 use stratomicon_library::{sanitize_single_line_label, sha256_hex};
 
+use crate::secret_store::wipe_bytes;
 use crate::sync::error::SyncError;
 use crate::sync::webdav_config::validate_webdav_username;
 
 use super::{
     apply_configured_username, is_valid_bearer_token, resolve_env_webdav_auth,
-    CredentialStorageStatus, HostSecretStore, HostSecretStoreError, InMemoryCredentialStore,
-    SecretString, SyncCredentialProvider, WebDavAuth, MAX_CREDENTIAL_FALLBACK_REASON_BYTES,
-    MAX_HOST_SECRET_RECORD_BYTES, OS_KEYRING_RETRY_COOLDOWN_SECS,
+    CredentialStorageStatus, DeferredCredentialClear, HostSecretStore, HostSecretStoreError,
+    InMemoryCredentialStore, SecretString, SyncCredentialProvider, WebDavAuth,
+    MAX_CREDENTIAL_FALLBACK_REASON_BYTES, MAX_HOST_SECRET_RECORD_BYTES,
+    OS_KEYRING_RETRY_COOLDOWN_SECS,
 };
 
 /// Dedicated [`HostSecretStore`] namespace for vault `WebDAV` synchronization credentials.
@@ -74,7 +76,7 @@ pub struct OsKeyringCredentialProvider {
     host_store: Arc<dyn HostSecretStore>,
     retry_cooldown: Duration,
     session_fallback: InMemoryCredentialStore,
-    state: RwLock<KeyringProviderState>,
+    state: Arc<RwLock<KeyringProviderState>>,
 }
 
 impl OsKeyringCredentialProvider {
@@ -87,7 +89,7 @@ impl OsKeyringCredentialProvider {
             host_store,
             retry_cooldown: Duration::from_secs(OS_KEYRING_RETRY_COOLDOWN_SECS),
             session_fallback: InMemoryCredentialStore::new(),
-            state: RwLock::new(KeyringProviderState::default()),
+            state: Arc::new(RwLock::new(KeyringProviderState::default())),
         }
     }
 
@@ -104,7 +106,7 @@ impl OsKeyringCredentialProvider {
             host_store,
             retry_cooldown,
             session_fallback: InMemoryCredentialStore::new(),
-            state: RwLock::new(KeyringProviderState::default()),
+            state: Arc::new(RwLock::new(KeyringProviderState::default())),
         }
     }
 
@@ -321,6 +323,18 @@ impl Debug for OsKeyringCredentialProvider {
 
 impl SyncCredentialProvider for OsKeyringCredentialProvider {
     fn clear(&self, vault_key: &str) -> Result<bool, SyncError> {
+        let (cleared_local, deferred) = self.prepare_clear_off_lock(vault_key)?;
+        let cleared_keyring = match deferred {
+            Some(pending) => pending.execute_off_lock()?,
+            None => false,
+        };
+        Ok(cleared_local || cleared_keyring)
+    }
+
+    fn prepare_clear_off_lock(
+        &self,
+        vault_key: &str,
+    ) -> Result<(bool, Option<DeferredCredentialClear>), SyncError> {
         let cleared_session = self.session_fallback.clear(vault_key)?;
         let (newly_suppressed, clear_generation, clear_wipe_gen) = {
             let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
@@ -338,64 +352,21 @@ impl SyncCredentialProvider for OsKeyringCredentialProvider {
         let cleared_env = newly_suppressed && self.resolve_env_fallback(None).is_some();
 
         let account_key = webdav_account_key(vault_key);
-        let cleared_keyring = match self
-            .host_store
-            .delete_secret(WEBDAV_SECRET_NAMESPACE, &account_key)
-        {
-            Ok(deleted) => {
-                let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                if guard.vault_generation(vault_key) == clear_generation {
-                    guard.pending_delete_vaults.remove(vault_key);
-                    if guard.wipe_generation == clear_wipe_gen {
-                        guard
-                            .keyring_cache
-                            .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
-                    }
-                    guard.vault_fallback_reasons.remove(vault_key);
-                    guard.last_unavailable = None;
-                }
-                deleted
-            }
-            Err(HostSecretStoreError::NotFound) => {
-                let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                if guard.vault_generation(vault_key) == clear_generation {
-                    guard.pending_delete_vaults.remove(vault_key);
-                    if guard.wipe_generation == clear_wipe_gen {
-                        guard
-                            .keyring_cache
-                            .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
-                    }
-                    guard.vault_fallback_reasons.remove(vault_key);
-                    guard.last_unavailable = None;
-                }
-                false
-            }
-            Err(HostSecretStoreError::Unavailable { detail }) => {
-                let reason = format_clear_unavailable_reason(&detail);
-                let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                if guard.vault_generation(vault_key) == clear_generation {
-                    guard.pending_delete_vaults.insert(vault_key.to_owned());
-                    guard
-                        .vault_fallback_reasons
-                        .insert(vault_key.to_owned(), reason.clone());
-                    guard.last_unavailable = Some((Instant::now(), reason));
-                }
-                false
-            }
-            Err(HostSecretStoreError::InvalidInput { detail }) => {
-                let reason = format_invalid_input_reason(&detail);
-                let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                if guard.vault_generation(vault_key) == clear_generation {
-                    guard.pending_delete_vaults.remove(vault_key);
-                    guard
-                        .vault_fallback_reasons
-                        .insert(vault_key.to_owned(), reason);
-                }
-                false
-            }
-        };
+        let host_store = Arc::clone(&self.host_store);
+        let state = Arc::clone(&self.state);
+        let owned_vault_key = vault_key.to_owned();
+        let deferred = DeferredCredentialClear::new(move || {
+            execute_keyring_delete(
+                host_store.as_ref(),
+                state.as_ref(),
+                &owned_vault_key,
+                &account_key,
+                clear_generation,
+                clear_wipe_gen,
+            )
+        });
 
-        Ok(cleared_session || cleared_keyring || cleared_env)
+        Ok((cleared_session || cleared_env, Some(deferred)))
     }
 
     fn has_credentials(&self, vault_key: &str) -> Result<bool, SyncError> {
@@ -662,7 +633,7 @@ fn decode_webdav_record(record: &SecretString) -> Result<WebDavAuth, String> {
                         })
                 } else {
                     let mut raw_bytes = token_raw.into_bytes();
-                    raw_bytes.fill(0);
+                    wipe_bytes(&mut raw_bytes);
                     Err(
                         "Stored OS keyring token is invalid. Re-enter credentials or clear them."
                             .to_owned(),
@@ -718,12 +689,76 @@ fn encode_webdav_record(auth: &WebDavAuth) -> Result<SecretString, SyncError> {
     })
 }
 
+/// Executes an external OS keyring deletion off-lock and reconciles generation-guarded cache state.
+fn execute_keyring_delete(
+    host_store: &dyn HostSecretStore,
+    state: &RwLock<KeyringProviderState>,
+    vault_key: &str,
+    account_key: &str,
+    clear_generation: u64,
+    clear_wipe_gen: u64,
+) -> Result<bool, SyncError> {
+    match host_store.delete_secret(WEBDAV_SECRET_NAMESPACE, account_key) {
+        Ok(deleted) => {
+            let mut guard = state.write().map_err(|_| lock_unavailable_error())?;
+            if guard.vault_generation(vault_key) == clear_generation {
+                guard.pending_delete_vaults.remove(vault_key);
+                if guard.wipe_generation == clear_wipe_gen {
+                    guard
+                        .keyring_cache
+                        .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
+                }
+                guard.vault_fallback_reasons.remove(vault_key);
+                guard.last_unavailable = None;
+            }
+            Ok(deleted)
+        }
+        Err(HostSecretStoreError::NotFound) => {
+            let mut guard = state.write().map_err(|_| lock_unavailable_error())?;
+            if guard.vault_generation(vault_key) == clear_generation {
+                guard.pending_delete_vaults.remove(vault_key);
+                if guard.wipe_generation == clear_wipe_gen {
+                    guard
+                        .keyring_cache
+                        .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
+                }
+                guard.vault_fallback_reasons.remove(vault_key);
+                guard.last_unavailable = None;
+            }
+            Ok(false)
+        }
+        Err(HostSecretStoreError::Unavailable { detail }) => {
+            let reason = format_clear_unavailable_reason(&detail);
+            let mut guard = state.write().map_err(|_| lock_unavailable_error())?;
+            if guard.vault_generation(vault_key) == clear_generation {
+                guard.pending_delete_vaults.insert(vault_key.to_owned());
+                guard
+                    .vault_fallback_reasons
+                    .insert(vault_key.to_owned(), reason.clone());
+                guard.last_unavailable = Some((Instant::now(), reason));
+            }
+            Ok(false)
+        }
+        Err(HostSecretStoreError::InvalidInput { detail }) => {
+            let reason = format_invalid_input_reason(&detail);
+            let mut guard = state.write().map_err(|_| lock_unavailable_error())?;
+            if guard.vault_generation(vault_key) == clear_generation {
+                guard.pending_delete_vaults.remove(vault_key);
+                guard
+                    .vault_fallback_reasons
+                    .insert(vault_key.to_owned(), reason);
+            }
+            Ok(false)
+        }
+    }
+}
+
 /// Overwrites transient secret string values (`"p"` and `"k"`) inside a JSON map before drop.
 fn wipe_json_secret_fields(object: &mut Map<String, Value>) {
     for key in ["p", "k"] {
         if let Some(Value::String(secret_value)) = object.remove(key) {
             let mut bytes = secret_value.into_bytes();
-            bytes.fill(0);
+            wipe_bytes(&mut bytes);
         }
     }
 }

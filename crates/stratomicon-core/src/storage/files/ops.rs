@@ -801,8 +801,8 @@ fn discover_vault_entries_with_mode(
                 extra_folders = extra_folders.saturating_add(output.folders.len());
                 outputs.push(output);
             }
-            discovered_files.reserve(extra_files);
-            discovered_folders.reserve(extra_folders);
+            discovered_files.reserve_exact(extra_files);
+            discovered_folders.reserve_exact(extra_folders);
             for output in outputs {
                 discovered_files.extend(output.files);
                 discovered_folders.extend(output.folders);

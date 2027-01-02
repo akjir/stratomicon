@@ -1,6 +1,6 @@
 # Stratomicon UI Design Language Specification
 
-**Version:** 0.16.0
+**Version:** 0.17.0
 **Status:** Active (companion visual design specification to [UI Framework](strat-ui-framework-spec.md))
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 **Normative Rule Prefix:** `STRAT-UI-*`
@@ -237,7 +237,7 @@ Single fixed **`4px` spatial grid** (`4..44px`) plus `2px` micro-steps (`2`, `6`
 | **Icon Controls** | `.icon-btn`, `.icon-tab-btn`, `.icon-btn-sm` | `30px` (`26px` `-sm`), `var(--radius-sm)`, `--surface-hover` hover, `--accent`/`--accent-soft` active. |
 | **Inputs & Selects** | `.text-input`, `.select-input`, `.text-area`, `.mono-input`, `.input-invalid` | `7px 9px`, `var(--radius-sm)`, `1px solid --border` on `--surface`; `.select-input` `padding-right: 30px` (`--select-chevron`). |
 | **Pills & Chips** | `.pill`, `.count-pill`, `.tag-chip`, `.shortcut-badge` | `999px` capsule (`2px 8px..9px`, `11..12px` `--text-muted` on `--surface-alt`); `4px` micro for mono/shortcuts. |
-| **Toggle Switch** | `.toggle-switch` + `.toggle-switch-thumb` | `38px x 22px` track (`--chrome-bg` / `--accent`), `16px` thumb translating `16px` in `140ms`. |
+| **Toggle Switch** | `.skit-toggle` + `.skit-toggle-thumb` (legacy alias `.toggle-switch` + `.toggle-switch-thumb`) | Universal `role="switch"` pill/bubble toggle (`38px x 22px` track `--chrome-bg` / `--accent`, `16px` thumb translating `16px` in `140ms`, `@media (forced-colors: active)` `forced-color-adjust: none` with `Canvas`/`ButtonText`/`Highlight`/`HighlightText`). Mandatory for ALL boolean toggles across Settings, toolbars, and drawers; raw `<input type="checkbox">` is reserved strictly for `.nom` document task checklists. |
 | **Context Menu** | `.context-menu`, `.context-menu-item`, `.context-menu-separator` | `196..280px`, `5px` padding, `var(--radius)`, `--surface` + `--shadow-popover`, items `6px 10px` (`5px` radius), max depth `4`. |
 | **Dialogs & Popovers** | `.shell-dialog` (`-sm` `400px`, `-md` `560px`, `-lg` `760px`), `.shell-popover` (`180..320px`) | `18px 20px`, `gap: 14px`, `var(--radius)`, `1px solid --border`, `--surface` + `--shadow-popover`; right-aligned footer (`gap: 8px`). |
 
@@ -301,13 +301,13 @@ Single fixed **`4px` spatial grid** (`4..44px`) plus `2px` micro-steps (`2`, `6`
 ### 10.2 Drawer, Inspector, Search, and Overlay UX Contract (`STRAT-UI-018`)
 
 - **Persistent Handles & Canonical Widgets:** Retain `<input>` DOM handles across async drawer refreshes (never `replaceChildren` over active inputs); use `createKeyValueList` (`<dl>`), `createChipList`, `createSearchInput` (hidden-when-empty clear + non-empty `Escape`), and `createEmptyState({ compact: true })`.
-- **Dialogs, Popovers & Menus:** Bind `aria-labelledby` on `role="dialog"`/`"alertdialog"`; mark prompt errors `.input-invalid`/`.skit-input-invalid` + `role="alert"` and clear on input; restore popover trigger focus and track ancestor scroll; support `Home`/`End` in context menus.
+- **Dialogs, Settings Modal, Popovers & Menus:** Bind `aria-labelledby` on `role="dialog"`/`"alertdialog"`; size the Settings modal to `min(920px, 92vw) x min(680px, 88vh)` with a vertically scrollable `.settings-nav` (`overflow-y: auto; scrollbar-gutter: stable; contain: layout paint;`); mark prompt errors `.input-invalid`/`.skit-input-invalid` + `role="alert"` and clear on input; restore popover trigger focus and track ancestor scroll; support `Home`/`End` in context menus.
 - **Combobox, Separators, Disclosures & Contrast:** Implement WAI-ARIA combobox (`role="combobox"`, `aria-controls`, `aria-expanded`, `aria-activedescendant`) on search palettes; make resize separators focusable (`tabIndex = 0`, `role="separator"`, `Arrow`/`Enter`); keep disclosure `<button aria-expanded>` sibling to row actions (no nested controls); provide `:focus-visible` everywhere plus `outline: 2px solid transparent` on inputs for `forced-colors: active`.
 
 ### 10.3 `stratomicon-ui` Adoption Mandate for Host Views and Plugins (`STRAT-UI-019`)
 
-- **Mandatory Kit Reuse:** Host Views (`frontend/views/`) and Core/External plugins (`context.ui.components`, 25 builders, 7 frozen namespaces) MUST adopt `stratomicon-ui` builders and `.skit-*` primitives instead of hand-rolling toggles, badges, banners, section headers, search inputs, KV/chip lists, status pills, tabs, toolbars, empty states, or virtual lists/grids.
-- **Visibility & Render Hygiene:** Media, canvas, PDF, and high-frequency views MUST wire `observeTileVisibility` (immediate pause on hide, buffer trim after grace delay) and `trimMemory()`. Apply `contain: layout paint` to scrollable/virtual containers, coalesce `ResizeObserver` via rAF, forbid layout-property CSS transitions (`left`/`top`/`width`/`height`) and `backdrop-filter`, and render `.nom` `app-media::video` and `app-media::audio` blocks as click-to-load facades (optional `poster` or `context.thumbnails` for video, zero eager `<video>`/`<audio>` preload).
+- **Mandatory Kit Reuse & Universal Switches:** Host Views (`frontend/views/`) and Core/External plugins (`context.ui.components`, 25 builders, 7 frozen namespaces) MUST adopt `stratomicon-ui` builders and `.skit-*` primitives instead of hand-rolling toggles, badges, banners, section headers, search inputs, KV/chip lists, status pills, tabs, toolbars, empty states, or virtual lists/grids. Every boolean UI toggle across Settings, toolbars, and drawers MUST render as a pill/bubble switch (`createToggle` / `.skit-toggle`, `role="switch"`, `@media (forced-colors: active)`); raw checkboxes stay reserved strictly for `.nom` document task checklists.
+- **Visibility, Render & Media Security Hygiene:** Media, canvas, PDF, and high-frequency views MUST wire `observeTileVisibility` (immediate pause on hide, buffer trim after grace delay) and `trimMemory()` (including `defineNomElement` `trimMemory()` delegation on `.nom` elements). Apply `contain: layout paint` to scrollable/virtual containers, coalesce `ResizeObserver` via rAF, forbid layout-property CSS transitions (`left`/`top`/`width`/`height`) and `backdrop-filter`, bound raster media canvases to `8192` px max edge and `33,554,432` px max area (`~128 MiB` RGBA), set `referrerPolicy="no-referrer"` on embedded PDF frames, and render `.nom` `app-media::video` and `app-media::audio` blocks as click-to-load facades (optional `poster` or `context.thumbnails` for video, zero eager `<video>`/`<audio>` preload).
 
 ## Appendix A: Normative Rule ID Index (`STRAT-UI-TRACE-001`)
 

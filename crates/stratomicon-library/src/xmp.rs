@@ -647,11 +647,11 @@ fn render_tag_properties_xml_with_prefixes(
 }
 
 /// Resolves a qualified XML name against the active `xmlns` stack with standard XMP fallback prefixes.
-fn resolve_qualified_name<'a>(
-    raw_name: &'a str,
-    stack: &[StackFrame<'_>],
-    local_ns: &[(String, String)],
-) -> (Option<&'a str>, &'a str, Option<String>) {
+fn resolve_qualified_name<'name, 'ns>(
+    raw_name: &'name str,
+    stack: &'ns [StackFrame<'_>],
+    local_ns: &'ns [(String, String)],
+) -> (Option<&'name str>, &'name str, Option<&'ns str>) {
     let (prefix, local) = match raw_name.split_once(':') {
         Some((prefix, local)) => (Some(prefix), local),
         None => (None, raw_name),
@@ -659,22 +659,22 @@ fn resolve_qualified_name<'a>(
     let lookup_prefix = prefix.unwrap_or("");
     for (bound_prefix, uri) in local_ns.iter().rev() {
         if bound_prefix == lookup_prefix {
-            return (prefix, local, Some(uri.clone()));
+            return (prefix, local, Some(uri.as_str()));
         }
     }
     for frame in stack.iter().rev() {
         for (bound_prefix, uri) in frame.namespaces.iter().rev() {
             if bound_prefix == lookup_prefix {
-                return (prefix, local, Some(uri.clone()));
+                return (prefix, local, Some(uri.as_str()));
             }
         }
     }
     let fallback_uri = match prefix {
-        Some("rdf") => Some(RDF_NAMESPACE.to_owned()),
-        Some("dc") => Some(DC_NAMESPACE.to_owned()),
-        Some("digiKam") => Some(DIGIKAM_NAMESPACE.to_owned()),
-        Some("lr") => Some(LR_NAMESPACE.to_owned()),
-        Some("MicrosoftPhoto") => Some(MICROSOFT_PHOTO_NAMESPACE.to_owned()),
+        Some("rdf") => Some(RDF_NAMESPACE),
+        Some("dc") => Some(DC_NAMESPACE),
+        Some("digiKam") => Some(DIGIKAM_NAMESPACE),
+        Some("lr") => Some(LR_NAMESPACE),
+        Some("MicrosoftPhoto") => Some(MICROSOFT_PHOTO_NAMESPACE),
         _ => None,
     };
     (prefix, local, fallback_uri)
@@ -867,6 +867,7 @@ fn insert_hierarchical_tag(
 fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpError> {
     let bytes = xml.as_bytes();
     let mut cursor: usize = 0;
+    let mut root_elements_seen: usize = 0;
     let mut token_count: usize = 0;
     let mut stack: Vec<StackFrame<'_>> = Vec::new();
     let mut active_li_buffer: Option<String> = None;
@@ -1001,7 +1002,10 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
 
         let is_self_closing = inside.ends_with('/');
         let header_body = if is_self_closing {
-            inside.trim_end_matches('/').trim()
+            inside
+                .strip_suffix('/')
+                .ok_or(XmpError::MalformedXml)?
+                .trim()
         } else {
             inside.trim()
         };
@@ -1010,8 +1014,14 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
             .find(|ch: char| ch.is_ascii_whitespace())
             .unwrap_or(header_body.len());
         let raw_name = header_body.get(..name_end).ok_or(XmpError::MalformedXml)?;
-        if raw_name.is_empty() {
+        if raw_name.is_empty() || raw_name.contains('/') {
             return Err(XmpError::MalformedXml);
+        }
+        if stack.is_empty() {
+            root_elements_seen = root_elements_seen.saturating_add(1);
+            if root_elements_seen > 1 {
+                return Err(XmpError::MalformedXml);
+            }
         }
         let attrs_raw = header_body.get(name_end..).unwrap_or_default();
         let attrs = parse_xml_attributes(attrs_raw)?;
@@ -1026,11 +1036,11 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
         }
 
         let (raw_prefix, local_name, ns_uri) = resolve_qualified_name(raw_name, &stack, &local_ns);
-        let is_rdf_root = ns_uri.as_deref() == Some(RDF_NAMESPACE) && local_name == "RDF";
-        let is_top_level_description = ns_uri.as_deref() == Some(RDF_NAMESPACE)
+        let is_rdf_root = ns_uri == Some(RDF_NAMESPACE) && local_name == "RDF";
+        let is_top_level_description = ns_uri == Some(RDF_NAMESPACE)
             && local_name == "Description"
             && stack.last().is_some_and(|frame| frame.is_rdf_root);
-        let is_rdf_li = ns_uri.as_deref() == Some(RDF_NAMESPACE) && local_name == "li";
+        let is_rdf_li = ns_uri == Some(RDF_NAMESPACE) && local_name == "li";
 
         if is_rdf_root {
             result.has_rdf_root = true;
@@ -1040,7 +1050,7 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
             .last()
             .is_some_and(|frame| frame.is_top_level_description);
         let tag_property = if parent_is_description {
-            classify_tag_property(ns_uri.as_deref(), local_name)
+            classify_tag_property(ns_uri, local_name)
         } else {
             None
         };
@@ -1055,7 +1065,7 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
                     continue;
                 }
                 let (_, attr_local, attr_ns) = resolve_qualified_name(attr.name, &stack, &local_ns);
-                let is_empty_about = attr_ns.as_deref() == Some(RDF_NAMESPACE)
+                let is_empty_about = attr_ns == Some(RDF_NAMESPACE)
                     && attr_local == "about"
                     && attr.value.is_empty();
                 if !is_empty_about {
@@ -1121,11 +1131,7 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
         }
 
         let canonical_el_name = if collect_non_tag_tokens {
-            Some(format_canonical_qname(
-                ns_uri.as_deref(),
-                local_name,
-                raw_name,
-            ))
+            Some(format_canonical_qname(ns_uri, local_name, raw_name))
         } else {
             None
         };
@@ -1141,8 +1147,7 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
                     continue;
                 }
                 let (_, attr_local, attr_ns) = resolve_qualified_name(attr.name, &stack, &local_ns);
-                let canonical_attr_name =
-                    format_canonical_qname(attr_ns.as_deref(), attr_local, attr.name);
+                let canonical_attr_name = format_canonical_qname(attr_ns, attr_local, attr.name);
                 canonical_attrs.push((canonical_attr_name, unescape_xml_entities(attr.value)?));
             }
             canonical_attrs.sort();
@@ -1188,7 +1193,7 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
         cursor = after_tag;
     }
 
-    if !stack.is_empty() || !result.has_rdf_root {
+    if !stack.is_empty() || root_elements_seen != 1 || !result.has_rdf_root {
         return Err(XmpError::MalformedXml);
     }
 
@@ -1709,5 +1714,52 @@ mod tests {
         assert!(cleared_extracted.has_foreign_metadata);
         assert_eq!(cleared_extracted.tags, Vec::<String>::new());
         assert!(!has_non_tag_xmp_difference(nested_xmp, &cleared).expect("non-tag diff 3"));
+    }
+
+    #[test]
+    fn rejects_double_slash_self_closing_tags_and_resolves_borrowed_namespaces() {
+        for malformed in [
+            b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\"//></rdf:RDF></x:xmpmeta>".as_slice(),
+            b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description//></rdf:RDF></x:xmpmeta>".as_slice(),
+            b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description / /></rdf:RDF></x:xmpmeta>".as_slice(),
+        ] {
+            assert_eq!(
+                extract_tags_from_xmp_bytes(malformed),
+                Err(XmpError::MalformedXml),
+                "double-slash self-closing tag must fail with MalformedXml"
+            );
+        }
+
+        let parent_stack = vec![StackFrame {
+            canonical_name: None,
+            is_rdf_li: false,
+            is_rdf_root: true,
+            is_top_level_description: false,
+            namespaces: vec![
+                ("p".to_owned(), "http://example.com/parent/".to_owned()),
+                ("shared".to_owned(), "http://example.com/outer/".to_owned()),
+            ],
+            raw_name: "rdf:RDF",
+            start_byte: 0,
+            tag_property: None,
+        }];
+        let local_ns = vec![("shared".to_owned(), "http://example.com/inner/".to_owned())];
+
+        assert_eq!(
+            resolve_qualified_name("shared:Item", &parent_stack, &local_ns),
+            (Some("shared"), "Item", Some("http://example.com/inner/"))
+        );
+        assert_eq!(
+            resolve_qualified_name("p:Field", &parent_stack, &local_ns),
+            (Some("p"), "Field", Some("http://example.com/parent/"))
+        );
+        assert_eq!(
+            resolve_qualified_name("dc:subject", &parent_stack, &local_ns),
+            (Some("dc"), "subject", Some(DC_NAMESPACE))
+        );
+        assert_eq!(
+            resolve_qualified_name("unknown:Node", &parent_stack, &local_ns),
+            (Some("unknown"), "Node", None)
+        );
     }
 }

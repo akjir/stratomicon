@@ -93,4 +93,4 @@ pub use crate::wasm_runtime::{
 };
 
 #[cfg(feature = "wasm-runtime")]
-pub use crate::wasm_runtime::WasmiEngine;
+pub use crate::wasm_runtime::{WasmExecutionMetrics, WasmiEngine};

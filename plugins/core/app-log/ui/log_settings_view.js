@@ -483,21 +483,56 @@ function buildSettingsToggle(documentObject, ui, signal, descriptor) {
     note.textContent = descriptor.description;
     info.append(label, note);
 
-    const checkbox = documentObject.createElement("input");
-    checkbox.id = descriptor.id;
-    checkbox.type = "checkbox";
-    checkbox.checked = Boolean(descriptor.checked);
-    checkbox.addEventListener("change", () => descriptor.onChange(Boolean(checkbox.checked)), {
-        signal,
-    });
-    row.append(info, checkbox);
-    return {
-        button: checkbox,
-        isChecked: () => Boolean(checkbox.checked),
-        root: row,
-        setChecked(next) {
-            checkbox.checked = Boolean(next);
+    let checked = Boolean(descriptor.checked);
+    const button = documentObject.createElement("button");
+    button.id = descriptor.id;
+    button.type = "button";
+    button.className = "skit-toggle";
+    button.setAttribute("role", "switch");
+    button.setAttribute("aria-checked", String(checked));
+    button.setAttribute("aria-label", descriptor.label);
+    const thumb = documentObject.createElement("span");
+    thumb.className = "skit-toggle-thumb";
+    button.appendChild(thumb);
+
+    const setChecked = (next) => {
+        checked = Boolean(next);
+        button.setAttribute("aria-checked", String(checked));
+    };
+    Object.defineProperty(button, "checked", {
+        configurable: true,
+        get: () => checked,
+        set: (next) => {
+            setChecked(next);
         },
+    });
+    button.addEventListener(
+        "click",
+        () => {
+            if (button.disabled) {
+                return;
+            }
+            setChecked(!checked);
+            descriptor.onChange(checked);
+        },
+        { signal }
+    );
+    button.addEventListener(
+        "change",
+        () => {
+            if (button.disabled) {
+                return;
+            }
+            descriptor.onChange(checked);
+        },
+        { signal }
+    );
+    row.append(info, button);
+    return {
+        button,
+        isChecked: () => checked,
+        root: row,
+        setChecked,
     };
 }
 

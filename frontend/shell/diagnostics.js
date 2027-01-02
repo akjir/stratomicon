@@ -30,6 +30,11 @@ const MAX_EXTENSION_CHARS = 16;
 const MAX_RAW_CLASS_SCAN_CHARS = 512;
 const MAX_SHELL_DIAGNOSTICS_PER_SECOND = 12;
 const MAX_SHELL_TRACE_DIAGNOSTICS_PER_SECOND = 64;
+const NOOP_PERF_SPAN = Object.freeze({
+    end() {
+        return false;
+    },
+});
 const REDACTED_KEY_PATTERN =
     /(?:pass(?:word|phrase)?|secret|token|auth(?:orization)?|credential|cookie|api[_-]?key|private[_-]?key)/i;
 const SAFE_CLASS_TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
@@ -252,21 +257,28 @@ export function logShellDiagnosticLazy(
 }
 
 /**
- * Captures the immediate focus initiator metadata on `state` only when `trace` capture is active,
- * guaranteeing zero allocations and zero DOM traversal on normal focus paths.
+ * Captures the immediate focus initiator trigger on `state` (always-on, zero-allocation) and
+ * records element metadata only when `trace` capture is active, guaranteeing zero heap allocations
+ * and zero DOM traversal on normal focus paths.
  * @param {ShellHostState | null | undefined} state Shared shell host state.
  * @param {string} trigger Focus trigger identifier (e.g. `pointerdown`, `hover-pointermove`, `focusin`).
  * @param {unknown} [target] Optional DOM event target or focused element.
  */
 export function recordPendingFocusTrace(state, trigger, target = null) {
-    if (!state || !shouldEmitShellDiagnostic(state, "trace")) {
+    if (!state) {
+        return;
+    }
+    const normalizedTrigger =
+        typeof trigger === "string" && trigger.length > 0 ? trigger : "store";
+    state.pendingFocusTrigger = normalizedTrigger;
+    if (!shouldEmitShellDiagnostic(state, "trace")) {
         return;
     }
     const described = describeDiagnosticElement(target);
     state.pendingFocusTraceMeta = {
         targetClass: described.className,
         targetTag: described.tag,
-        trigger: sanitizeDiagnosticText(trigger, 48) || "store",
+        trigger: sanitizeDiagnosticText(normalizedTrigger, 48) || "store",
     };
 }
 
@@ -360,6 +372,51 @@ export function shouldEmitShellDiagnostic(state, level) {
         return state.loggingEnabled === true && captureRank <= levelRank;
     }
     return true;
+}
+
+/**
+ * Starts a monotonic trace-level performance span that allocates zero objects and records nothing
+ * when `trace` capture is inactive on `state`. Calling `end(fields, message)` emits one `trace`
+ * diagnostic containing `duration_ms` when elapsed time meets or exceeds `thresholdMs`.
+ * @param {ShellHostState | { disposed?: boolean, loggingEnabled?: boolean, loggingLevel?: string, loggingPolicySynced?: boolean, transport?: StratomiconTransport | null } | null | undefined} state Shared shell host state.
+ * @param {string} tag Diagnostic subsystem tag (`core`, `index`, `plugin`, `transport`, `ui`, etc.).
+ * @param {string} eventName Machine-readable dotted event name.
+ * @param {number} [thresholdMs] Optional minimum duration threshold in milliseconds (default `0`).
+ * @returns {Readonly<{ end: (fields?: Record<string, unknown> | (() => Record<string, unknown> | null) | null, message?: string | null) => boolean }>}
+ */
+export function startShellPerfSpan(state, tag, eventName, thresholdMs = 0) {
+    if (!shouldEmitShellDiagnostic(state, "trace")) {
+        return NOOP_PERF_SPAN;
+    }
+    const minDurationMs =
+        typeof thresholdMs === "number" && Number.isFinite(thresholdMs) && thresholdMs > 0
+            ? thresholdMs
+            : 0;
+    const startMs = readMonotonicNowMs();
+    let ended = false;
+    return {
+        end(fieldsOrBuilder = null, message = null) {
+            if (ended) {
+                return false;
+            }
+            ended = true;
+            if (!shouldEmitShellDiagnostic(state, "trace")) {
+                return false;
+            }
+            const durationMs =
+                Math.max(0, Math.round((readMonotonicNowMs() - startMs) * 100) / 100);
+            if (durationMs < minDurationMs) {
+                return false;
+            }
+            const extraFields =
+                typeof fieldsOrBuilder === "function" ? fieldsOrBuilder() : fieldsOrBuilder;
+            const mergedFields =
+                extraFields && typeof extraFields === "object" && !Array.isArray(extraFields)
+                    ? { ...extraFields, duration_ms: durationMs }
+                    : { duration_ms: durationMs };
+            return logShellDiagnostic(state, "trace", tag, eventName, mergedFields, message);
+        },
+    };
 }
 
 /**
@@ -457,6 +514,17 @@ function normalizeShellLoggingLevel(rawLevel) {
     return VALID_LEVELS.has(normalized)
         ? /** @type {"debug" | "error" | "info" | "trace" | "warn"} */ (normalized)
         : "info";
+}
+
+/**
+ * Reads a monotonic high-resolution timestamp in milliseconds, falling back to `Date.now()`.
+ * @returns {number}
+ */
+function readMonotonicNowMs() {
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
 }
 
 /**

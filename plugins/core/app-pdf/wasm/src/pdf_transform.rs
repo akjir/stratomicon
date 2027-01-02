@@ -41,6 +41,17 @@ const JSON_SLICE_SUFFIX: &str = ",\"t\":\"slice\"}";
 const JSON_STR_PART_SUFFIX: &str = "\"}";
 const JSON_SUFFIX: &str = "]}";
 
+/// Minimum JSON envelope byte overhead outside the `parts` array items (`objectCount`,
+/// `outputByteLength`, `pageCount`, and `"parts":[...]`) used for incremental recipe cap checks.
+const MIN_RECIPE_JSON_ENVELOPE_BYTES: usize = JSON_PREFIX_OBJECT_COUNT.len()
+    + 1
+    + JSON_MID_OUTPUT_BYTE_LENGTH.len()
+    + 1
+    + JSON_MID_PAGE_COUNT.len()
+    + 1
+    + JSON_MID_PARTS.len()
+    + JSON_SUFFIX.len();
+
 /// Safe `/Catalog` keys preserved on the synthesized output catalog.
 const PRESERVED_CATALOG_KEYS: [&str; 4] = ["Lang", "PageLayout", "PageMode", "ViewerPreferences"];
 
@@ -280,7 +291,7 @@ where
             .ok_or(PdfTransformError::DamagedPdf)?;
         let rebuilt_page = build_emitted_page_dict(
             source_dict,
-            &page_entry.inherited,
+            page_entry.inherited.as_deref(),
             page_entry.rotation,
             spec.rotate_delta,
         );
@@ -392,8 +403,8 @@ where
 
     let mut builder = PlanBuilder::new();
     let version = doc.pdf_version.as_deref().unwrap_or("1.7");
-    builder.push_literal(&format!("%PDF-{version}\n"));
-    builder.push_hex("25E2E3CFD30A");
+    builder.push_literal(&format!("%PDF-{version}\n"))?;
+    builder.push_hex("25E2E3CFD30A")?;
 
     let mut xref_offsets: Vec<usize> = Vec::with_capacity(total_objects);
 
@@ -407,7 +418,7 @@ where
         serialize_pdf_value_ascii(&value, &object_remap, &mut catalog_text);
     }
     catalog_text.push_str(" >>\nendobj\n");
-    builder.push_literal(&catalog_text);
+    builder.push_literal(&catalog_text)?;
 
     // Object 2: Pages root
     xref_offsets.push(builder.current_offset);
@@ -419,7 +430,7 @@ where
         let _ = write!(pages_text, "{} 0 R", first_page_id + idx);
     }
     let _ = write!(pages_text, "] /Count {page_count_u32} >>\nendobj\n");
-    builder.push_literal(&pages_text);
+    builder.push_literal(&pages_text)?;
 
     // Objects 3..: Emitted /Page dictionaries
     for (index, page_dict) in emitted_page_dicts.iter().enumerate() {
@@ -428,7 +439,7 @@ where
         let mut text = format!("{new_id} 0 obj\n");
         serialize_page_dict_with_parent(page_dict, pages_id, &object_remap, &mut text);
         text.push_str("\nendobj\n");
-        builder.push_literal(&text);
+        builder.push_literal(&text)?;
     }
 
     // Reachable resource/content/font/image objects
@@ -442,7 +453,7 @@ where
                 let mut text = format!("{new_id} 0 obj\n");
                 serialize_pdf_value_ascii(value, &object_remap, &mut text);
                 text.push_str("\nendobj\n");
-                builder.push_literal(&text);
+                builder.push_literal(&text)?;
             }
             LoadedObject::Stream {
                 dict,
@@ -452,9 +463,9 @@ where
                 let mut header = format!("{new_id} 0 obj\n");
                 serialize_stream_dict_with_length(dict, *stream_length, &object_remap, &mut header);
                 header.push_str("\nstream\n");
-                builder.push_literal(&header);
+                builder.push_literal(&header)?;
                 builder.push_slice(*stream_offset, *stream_length)?;
-                builder.push_literal("\nendstream\nendobj\n");
+                builder.push_literal("\nendstream\nendobj\n")?;
             }
         }
     }
@@ -462,7 +473,7 @@ where
     // Optional /Info object
     if let (Some(assigned_info_id), Some(info_body)) = (info_id, info_object_ascii) {
         xref_offsets.push(builder.current_offset);
-        builder.push_literal(&format!("{assigned_info_id} 0 obj\n{info_body}\nendobj\n"));
+        builder.push_literal(&format!("{assigned_info_id} 0 obj\n{info_body}\nendobj\n"))?;
     }
 
     // Classic xref + trailer + startxref + %%EOF
@@ -480,7 +491,7 @@ where
         let _ = write!(trailer_text, " /Info {assigned_info_id} 0 R");
     }
     let _ = write!(trailer_text, " >>\nstartxref\n{xref_start}\n%%EOF\n");
-    builder.push_literal(&trailer_text);
+    builder.push_literal(&trailer_text)?;
 
     if builder.current_offset > MAX_OUTPUT_PDF_BYTES {
         return Err(PdfTransformError::OutputTooLarge);
@@ -498,9 +509,11 @@ where
     Ok(plan)
 }
 
-/// Accumulates coalesced pure-ASCII literals, hex markers, and source byte slices with exact offsets.
+/// Accumulates coalesced pure-ASCII literals, hex markers, and source byte slices while enforcing
+/// [`MAX_OUTPUT_PDF_BYTES`] and [`MAX_RECIPE_JSON_BYTES`] incrementally on every push.
 struct PlanBuilder {
     current_offset: usize,
+    encoded_parts_json_bytes: usize,
     parts: Vec<PdfPlanPart>,
 }
 
@@ -508,22 +521,71 @@ impl PlanBuilder {
     const fn new() -> Self {
         Self {
             current_offset: 0,
+            encoded_parts_json_bytes: 0,
             parts: Vec::new(),
         }
     }
 
-    fn push_hex(&mut self, hex: &str) {
-        self.current_offset = self.current_offset.saturating_add(hex.len() / 2);
+    fn push_hex(&mut self, hex: &str) -> Result<(), PdfTransformError> {
+        let byte_len = hex.len() / 2;
+        let next_offset = self
+            .current_offset
+            .checked_add(byte_len)
+            .ok_or(PdfTransformError::OutputTooLarge)?;
+        if next_offset > MAX_OUTPUT_PDF_BYTES {
+            return Err(PdfTransformError::OutputTooLarge);
+        }
+        let comma_len = usize::from(!self.parts.is_empty());
+        let part_json_len = comma_len
+            .saturating_add(JSON_HEX_PREFIX.len())
+            .saturating_add(hex.len())
+            .saturating_add(JSON_STR_PART_SUFFIX.len());
+        let next_json_bytes = self
+            .encoded_parts_json_bytes
+            .checked_add(part_json_len)
+            .ok_or(PdfTransformError::PlanTooLarge)?;
+        if next_json_bytes.saturating_add(MIN_RECIPE_JSON_ENVELOPE_BYTES) > MAX_RECIPE_JSON_BYTES {
+            return Err(PdfTransformError::PlanTooLarge);
+        }
+        self.current_offset = next_offset;
+        self.encoded_parts_json_bytes = next_json_bytes;
         self.parts.push(PdfPlanPart::Hex(hex.to_owned()));
+        Ok(())
     }
 
-    fn push_literal(&mut self, ascii: &str) {
-        self.current_offset = self.current_offset.saturating_add(ascii.len());
+    fn push_literal(&mut self, ascii: &str) -> Result<(), PdfTransformError> {
+        let next_offset = self
+            .current_offset
+            .checked_add(ascii.len())
+            .ok_or(PdfTransformError::OutputTooLarge)?;
+        if next_offset > MAX_OUTPUT_PDF_BYTES {
+            return Err(PdfTransformError::OutputTooLarge);
+        }
+        let escaped_len = json::escaped_json_str_len(ascii);
+        let coalesces = matches!(self.parts.last(), Some(PdfPlanPart::Literal(_)));
+        let delta_json_bytes = if coalesces {
+            escaped_len
+        } else {
+            usize::from(!self.parts.is_empty())
+                .saturating_add(JSON_LIT_PREFIX.len())
+                .saturating_add(escaped_len)
+                .saturating_add(JSON_STR_PART_SUFFIX.len())
+        };
+        let next_json_bytes = self
+            .encoded_parts_json_bytes
+            .checked_add(delta_json_bytes)
+            .ok_or(PdfTransformError::PlanTooLarge)?;
+        if next_json_bytes.saturating_add(MIN_RECIPE_JSON_ENVELOPE_BYTES) > MAX_RECIPE_JSON_BYTES {
+            return Err(PdfTransformError::PlanTooLarge);
+        }
+        self.current_offset = next_offset;
+        self.encoded_parts_json_bytes = next_json_bytes;
         if let Some(PdfPlanPart::Literal(existing)) = self.parts.last_mut() {
             existing.push_str(ascii);
         } else {
             self.parts.push(PdfPlanPart::Literal(ascii.to_owned()));
         }
+        Ok(())
     }
 
     fn push_slice(&mut self, offset: usize, length: usize) -> Result<(), PdfTransformError> {
@@ -534,10 +596,26 @@ impl PlanBuilder {
         if next_offset > MAX_OUTPUT_PDF_BYTES {
             return Err(PdfTransformError::OutputTooLarge);
         }
-        self.current_offset = next_offset;
         if length > 0 {
+            let part_json_len = usize::from(!self.parts.is_empty())
+                .saturating_add(JSON_SLICE_PREFIX.len())
+                .saturating_add(decimal_usize_len(length))
+                .saturating_add(JSON_SLICE_MID_OFFSET.len())
+                .saturating_add(decimal_usize_len(offset))
+                .saturating_add(JSON_SLICE_SUFFIX.len());
+            let next_json_bytes = self
+                .encoded_parts_json_bytes
+                .checked_add(part_json_len)
+                .ok_or(PdfTransformError::PlanTooLarge)?;
+            if next_json_bytes.saturating_add(MIN_RECIPE_JSON_ENVELOPE_BYTES)
+                > MAX_RECIPE_JSON_BYTES
+            {
+                return Err(PdfTransformError::PlanTooLarge);
+            }
+            self.encoded_parts_json_bytes = next_json_bytes;
             self.parts.push(PdfPlanPart::Slice { length, offset });
         }
+        self.current_offset = next_offset;
         Ok(())
     }
 }
@@ -545,7 +623,7 @@ impl PlanBuilder {
 /// Builds an emitted `/Page` dictionary propagating inherited attributes and applying `rotate_delta`.
 fn build_emitted_page_dict(
     source_dict: &PdfValue,
-    inherited: &crate::pdf_doc::InheritedPageAttrs,
+    inherited: Option<&crate::pdf_doc::InheritedPageAttrs>,
     current_rotation: u16,
     rotate_delta: u16,
 ) -> PdfValue {
@@ -574,19 +652,21 @@ fn build_emitted_page_dict(
     if !has_type {
         entries.insert(0, (b"Type".to_vec(), PdfValue::Name(b"Page".to_vec())));
     }
-    if !has_media_box {
-        if let Some(media_box) = &inherited.media_box {
-            entries.push((b"MediaBox".to_vec(), media_box.clone()));
+    if let Some(attrs) = inherited {
+        if !has_media_box {
+            if let Some(media_box) = &attrs.media_box {
+                entries.push((b"MediaBox".to_vec(), media_box.clone()));
+            }
         }
-    }
-    if !has_crop_box {
-        if let Some(crop_box) = &inherited.crop_box {
-            entries.push((b"CropBox".to_vec(), crop_box.clone()));
+        if !has_crop_box {
+            if let Some(crop_box) = &attrs.crop_box {
+                entries.push((b"CropBox".to_vec(), crop_box.clone()));
+            }
         }
-    }
-    if !has_resources {
-        if let Some(resources) = &inherited.resources {
-            entries.push((b"Resources".to_vec(), resources.clone()));
+        if !has_resources {
+            if let Some(resources) = &attrs.resources {
+                entries.push((b"Resources".to_vec(), resources.clone()));
+            }
         }
     }
 
@@ -1320,6 +1400,47 @@ mod tests {
         assert_eq!(
             reinspected.info.author.as_deref(),
             Some("Indirect Info Author")
+        );
+    }
+
+    #[test]
+    fn plan_builder_enforces_recipe_json_and_output_pdf_caps_incrementally() {
+        let mut builder = PlanBuilder::new();
+        let chunk = "a".repeat(64 * 1024);
+        let mut hit_plan_too_large = false;
+        for _ in 0..32 {
+            match builder.push_literal(&chunk) {
+                Ok(()) => {}
+                Err(PdfTransformError::PlanTooLarge) => {
+                    hit_plan_too_large = true;
+                    break;
+                }
+                Err(other) => {
+                    assert_eq!(
+                        other,
+                        PdfTransformError::PlanTooLarge,
+                        "unexpected builder error"
+                    );
+                }
+            }
+        }
+        assert!(
+            hit_plan_too_large,
+            "push_literal must reject oversized recipe JSON incrementally"
+        );
+        assert!(
+            builder.encoded_parts_json_bytes <= MAX_RECIPE_JSON_BYTES,
+            "builder must stop growing before exceeding MAX_RECIPE_JSON_BYTES"
+        );
+
+        let mut slice_builder = PlanBuilder::new();
+        slice_builder
+            .push_slice(0, MAX_OUTPUT_PDF_BYTES)
+            .expect("exact output cap slice fits");
+        assert_eq!(
+            slice_builder.push_literal("x"),
+            Err(PdfTransformError::OutputTooLarge),
+            "push_literal past MAX_OUTPUT_PDF_BYTES must fail immediately"
         );
     }
 }

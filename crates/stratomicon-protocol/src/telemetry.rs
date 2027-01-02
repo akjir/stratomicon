@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -130,10 +131,115 @@ pub struct LockTelemetrySnapshotDto {
     pub writes: LockStatsDto,
 }
 
+/// Lock-free aggregate counters for one disjoint lock access kind (`parallel_reads`,
+/// `writer_locked_reads`, or `writes`) so parallel read recording never blocks on a mutex.
+#[derive(Debug, Default)]
+struct AtomicAggregateStats {
+    count: AtomicU64,
+    max_hold_ns: AtomicU64,
+    max_wait_ns: AtomicU64,
+    sum_hold_ns_hi: AtomicU64,
+    sum_hold_ns_lo: AtomicU64,
+    sum_wait_ns_hi: AtomicU64,
+    sum_wait_ns_lo: AtomicU64,
+    wait_over_20ms_count: AtomicU64,
+    wait_over_5ms_count: AtomicU64,
+}
+
+impl AtomicAggregateStats {
+    /// Atomically accumulates one `(wait_ns, hold_ns)` observation without blocking.
+    fn record(&self, wait_ns: u64, hold_ns: u64) {
+        self.count.fetch_add(1, AtomicOrdering::Relaxed);
+        add_u128_relaxed(&self.sum_wait_ns_lo, &self.sum_wait_ns_hi, wait_ns);
+        add_u128_relaxed(&self.sum_hold_ns_lo, &self.sum_hold_ns_hi, hold_ns);
+        self.max_wait_ns.fetch_max(wait_ns, AtomicOrdering::Relaxed);
+        self.max_hold_ns.fetch_max(hold_ns, AtomicOrdering::Relaxed);
+        if wait_ns > CONTENTION_THRESHOLD_5MS_NS {
+            self.wait_over_5ms_count
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        if wait_ns > CONTENTION_THRESHOLD_20MS_NS {
+            self.wait_over_20ms_count
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Resets all atomic aggregate counters to zero.
+    fn reset(&self) {
+        self.count.store(0, AtomicOrdering::Relaxed);
+        self.sum_wait_ns_lo.store(0, AtomicOrdering::Relaxed);
+        self.sum_wait_ns_hi.store(0, AtomicOrdering::Relaxed);
+        self.sum_hold_ns_lo.store(0, AtomicOrdering::Relaxed);
+        self.sum_hold_ns_hi.store(0, AtomicOrdering::Relaxed);
+        self.max_wait_ns.store(0, AtomicOrdering::Relaxed);
+        self.max_hold_ns.store(0, AtomicOrdering::Relaxed);
+        self.wait_over_5ms_count.store(0, AtomicOrdering::Relaxed);
+        self.wait_over_20ms_count.store(0, AtomicOrdering::Relaxed);
+    }
+
+    /// Captures a point-in-time aggregate snapshot.
+    fn snapshot(&self) -> AggregateSnapshot {
+        AggregateSnapshot {
+            count: self.count.load(AtomicOrdering::Relaxed),
+            max_hold_ns: self.max_hold_ns.load(AtomicOrdering::Relaxed),
+            max_wait_ns: self.max_wait_ns.load(AtomicOrdering::Relaxed),
+            sum_hold_ns: load_u128_relaxed(&self.sum_hold_ns_lo, &self.sum_hold_ns_hi),
+            sum_wait_ns: load_u128_relaxed(&self.sum_wait_ns_lo, &self.sum_wait_ns_hi),
+            wait_over_20ms_count: self.wait_over_20ms_count.load(AtomicOrdering::Relaxed),
+            wait_over_5ms_count: self.wait_over_5ms_count.load(AtomicOrdering::Relaxed),
+        }
+    }
+}
+
+/// Point-in-time snapshot of lock-free aggregate counters combined across access kinds.
+#[derive(Clone, Copy, Default)]
+struct AggregateSnapshot {
+    count: u64,
+    max_hold_ns: u64,
+    max_wait_ns: u64,
+    sum_hold_ns: u128,
+    sum_wait_ns: u128,
+    wait_over_20ms_count: u64,
+    wait_over_5ms_count: u64,
+}
+
+impl AggregateSnapshot {
+    /// Merges two disjoint aggregate counter snapshots exactly.
+    const fn merge(self, other: Self) -> Self {
+        Self {
+            count: self.count.saturating_add(other.count),
+            max_hold_ns: if self.max_hold_ns >= other.max_hold_ns {
+                self.max_hold_ns
+            } else {
+                other.max_hold_ns
+            },
+            max_wait_ns: if self.max_wait_ns >= other.max_wait_ns {
+                self.max_wait_ns
+            } else {
+                other.max_wait_ns
+            },
+            sum_hold_ns: self.sum_hold_ns.saturating_add(other.sum_hold_ns),
+            sum_wait_ns: self.sum_wait_ns.saturating_add(other.sum_wait_ns),
+            wait_over_20ms_count: self
+                .wait_over_20ms_count
+                .saturating_add(other.wait_over_20ms_count),
+            wait_over_5ms_count: self
+                .wait_over_5ms_count
+                .saturating_add(other.wait_over_5ms_count),
+        }
+    }
+}
+
 /// Thread-safe, memory-bounded recorder capturing [`crate::CoreBridge`] mutex wait and hold times.
+///
+/// Aggregate counters update lock-free via [`AtomicU64`] so parallel read paths never stall behind
+/// telemetry mutex contention; rolling percentile windows update best-effort via `try_lock`.
 #[derive(Debug, Default)]
 pub struct LockTelemetryRecorder {
+    parallel_reads: AtomicAggregateStats,
     state: Mutex<TelemetryState>,
+    writer_locked_reads: AtomicAggregateStats,
+    writes: AtomicAggregateStats,
 }
 
 impl LockTelemetryRecorder {
@@ -141,11 +247,15 @@ impl LockTelemetryRecorder {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            parallel_reads: AtomicAggregateStats::default(),
             state: Mutex::new(TelemetryState::new()),
+            writer_locked_reads: AtomicAggregateStats::default(),
+            writes: AtomicAggregateStats::default(),
         }
     }
 
-    /// Records one completed lock acquisition and release sample off-lock.
+    /// Records one completed lock acquisition and release sample off-lock without blocking on
+    /// telemetry mutex contention.
     pub fn record(
         &self,
         operation: &'static str,
@@ -153,11 +263,14 @@ impl LockTelemetryRecorder {
         wait_ns: u64,
         hold_ns: u64,
     ) {
-        let mut guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.record(operation, access_kind, wait_ns, hold_ns);
+        match access_kind {
+            LockAccessKind::ParallelRead => self.parallel_reads.record(wait_ns, hold_ns),
+            LockAccessKind::Read => self.writer_locked_reads.record(wait_ns, hold_ns),
+            LockAccessKind::Write => self.writes.record(wait_ns, hold_ns),
+        }
+        if let Ok(mut guard) = self.state.try_lock() {
+            guard.record(operation, access_kind, wait_ns, hold_ns);
+        }
     }
 
     /// Clears all counters and rolling sample windows and returns the fresh empty snapshot.
@@ -167,8 +280,15 @@ impl LockTelemetryRecorder {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        self.parallel_reads.reset();
+        self.writer_locked_reads.reset();
+        self.writes.reset();
         guard.reset();
-        guard.snapshot()
+        guard.snapshot(
+            AggregateSnapshot::default(),
+            AggregateSnapshot::default(),
+            AggregateSnapshot::default(),
+        )
     }
 
     /// Captures a point-in-time structured snapshot of aggregate and per-operation lock metrics.
@@ -178,7 +298,10 @@ impl LockTelemetryRecorder {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.snapshot()
+        let parallel = self.parallel_reads.snapshot();
+        let writer_reads = self.writer_locked_reads.snapshot();
+        let writes = self.writes.snapshot();
+        guard.snapshot(parallel, writer_reads, writes)
     }
 }
 
@@ -263,9 +386,9 @@ impl StatsAccumulator {
         self.wait_samples_ns.clear();
     }
 
-    /// Projects accumulated counters and sorted rolling percentiles into [`LockStatsDto`].
-    fn snapshot(&self) -> LockStatsDto {
-        if self.count == 0 {
+    /// Projects rolling percentile samples combined with authoritative lock-free aggregate counters.
+    fn snapshot_with_aggregate(&self, aggregate: AggregateSnapshot) -> LockStatsDto {
+        if aggregate.count == 0 {
             return LockStatsDto::default();
         }
         let mut sorted_wait = self.wait_samples_ns.clone();
@@ -273,16 +396,16 @@ impl StatsAccumulator {
         let mut sorted_hold = self.hold_samples_ns.clone();
         sorted_hold.sort_unstable();
 
-        let count_u128 = u128::from(self.count);
-        let avg_wait_ns = self.sum_wait_ns / count_u128;
-        let avg_hold_ns = self.sum_hold_ns / count_u128;
+        let count_u128 = u128::from(aggregate.count);
+        let avg_wait_ns = aggregate.sum_wait_ns / count_u128;
+        let avg_hold_ns = aggregate.sum_hold_ns / count_u128;
 
         LockStatsDto {
             avg_hold_ms: nanos_to_ms(avg_hold_ns),
             avg_wait_ms: nanos_to_ms(avg_wait_ns),
-            count: self.count,
-            max_hold_ms: nanos_to_ms(u128::from(self.max_hold_ns)),
-            max_wait_ms: nanos_to_ms(u128::from(self.max_wait_ns)),
+            count: aggregate.count,
+            max_hold_ms: nanos_to_ms(u128::from(aggregate.max_hold_ns)),
+            max_wait_ms: nanos_to_ms(u128::from(aggregate.max_wait_ns)),
             p50_hold_ms: nanos_to_ms(u128::from(percentile_sorted(&sorted_hold, 50))),
             p50_wait_ms: nanos_to_ms(u128::from(percentile_sorted(&sorted_wait, 50))),
             p95_hold_ms: nanos_to_ms(u128::from(percentile_sorted(&sorted_hold, 95))),
@@ -290,13 +413,26 @@ impl StatsAccumulator {
             p99_hold_ms: nanos_to_ms(u128::from(percentile_sorted(&sorted_hold, 99))),
             p99_wait_ms: nanos_to_ms(u128::from(percentile_sorted(&sorted_wait, 99))),
             sample_count: sorted_wait.len(),
-            total_hold_ms: nanos_to_ms(self.sum_hold_ns),
-            total_wait_ms: nanos_to_ms(self.sum_wait_ns),
-            wait_over_20ms_count: self.wait_over_20ms_count,
-            wait_over_20ms_ratio: ratio_u64(self.wait_over_20ms_count, self.count),
-            wait_over_5ms_count: self.wait_over_5ms_count,
-            wait_over_5ms_ratio: ratio_u64(self.wait_over_5ms_count, self.count),
+            total_hold_ms: nanos_to_ms(aggregate.sum_hold_ns),
+            total_wait_ms: nanos_to_ms(aggregate.sum_wait_ns),
+            wait_over_20ms_count: aggregate.wait_over_20ms_count,
+            wait_over_20ms_ratio: ratio_u64(aggregate.wait_over_20ms_count, aggregate.count),
+            wait_over_5ms_count: aggregate.wait_over_5ms_count,
+            wait_over_5ms_ratio: ratio_u64(aggregate.wait_over_5ms_count, aggregate.count),
         }
+    }
+
+    /// Projects accumulated counters and sorted rolling percentiles into [`LockStatsDto`].
+    fn snapshot(&self) -> LockStatsDto {
+        self.snapshot_with_aggregate(AggregateSnapshot {
+            count: self.count,
+            max_hold_ns: self.max_hold_ns,
+            max_wait_ns: self.max_wait_ns,
+            sum_hold_ns: self.sum_hold_ns,
+            sum_wait_ns: self.sum_wait_ns,
+            wait_over_20ms_count: self.wait_over_20ms_count,
+            wait_over_5ms_count: self.wait_over_5ms_count,
+        })
     }
 }
 
@@ -371,7 +507,14 @@ impl TelemetryState {
     }
 
     /// Produces a deterministic [`LockTelemetrySnapshotDto`] sorted by cumulative hold duration.
-    fn snapshot(&self) -> LockTelemetrySnapshotDto {
+    fn snapshot(
+        &self,
+        parallel_agg: AggregateSnapshot,
+        writer_reads_agg: AggregateSnapshot,
+        writes_agg: AggregateSnapshot,
+    ) -> LockTelemetrySnapshotDto {
+        let reads_agg = parallel_agg.merge(writer_reads_agg);
+        let overall_agg = reads_agg.merge(writes_agg);
         let mut operations: Vec<LockOperationStatsDto> = self
             .operations
             .iter()
@@ -396,12 +539,14 @@ impl TelemetryState {
         LockTelemetrySnapshotDto {
             operation_window_capacity: OPERATION_TELEMETRY_WINDOW_CAPACITY,
             operations,
-            overall: self.overall.snapshot(),
-            parallel_reads: self.parallel_reads.snapshot(),
-            reads: self.reads.snapshot(),
+            overall: self.overall.snapshot_with_aggregate(overall_agg),
+            parallel_reads: self.parallel_reads.snapshot_with_aggregate(parallel_agg),
+            reads: self.reads.snapshot_with_aggregate(reads_agg),
             window_capacity: LOCK_TELEMETRY_WINDOW_CAPACITY,
-            writer_locked_reads: self.writer_locked_reads.snapshot(),
-            writes: self.writes.snapshot(),
+            writer_locked_reads: self
+                .writer_locked_reads
+                .snapshot_with_aggregate(writer_reads_agg),
+            writes: self.writes.snapshot_with_aggregate(writes_agg),
         }
     }
 }
@@ -416,6 +561,21 @@ impl Default for TelemetryState {
 #[must_use]
 pub(crate) fn duration_to_ns(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Atomically adds `delta` to a split 128-bit counter `(lo, hi)` using lock-free carry propagation.
+fn add_u128_relaxed(lo: &AtomicU64, hi: &AtomicU64, delta: u64) {
+    let previous = lo.fetch_add(delta, AtomicOrdering::Relaxed);
+    if previous.checked_add(delta).is_none() {
+        hi.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Loads a split 128-bit counter `(lo, hi)` into a `u128`.
+fn load_u128_relaxed(lo: &AtomicU64, hi: &AtomicU64) -> u128 {
+    let high = u128::from(hi.load(AtomicOrdering::Relaxed));
+    let low = u128::from(lo.load(AtomicOrdering::Relaxed));
+    (high << 64) | low
 }
 
 /// Converts nanoseconds into milliseconds without lossy integer-to-float casts.
@@ -526,5 +686,22 @@ mod tests {
         assert!((snapshot.overall.max_hold_ms - 50.0).abs() < 1e-6);
         // Rolling p99 reflects the recent 0.1ms samples.
         assert!((snapshot.overall.p99_hold_ms - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn record_updates_lock_free_aggregates_without_blocking_when_window_mutex_is_held() {
+        let recorder = LockTelemetryRecorder::new();
+        let held_guard = recorder.state.lock().expect("lock telemetry window");
+        recorder.record("get_entity", LockAccessKind::ParallelRead, 7_000_000, 0);
+        recorder.record("get_entity", LockAccessKind::ParallelRead, 25_000_000, 0);
+        drop(held_guard);
+
+        let snapshot = recorder.snapshot();
+        assert_eq!(snapshot.parallel_reads.count, 2);
+        assert_eq!(snapshot.reads.count, 2);
+        assert_eq!(snapshot.overall.count, 2);
+        assert_eq!(snapshot.parallel_reads.wait_over_5ms_count, 2);
+        assert_eq!(snapshot.parallel_reads.wait_over_20ms_count, 1);
+        assert!((snapshot.parallel_reads.max_wait_ms - 25.0).abs() < 1e-6);
     }
 }

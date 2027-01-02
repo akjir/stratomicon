@@ -7,7 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::inflate::{
     apply_pdf_predictor, inflate_zlib, PdfDecodeParms, MAX_INFLATED_STREAM_BYTES,
@@ -63,6 +65,9 @@ const OBJ_STM_ENTRY_ACCOUNTED_BYTES: usize = 8;
 /// Maximum trailing window scanned for `startxref` and `%%EOF`.
 const TAIL_SEARCH_WINDOW: usize = 32 * 1024;
 
+/// Parsed classic ASCII `xref` section outcome: `(prev_offset, xref_stm_offset, free_ids)`.
+type ClassicXrefOutcome = (Option<usize>, Option<usize>, BTreeSet<u32>);
+
 /// One resolved indirect object location from classic `xref` or `/Type /XRef`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum XrefEntry {
@@ -96,11 +101,20 @@ pub(crate) struct InheritedPageAttrs {
     pub(crate) rotate: Option<i64>,
 }
 
+/// Controls which inherited `/Pages` attributes are materialized during `/Pages` tree traversal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PdfLoadMode {
+    /// Inspection mode: retains only geometry (`MediaBox`) and `Rotate`; skips `CropBox`/`Resources` clones.
+    Inspect,
+    /// Transform mode: retains shared `Rc<InheritedPageAttrs>` for ancestor `/Pages` attributes.
+    Transform,
+}
+
 /// Resolved leaf `/Page` entry from the document's `/Pages` tree.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ResolvedPageEntry {
     pub(crate) height_pt: Option<f64>,
-    pub(crate) inherited: InheritedPageAttrs,
+    pub(crate) inherited: Option<Rc<InheritedPageAttrs>>,
     pub(crate) obj_num: u32,
     pub(crate) rotation: u16,
     pub(crate) width_pt: Option<f64>,
@@ -184,8 +198,24 @@ impl<F> PdfDocument<F>
 where
     F: FnMut(usize, &mut [u8]) -> Option<usize>,
 {
-    /// Loads header, tail, cross-reference tables/streams, `/Catalog`, `/Pages`, and `/Info`.
+    /// Loads header, tail, cross-reference tables/streams, `/Catalog`, `/Pages`, and `/Info`
+    /// retaining shared inherited `/Pages` attributes for transform planning.
     pub(crate) fn load(total_size: usize, read_slice: F) -> Result<Self, PdfLoadError> {
+        Self::load_with_mode(total_size, read_slice, PdfLoadMode::Transform)
+    }
+
+    /// Loads header, tail, cross-reference tables/streams, `/Catalog`, `/Pages`, and `/Info`
+    /// for metadata inspection without cloning `/CropBox` or `/Resources` dictionaries.
+    pub(crate) fn load_for_inspect(total_size: usize, read_slice: F) -> Result<Self, PdfLoadError> {
+        Self::load_with_mode(total_size, read_slice, PdfLoadMode::Inspect)
+    }
+
+    /// Shared structural loader parameterized by [`PdfLoadMode`].
+    fn load_with_mode(
+        total_size: usize,
+        read_slice: F,
+        mode: PdfLoadMode,
+    ) -> Result<Self, PdfLoadError> {
         let mut doc = Self {
             active_loads: BTreeSet::new(),
             all_pages_node_ids: BTreeSet::new(),
@@ -253,12 +283,7 @@ where
                     catalog.dict_get("Pages").and_then(PdfValue::as_ref)
                 {
                     let mut visited = BTreeSet::new();
-                    let _ = doc.collect_pages_tree(
-                        pages_obj_num,
-                        &InheritedPageAttrs::default(),
-                        0,
-                        &mut visited,
-                    );
+                    let _ = doc.collect_pages_tree(pages_obj_num, None, 0, mode, &mut visited);
                 }
                 doc.catalog_dict = Some(catalog);
             }
@@ -511,12 +536,14 @@ where
         }
     }
 
-    /// Recursively collects leaf `/Page` entries from the `/Pages` tree with cycle detection.
+    /// Recursively collects leaf `/Page` entries from the `/Pages` tree with cycle detection,
+    /// sharing ancestor [`InheritedPageAttrs`] via [`Rc`] and skipping leaf/inspect-only clones.
     fn collect_pages_tree(
         &mut self,
         node_obj_num: u32,
-        inherited: &InheritedPageAttrs,
+        inherited: Option<&Rc<InheritedPageAttrs>>,
         depth: usize,
+        mode: PdfLoadMode,
         visited: &mut BTreeSet<u32>,
     ) -> Result<(), PdfLoadError> {
         if depth >= MAX_PAGES_TREE_DEPTH
@@ -530,27 +557,41 @@ where
         };
         let node_type = node_dict.dict_get("Type").and_then(PdfValue::as_name);
 
-        let next_inherited = InheritedPageAttrs {
-            crop_box: node_dict
-                .dict_get("CropBox")
-                .cloned()
-                .or_else(|| inherited.crop_box.clone()),
-            media_box: node_dict
-                .dict_get("MediaBox")
-                .cloned()
-                .or_else(|| inherited.media_box.clone()),
-            resources: node_dict
-                .dict_get("Resources")
-                .cloned()
-                .or_else(|| inherited.resources.clone()),
-            rotate: node_dict
-                .dict_get("Rotate")
-                .and_then(PdfValue::as_i64)
-                .or(inherited.rotate),
-        };
-
         if node_type == Some("Pages") || node_dict.dict_get("Kids").is_some() {
             self.all_pages_node_ids.insert(node_obj_num);
+            let media_box_override = node_dict.dict_get("MediaBox");
+            let rotate_override = node_dict.dict_get("Rotate").and_then(PdfValue::as_i64);
+            let (crop_box_override, resources_override) = match mode {
+                PdfLoadMode::Inspect => (None, None),
+                PdfLoadMode::Transform => (
+                    node_dict.dict_get("CropBox"),
+                    node_dict.dict_get("Resources"),
+                ),
+            };
+
+            let updated_inherited = if crop_box_override.is_some()
+                || media_box_override.is_some()
+                || resources_override.is_some()
+                || rotate_override.is_some()
+            {
+                let parent = inherited.map(Rc::as_ref);
+                Some(Rc::new(InheritedPageAttrs {
+                    crop_box: crop_box_override
+                        .cloned()
+                        .or_else(|| parent.and_then(|attrs| attrs.crop_box.clone())),
+                    media_box: media_box_override
+                        .cloned()
+                        .or_else(|| parent.and_then(|attrs| attrs.media_box.clone())),
+                    resources: resources_override
+                        .cloned()
+                        .or_else(|| parent.and_then(|attrs| attrs.resources.clone())),
+                    rotate: rotate_override.or_else(|| parent.and_then(|attrs| attrs.rotate)),
+                }))
+            } else {
+                None
+            };
+            let child_inherited = updated_inherited.as_ref().or(inherited);
+
             let kids_value = match node_dict.dict_get("Kids") {
                 Some(raw_kids) => self.resolve_indirect_value(raw_kids)?,
                 None => None,
@@ -558,7 +599,13 @@ where
             if let Some(kids_array) = kids_value.as_ref().and_then(PdfValue::as_array) {
                 for kid in kids_array {
                     if let Some((kid_obj_num, _)) = kid.as_ref() {
-                        self.collect_pages_tree(kid_obj_num, &next_inherited, depth + 1, visited)?;
+                        self.collect_pages_tree(
+                            kid_obj_num,
+                            child_inherited,
+                            depth + 1,
+                            mode,
+                            visited,
+                        )?;
                     }
                 }
             }
@@ -566,16 +613,28 @@ where
         }
 
         if node_type == Some("Page") {
-            let effective_media_box = match next_inherited.media_box.as_ref() {
+            let media_box_ref = node_dict
+                .dict_get("MediaBox")
+                .or_else(|| inherited.and_then(|attrs| attrs.media_box.as_ref()));
+            let effective_media_box = match media_box_ref {
                 Some(raw_box) => self.resolve_indirect_value(raw_box)?,
                 None => None,
             };
             let (width_pt, height_pt) =
                 extract_box_dimensions(effective_media_box.as_ref()).unwrap_or((None, None));
-            let rotation = normalize_rotation(next_inherited.rotate.unwrap_or(0));
+            let raw_rotate = node_dict
+                .dict_get("Rotate")
+                .and_then(PdfValue::as_i64)
+                .or_else(|| inherited.and_then(|attrs| attrs.rotate))
+                .unwrap_or(0);
+            let rotation = normalize_rotation(raw_rotate);
+            let stored_inherited = match mode {
+                PdfLoadMode::Inspect => None,
+                PdfLoadMode::Transform => inherited.map(Rc::clone),
+            };
             self.pages.push(ResolvedPageEntry {
                 height_pt,
-                inherited: next_inherited,
+                inherited: stored_inherited,
                 obj_num: node_obj_num,
                 rotation,
                 width_pt,
@@ -800,20 +859,30 @@ where
                 .position(|&byte| !is_pdf_whitespace(byte))
                 .unwrap_or(0);
             if probe.get(trimmed_start..trimmed_start + 4) == Some(b"xref") {
-                let (prev, xref_stm) = self.parse_classic_xref_section(
+                let (prev, xref_stm, classic_frees) = self.parse_classic_xref_section(
                     xref_offset + trimmed_start,
                     trailer_root,
                     trailer_info,
                 )?;
+                if let Some(stm_offset) = xref_stm {
+                    if visited.len() < MAX_XREF_CHAIN_DEPTH
+                        && visited.insert(stm_offset)
+                        && stm_offset < self.reader.total_size()
+                    {
+                        let _ = self.parse_xref_stream_section(
+                            stm_offset,
+                            trailer_root,
+                            trailer_info,
+                            Some(&classic_frees),
+                        )?;
+                    }
+                }
                 if let Some(prev_offset) = prev {
                     queue.push(prev_offset);
                 }
-                if let Some(stm_offset) = xref_stm {
-                    queue.push(stm_offset);
-                }
             } else {
                 let prev =
-                    self.parse_xref_stream_section(xref_offset, trailer_root, trailer_info)?;
+                    self.parse_xref_stream_section(xref_offset, trailer_root, trailer_info, None)?;
                 if let Some(prev_offset) = prev {
                     queue.push(prev_offset);
                 }
@@ -822,13 +891,14 @@ where
         Ok(())
     }
 
-    /// Parses one classic ASCII `xref` table and its accompanying `trailer << ... >>`.
+    /// Parses one classic ASCII `xref` table and its accompanying `trailer << ... >>`, returning
+    /// `(prev_offset, xref_stm_offset, newly_recorded_free_ids)` with bounded entry scanning.
     fn parse_classic_xref_section(
         &mut self,
         xref_offset: usize,
         trailer_root: &mut Option<u32>,
         trailer_info: &mut Option<u32>,
-    ) -> Result<(Option<usize>, Option<usize>), PdfLoadError> {
+    ) -> Result<ClassicXrefOutcome, PdfLoadError> {
         let max_len = self
             .reader
             .total_size()
@@ -837,13 +907,21 @@ where
         let bytes = self.reader.read_range(xref_offset, max_len)?;
         let mut parser = PdfParser::new(&bytes, 0);
         if !parser.consume_keyword(b"xref") {
-            return Ok((None, None));
+            return Ok((None, None, BTreeSet::new()));
         }
+
+        let mut classic_free_ids = BTreeSet::new();
+        let mut scanned_entries: usize = 0;
+        let mut subsection_count: usize = 0;
 
         loop {
             parser.skip_ws_and_comments();
             if parser.consume_keyword(b"trailer") {
                 break;
+            }
+            subsection_count = subsection_count.saturating_add(1);
+            if subsection_count > MAX_XREF_OBJECTS {
+                return Ok((None, None, classic_free_ids));
             }
             let Some(start_obj) = parser
                 .parse_non_negative_int()
@@ -857,18 +935,22 @@ where
             else {
                 break;
             };
-            if count as usize > MAX_XREF_OBJECTS {
-                break;
+            let count_usize = usize::try_from(count).unwrap_or(usize::MAX);
+            if count_usize > MAX_XREF_OBJECTS
+                || scanned_entries.saturating_add(count_usize) > MAX_XREF_OBJECTS
+            {
+                return Ok((None, None, classic_free_ids));
             }
+            scanned_entries = scanned_entries.saturating_add(count_usize);
             for offset_index in 0..count {
                 let Some(entry_offset) = parser
                     .parse_non_negative_int()
                     .and_then(|value| usize::try_from(value).ok())
                 else {
-                    return Ok((None, None));
+                    return Ok((None, None, classic_free_ids));
                 };
                 let Some(_generation) = parser.parse_non_negative_int() else {
-                    return Ok((None, None));
+                    return Ok((None, None, classic_free_ids));
                 };
                 parser.skip_ws_and_comments();
                 let flag = bytes.get(parser.offset()).copied();
@@ -884,26 +966,35 @@ where
                         } else {
                             XrefEntry::Free
                         };
-                        self.xref.entry(obj_num).or_insert(entry);
+                        if let Entry::Vacant(vacant) = self.xref.entry(obj_num) {
+                            vacant.insert(entry);
+                            if matches!(entry, XrefEntry::Free) {
+                                classic_free_ids.insert(obj_num);
+                            }
+                        }
                     }
                 } else {
-                    return Ok((None, None));
+                    return Ok((None, None, classic_free_ids));
                 }
             }
         }
 
         let Some(trailer_dict) = parser.parse_value() else {
-            return Ok((None, None));
+            return Ok((None, None, classic_free_ids));
         };
-        Ok(self.apply_trailer_fields(&trailer_dict, trailer_root, trailer_info))
+        let (prev, xref_stm) = self.apply_trailer_fields(&trailer_dict, trailer_root, trailer_info);
+        Ok((prev, xref_stm, classic_free_ids))
     }
 
-    /// Parses one PDF 1.5+ `/Type /XRef` cross-reference stream object.
+    /// Parses one PDF 1.5+ `/Type /XRef` cross-reference stream object, allowing hybrid-reference
+    /// `/XRefStm` entries to supersede `Free` placeholders written by the same revision's classic
+    /// `xref` table without resurrecting entries freed by newer revisions.
     fn parse_xref_stream_section(
         &mut self,
         xref_offset: usize,
         trailer_root: &mut Option<u32>,
         trailer_info: &mut Option<u32>,
+        overridable_classic_frees: Option<&BTreeSet<u32>>,
     ) -> Result<Option<usize>, PdfLoadError> {
         let Some(LoadedObject::Stream {
             dict,
@@ -976,27 +1067,35 @@ where
                 cursor += entry_width;
 
                 let obj_num = start_obj.saturating_add(idx);
-                match entry_type {
-                    0 => {
-                        self.xref.entry(obj_num).or_insert(XrefEntry::Free);
+                let parsed_entry = match entry_type {
+                    0 => Some(XrefEntry::Free),
+                    1 => usize::try_from(field1)
+                        .ok()
+                        .map(|offset| XrefEntry::InUse { offset }),
+                    2 => match (u32::try_from(field1), u32::try_from(field2)) {
+                        (Ok(obj_stm_num), Ok(index)) => {
+                            Some(XrefEntry::Compressed { index, obj_stm_num })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(entry) = parsed_entry else {
+                    continue;
+                };
+                match self.xref.entry(obj_num) {
+                    Entry::Vacant(vacant) => {
+                        vacant.insert(entry);
                     }
-                    1 => {
-                        if let Ok(offset) = usize::try_from(field1) {
-                            self.xref
-                                .entry(obj_num)
-                                .or_insert(XrefEntry::InUse { offset });
+                    Entry::Occupied(mut occupied) => {
+                        let can_override_hybrid_free = matches!(occupied.get(), XrefEntry::Free)
+                            && !matches!(entry, XrefEntry::Free)
+                            && overridable_classic_frees
+                                .is_some_and(|frees| frees.contains(&obj_num));
+                        if can_override_hybrid_free {
+                            occupied.insert(entry);
                         }
                     }
-                    2 => {
-                        if let (Ok(obj_stm_num), Ok(index)) =
-                            (u32::try_from(field1), u32::try_from(field2))
-                        {
-                            self.xref
-                                .entry(obj_num)
-                                .or_insert(XrefEntry::Compressed { index, obj_stm_num });
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
@@ -1963,6 +2062,170 @@ mod tests {
             cached_keys,
             vec![14, 15, 16, 17, 18, 19, 20, 21],
             "LRU eviction must deterministically keep the 8 most recently used ObjStm streams"
+        );
+    }
+
+    #[test]
+    fn hybrid_xref_stm_overrides_same_revision_classic_free_without_resurrecting_prev_free() {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+
+        // Revision 1 objects: 1=Catalog, 2=Pages, 3=ObjStm containing compressed Page 4 & Value 5.
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+
+        let page4_body = b"<< /Type /Page /Parent 2 0 R >>";
+        let val5_body = b"99";
+        let objstm_header = format!("4 0 5 {} ", page4_body.len() + 1);
+        let first = objstm_header.len();
+        let mut objstm_bytes = objstm_header.into_bytes();
+        objstm_bytes.extend_from_slice(page4_body);
+        objstm_bytes.push(b' ');
+        objstm_bytes.extend_from_slice(val5_body);
+
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Type /ObjStm /N 2 /First {first} /Length {} >>\nstream\n",
+                objstm_bytes.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&objstm_bytes);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        // Hybrid /XRefStm (obj 6) indexing compressed objs 4 and 5 in ObjStm 3.
+        let mut stm_data = Vec::new();
+        // /Index [4 2], /W [1 2 1]
+        stm_data.extend_from_slice(&[2, 0, 3, 0]); // obj 4: compressed in obj 3 index 0
+        stm_data.extend_from_slice(&[2, 0, 3, 1]); // obj 5: compressed in obj 3 index 1
+        let off6 = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "6 0 obj\n<< /Type /XRef /Size 7 /Index [4 2] /W [1 2 1] /Length {} >>\nstream\n",
+                stm_data.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&stm_data);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        // Revision 1 classic xref: marks compressed objs 4 and 5 as `f`, links /XRefStm off6.
+        let rev1_xref_offset = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{off1:010} 00000 n \n").as_bytes());
+        pdf.extend_from_slice(format!("{off2:010} 00000 n \n").as_bytes());
+        pdf.extend_from_slice(format!("{off3:010} 00000 n \n").as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n"); // obj 4 placeholder free
+        pdf.extend_from_slice(b"0000000000 65535 f \n"); // obj 5 placeholder free
+        pdf.extend_from_slice(format!("{off6:010} 00000 n \n").as_bytes());
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 7 /Root 1 0 R /XRefStm {off6} >>\nstartxref\n{rev1_xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        // Single hybrid revision: both obj 4 (page) and obj 5 (value 99) must resolve cleanly!
+        let mut rev1_doc = load_doc_from_bytes(&pdf);
+        assert_eq!(rev1_doc.pages.len(), 1);
+        assert_eq!(rev1_doc.pages[0].obj_num, 4);
+        assert_eq!(
+            rev1_doc.load_object(5).expect("load compressed obj 5"),
+            Some(LoadedObject::Value(PdfValue::Int(99)))
+        );
+        drop(rev1_doc);
+
+        // Revision 2 incremental update explicitly frees obj 5 (`5 1` -> `f`) and links /Prev rev1.
+        let rev2_xref_offset = pdf.len();
+        pdf.extend_from_slice(b"xref\n5 1\n0000000000 65535 f \n");
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 7 /Root 1 0 R /Prev {rev1_xref_offset} >>\nstartxref\n{rev2_xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        // Revision 2: obj 4 must still load via Revision 1's hybrid /XRefStm, while obj 5 MUST stay Free!
+        let mut rev2_doc = load_doc_from_bytes(&pdf);
+        assert_eq!(rev2_doc.pages.len(), 1);
+        assert_eq!(rev2_doc.pages[0].obj_num, 4);
+        assert_eq!(rev2_doc.xref.get(&5), Some(&XrefEntry::Free));
+        assert_eq!(
+            rev2_doc.load_object(5).expect("freed obj 5 stays none"),
+            None,
+            "older hybrid /XRefStm must not resurrect an object freed by a newer revision"
+        );
+    }
+
+    #[test]
+    fn pages_tree_shares_inherited_resources_via_rc_and_skips_cloning_in_inspect_mode() {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        let objects: &[&[u8]] = &[
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 612 792] /CropBox [10 10 600 780] /Resources << /Font << /F1 6 0 R >> >> >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n",
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F2 6 0 R >> >> >>\nendobj\n",
+            b"5 0 obj\n<< /Type /Page /Parent 2 0 R /Rotate 90 >>\nendobj\n",
+            b"6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        ];
+        for object in objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(object);
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let transform_doc = load_doc_from_bytes(&pdf);
+        assert_eq!(transform_doc.pages.len(), 3);
+        let rc0 = transform_doc.pages[0]
+            .inherited
+            .as_ref()
+            .expect("page 1 inherits parent attrs");
+        let rc1 = transform_doc.pages[1]
+            .inherited
+            .as_ref()
+            .expect("page 2 inherits parent attrs");
+        let rc2 = transform_doc.pages[2]
+            .inherited
+            .as_ref()
+            .expect("page 3 inherits parent attrs");
+        assert!(
+            Rc::ptr_eq(rc0, rc1) && Rc::ptr_eq(rc0, rc2),
+            "sibling leaves must share a single Rc<InheritedPageAttrs> without cloning leaf /Resources"
+        );
+        assert_eq!(transform_doc.pages[2].rotation, 90);
+        assert!(rc0.resources.is_some());
+        assert!(rc0.crop_box.is_some());
+
+        let inspect_doc = PdfDocument::load_for_inspect(pdf.len(), |offset, dst| {
+            let slice = pdf.get(offset..)?;
+            let count = slice.len().min(dst.len());
+            dst.get_mut(..count)?.copy_from_slice(slice.get(..count)?);
+            Some(count)
+        })
+        .expect("inspect load");
+        assert_eq!(inspect_doc.pages.len(), 3);
+        assert_eq!(inspect_doc.pages[0].width_pt, Some(612.0));
+        assert_eq!(inspect_doc.pages[0].height_pt, Some(792.0));
+        assert_eq!(inspect_doc.pages[2].rotation, 90);
+        assert!(
+            inspect_doc
+                .pages
+                .iter()
+                .all(|entry| entry.inherited.is_none()),
+            "inspect mode must not retain InheritedPageAttrs clones on leaf pages"
         );
     }
 }

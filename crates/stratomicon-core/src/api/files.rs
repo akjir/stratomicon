@@ -5,6 +5,7 @@
 //! `MutationCoordinator`-backed file mutations to [`DocumentService`] and [`QueryService`].
 
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use stratomicon_library::{decode_base64_strict, Base64DecodeError, MediaProbeReport};
@@ -21,7 +22,7 @@ use crate::runtime::RelativeVaultPath;
 use crate::services::{DocumentService, QueryService, ResolvedVaultFileHandle};
 use crate::storage::files::{
     MovedVaultFile, OpenedVaultFile, RawTextFileDetail, VaultBinaryFile, VaultFileEntry,
-    VaultFileFilter, VaultFilePage, MAX_VAULT_BINARY_BYTES,
+    VaultFileFilter, VaultFilePage, MAX_VAULT_BINARY_BYTES, MAX_VAULT_STREAM_IMPORT_BYTES,
 };
 
 impl CoreApi {
@@ -421,6 +422,20 @@ impl CoreApi {
             );
             return Err(error);
         }
+        let source_metadata = source_file.metadata()?;
+        if !source_metadata.file_type().is_file() {
+            return Err(CoreError::Io(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "Stream import source must be a regular file.",
+            )));
+        }
+        let effective_max = max_bytes.min(MAX_VAULT_STREAM_IMPORT_BYTES);
+        if source_metadata.len() > effective_max {
+            return Err(CoreError::BinaryFileTooLarge {
+                length: usize::try_from(source_metadata.len()).unwrap_or(usize::MAX),
+                max_length: usize::try_from(effective_max).unwrap_or(usize::MAX),
+            });
+        }
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::import_regular_file_streamed(
@@ -490,8 +505,18 @@ impl CoreApi {
         relative_path: &str,
         content: &str,
     ) -> Result<RawTextFileDetail, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        if let Err(error) = self
+            .plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)
+        {
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::FileWrite,
+                "plugin_create_raw_text_file",
+                &error,
+            );
+            return Err(error);
+        }
         let validated = RelativeVaultPath::parse(relative_path)?;
         let sync_rules = self.plugins.sync_rules_for(validated.as_str());
         let origin = MutationOrigin::plugin(self.active_source);
@@ -516,8 +541,18 @@ impl CoreApi {
         relative_path: &str,
         expected_revision: Option<&str>,
     ) -> Result<IndexStats, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        if let Err(error) = self
+            .plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)
+        {
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::FileWrite,
+                "plugin_delete_vault_file",
+                &error,
+            );
+            return Err(error);
+        }
         let parsed_revision = Revision::parse_optional(expected_revision)?;
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
@@ -556,8 +591,18 @@ impl CoreApi {
         target_relative_path: &str,
         expected_revision: Option<&str>,
     ) -> Result<MovedVaultFile, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        if let Err(error) = self
+            .plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)
+        {
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::FileWrite,
+                "plugin_move_vault_file",
+                &error,
+            );
+            return Err(error);
+        }
         let parsed_revision = Revision::parse_optional(expected_revision)?;
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
@@ -637,8 +682,18 @@ impl CoreApi {
         content: &str,
         expected_revision: &str,
     ) -> Result<RawTextFileDetail, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        if let Err(error) = self
+            .plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)
+        {
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::FileWrite,
+                "plugin_save_raw_text_file",
+                &error,
+            );
+            return Err(error);
+        }
         let parsed_revision = Revision::parse(expected_revision)?;
         let validated = RelativeVaultPath::parse(relative_path)?;
         let sync_rules = self.plugins.sync_rules_for(validated.as_str());

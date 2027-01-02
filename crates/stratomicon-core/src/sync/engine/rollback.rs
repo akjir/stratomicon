@@ -24,6 +24,14 @@ use super::types::{
     CorruptRemoteReportParams, SyncCoreAccess, SyncCycleRunner, SYNC_ENGINE_HANDLER_ID,
 };
 
+/// Supplies local file bytes to [`SyncCycleRunner::check_remote_corruption_or_rollback`],
+/// deferring disk reads via [`Self::LazyPath`] unless corruption or rollback actually triggers.
+#[derive(Clone, Copy)]
+pub(super) enum LocalBytesSource<'a> {
+    LazyPath(&'a str),
+    Loaded(Option<&'a [u8]>),
+}
+
 /// Shared parameters for validating a fetched remote payload against Layer 1 `.nom` corruption
 /// and Layer B/C rollback signals, recording the corresponding conflict when triggered.
 pub(super) struct RemoteIntegrityCheck<'a> {
@@ -31,7 +39,7 @@ pub(super) struct RemoteIntegrityCheck<'a> {
     pub(super) base_entry: Option<&'a PersistentBaselineEntry>,
     pub(super) check_corruption: bool,
     pub(super) entity_id: Option<String>,
-    pub(super) local_bytes: Option<&'a [u8]>,
+    pub(super) local_bytes: LocalBytesSource<'a>,
     pub(super) local_path: Option<String>,
     pub(super) relative_path: &'a str,
     pub(super) remote_bytes: &'a [u8],
@@ -67,13 +75,23 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
     /// Evaluates Layer C `.nom` monotonic timestamp rollback against `base` and its stored
     /// baseline bytes `B`, excluding prunable `deleted` tombstones per `NOM-SYNC-008` #3.
     pub(super) fn check_nom_timestamp_rollback(
-        &mut self,
+        &self,
         base: &PersistentBaselineEntry,
         remote_file: Option<&FileNode>,
     ) -> Result<bool, SyncError> {
         let Some(remote) = remote_file else {
             return Ok(false);
         };
+        if let Some(expected_entity_id) = base.entity_id.as_deref() {
+            if expected_entity_id != remote.entity.id.as_str() {
+                return Ok(false);
+            }
+            if let Some(base_entity_modified) = base.entity_modified {
+                if remote.entity.modified < base_entity_modified {
+                    return Ok(true);
+                }
+            }
+        }
         let base_bytes = self.load_baseline_bytes(Some(base))?;
         let expected_entity_id = resolve_baseline_entry_entity_id(base, base_bytes.as_deref());
         if expected_entity_id.as_deref() != Some(remote.entity.id.as_str()) {
@@ -93,17 +111,26 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
 
     /// Validates a downloaded remote object against Layer 1 `.nom` corruption (when
     /// `check.check_corruption` is `true`) and Layer B prior-`ETag` / Layer C monotonic timestamp
-    /// rollback (when `check.base_entry` is `Some`), recording the conflict when violated.
+    /// rollback (when `check.base_entry` is `Some`), reading baseline and local conflict snapshots
+    /// at most once and only when needed.
     pub(super) fn check_remote_corruption_or_rollback(
         &mut self,
         check: RemoteIntegrityCheck<'_>,
     ) -> Result<RemoteIntegrityOutcome, SyncError> {
         if check.check_corruption {
             if let Err(parse_error) = check.remote_parsed {
+                let lazy_local = match check.local_bytes {
+                    LocalBytesSource::Loaded(_) => None,
+                    LocalBytesSource::LazyPath(path) => self.load_local_bytes_for_conflict(path)?,
+                };
+                let effective_local = match check.local_bytes {
+                    LocalBytesSource::Loaded(bytes) => bytes,
+                    LocalBytesSource::LazyPath(_) => lazy_local.as_deref(),
+                };
                 let detected_at = self.now_utc()?;
                 let report = build_corrupt_remote_report_with_paths(CorruptRemoteReportParams {
                     detected_at,
-                    local_bytes: check.local_bytes,
+                    local_bytes: effective_local,
                     local_path: check.local_path,
                     parse_error,
                     relative_path: check.relative_path,
@@ -117,7 +144,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     &report.conflict_id,
                     check.remote_bytes.len(),
                 )?;
-                self.record_conflict(report, None, check.local_bytes, Some(check.remote_bytes))?;
+                self.record_conflict(report, None, effective_local, Some(check.remote_bytes))?;
                 return Ok(RemoteIntegrityOutcome::CorruptRecorded);
             }
         }
@@ -128,17 +155,37 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         let remote_ast = check.remote_parsed.as_ref().ok().and_then(Option::as_ref);
         let etag_rolled_back = base_entry.has_prior_etag(check.remote_etag);
         let mut owned_base_bytes: Option<Vec<u8>> = None;
-        let timestamp_rolled_back = if let Some(provided) = check.base_bytes {
-            is_nom_timestamp_rollback_with_baseline_bytes(base_entry, Some(provided), remote_ast)
-        } else if etag_rolled_back {
+        let timestamp_rolled_back = if etag_rolled_back {
             false
+        } else if let Some(remote) = remote_ast {
+            let entity_mismatch_fast = base_entry
+                .entity_id
+                .as_deref()
+                .is_some_and(|expected_id| expected_id != remote.entity.id.as_str());
+            if entity_mismatch_fast {
+                false
+            } else if base_entry.entity_id.is_some()
+                && base_entry
+                    .entity_modified
+                    .is_some_and(|base_mod| remote.entity.modified < base_mod)
+            {
+                true
+            } else if let Some(provided) = check.base_bytes {
+                is_nom_timestamp_rollback_with_baseline_bytes(
+                    base_entry,
+                    Some(provided),
+                    Some(remote),
+                )
+            } else {
+                owned_base_bytes = self.load_baseline_bytes(Some(base_entry))?;
+                is_nom_timestamp_rollback_with_baseline_bytes(
+                    base_entry,
+                    owned_base_bytes.as_deref(),
+                    Some(remote),
+                )
+            }
         } else {
-            owned_base_bytes = self.load_baseline_bytes(Some(base_entry))?;
-            is_nom_timestamp_rollback_with_baseline_bytes(
-                base_entry,
-                owned_base_bytes.as_deref(),
-                remote_ast,
-            )
+            false
         };
         if !etag_rolled_back && !timestamp_rolled_back {
             return Ok(RemoteIntegrityOutcome::Clean);
@@ -163,6 +210,14 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             owned_base_bytes = self.load_baseline_bytes(Some(base_entry))?;
         }
         let effective_base_bytes = check.base_bytes.or(owned_base_bytes.as_deref());
+        let lazy_local = match check.local_bytes {
+            LocalBytesSource::Loaded(_) => None,
+            LocalBytesSource::LazyPath(path) => self.load_local_bytes_for_conflict(path)?,
+        };
+        let effective_local = match check.local_bytes {
+            LocalBytesSource::Loaded(bytes) => bytes,
+            LocalBytesSource::LazyPath(_) => lazy_local.as_deref(),
+        };
         let detail = if etag_rolled_back {
             check.rollback_detail_etag
         } else {
@@ -178,7 +233,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             entity_id: resolved_entity_id,
             handler_id: SYNC_ENGINE_HANDLER_ID,
             kind: ConflictKind::SyncGenerationRollback,
-            local_bytes: check.local_bytes,
+            local_bytes: effective_local,
             local_path: check.local_path,
             relative_path: check.relative_path,
             remote_bytes: Some(check.remote_bytes),
@@ -188,7 +243,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         self.record_conflict(
             report,
             effective_base_bytes,
-            check.local_bytes,
+            effective_local,
             Some(check.remote_bytes),
         )?;
         Ok(RemoteIntegrityOutcome::RollbackRecorded)
@@ -206,14 +261,25 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         let Some(remote_download) = self.fetch_remote(remote_dest, false)? else {
             return Ok(false);
         };
-        let remote_bytes = remote_download.object.bytes.clone();
-        let remote_etag = remote_download.object.meta.etag.clone();
-        let remote_parsed = remote_download.parsed_nom.clone();
-        let etag_rolled_back = base_entry.has_prior_etag(&remote_etag);
-        let timestamp_rolled_back = self.check_nom_timestamp_rollback(
-            base_entry,
-            remote_parsed.as_ref().ok().and_then(Option::as_ref),
-        )?;
+        let remote_bytes = remote_download.object.bytes.as_slice();
+        let remote_etag = &remote_download.object.meta.etag;
+        let remote_ast = remote_download
+            .parsed_nom
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref);
+        let etag_rolled_back = base_entry.has_prior_etag(remote_etag);
+        let mut base_bytes: Option<Vec<u8>> = None;
+        let timestamp_rolled_back = if etag_rolled_back || remote_ast.is_none() {
+            false
+        } else {
+            base_bytes = self.load_baseline_bytes(Some(base_entry))?;
+            is_nom_timestamp_rollback_with_baseline_bytes(
+                base_entry,
+                base_bytes.as_deref(),
+                remote_ast,
+            )
+        };
         if !etag_rolled_back && !timestamp_rolled_back {
             return Ok(false);
         }
@@ -231,7 +297,9 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             None,
             None,
         )?;
-        let base_bytes = self.load_baseline_bytes(Some(base_entry))?;
+        if base_bytes.is_none() {
+            base_bytes = self.load_baseline_bytes(Some(base_entry))?;
+        }
         let local_bytes = match actual_local_path {
             Some(local_path) => self.load_local_bytes_for_conflict(local_path)?,
             None => None,
@@ -251,7 +319,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 .filter(|_| local_bytes.is_some())
                 .map(str::to_owned),
             relative_path: base_path,
-            remote_bytes: Some(&remote_bytes),
+            remote_bytes: Some(remote_bytes),
             remote_etag: Some(remote_etag.as_str().to_owned()),
             remote_path: Some(remote_dest.to_owned()),
         });
@@ -259,7 +327,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             report,
             base_bytes.as_deref(),
             local_bytes.as_deref(),
-            Some(&remote_bytes),
+            Some(remote_bytes),
         )?;
         self.remove_remote_cache_entry(remote_dest);
         self.handled_paths.insert(base_path.to_owned());
@@ -292,6 +360,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             let observed_etag = remote_meta.map(|meta| meta.etag.clone());
             if observed_etag.as_ref() != Some(&base.remote_etag) {
                 if self.summary.conflicts.len() >= MAX_STORED_SYNC_CONFLICTS {
+                    self.warn_conflict_limit_dropped_once(path);
                     return Ok(());
                 }
                 let base_bytes = self.load_baseline_bytes(Some(base))?;
@@ -303,22 +372,19 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     Some(local_path) => self.load_local_bytes_for_conflict(local_path)?,
                     None => None,
                 };
-                let (remote_bytes, effective_etag) = if remote_meta.is_some() {
-                    let downloaded = self.fetch_remote(path, false)?.map(|dl| {
-                        let remote_id = dl
+                let (remote_download, effective_etag) = if remote_meta.is_some() {
+                    if let Some(dl) = self.fetch_remote(path, false)? {
+                        let remote_entity_id = dl
                             .parsed_nom
                             .as_ref()
                             .ok()
                             .and_then(Option::as_ref)
                             .map(|node| node.entity.id.clone());
-                        (dl.object.bytes.clone(), remote_id)
-                    });
-                    if let Some((bytes, remote_entity_id)) = downloaded {
                         self.record_probed_remote_entity_id(path, remote_entity_id.as_deref());
                         let matches_base_entity = base.entity_id.is_none()
                             || remote_entity_id.as_deref() == base.entity_id.as_deref();
                         if matches_base_entity {
-                            (Some(bytes), observed_etag)
+                            (Some(dl), observed_etag)
                         } else {
                             if let Some(base_id) = base.entity_id.as_deref() {
                                 if let Some(moved_remote_path) =
@@ -341,7 +407,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                             if remote_belongs_to_other_tracked_entity {
                                 (None, None)
                             } else {
-                                (Some(bytes), observed_etag)
+                                (Some(dl), observed_etag)
                             }
                         }
                     } else {
@@ -364,6 +430,9 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     }
                     (None, None)
                 };
+                let remote_bytes = remote_download
+                    .as_ref()
+                    .map(|dl| dl.object.bytes.as_slice());
                 let detail = if effective_etag.is_none() {
                     "Remote sync generation rolled back and this post-backup file is missing remotely; local file preserved."
                 } else {
@@ -383,7 +452,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     local_path: actual_local_path
                         .filter(|local_path| local_path != path && local_bytes.is_some()),
                     relative_path: path,
-                    remote_bytes: remote_bytes.as_deref(),
+                    remote_bytes,
                     remote_etag: effective_etag.map(|etag| etag.as_str().to_owned()),
                     remote_path: None,
                 });
@@ -391,7 +460,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     report,
                     base_bytes.as_deref(),
                     local_bytes.as_deref(),
-                    remote_bytes.as_deref(),
+                    remote_bytes,
                 )?;
                 return Ok(());
             }
@@ -415,13 +484,14 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             return Ok(());
         };
         if self.summary.conflicts.len() >= MAX_STORED_SYNC_CONFLICTS {
+            self.warn_conflict_limit_dropped_once(path);
             return Ok(());
         }
         let Some(remote_download) = self.fetch_remote(path, false)? else {
             return Ok(());
         };
-        let remote_bytes = remote_download.object.bytes.clone();
-        let remote_etag = remote_download.object.meta.etag.clone();
+        let remote_bytes = remote_download.object.bytes.as_slice();
+        let remote_etag = &remote_download.object.meta.etag;
         let remote_entity_id = remote_download
             .parsed_nom
             .as_ref()
@@ -433,7 +503,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         } else {
             None
         };
-        if local_bytes.as_deref() == Some(remote_bytes.as_slice()) {
+        if local_bytes.as_deref() == Some(remote_bytes) {
             return Ok(());
         }
         let detail = if has_local {
@@ -454,11 +524,11 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             local_bytes: local_bytes.as_deref(),
             local_path: None,
             relative_path: path,
-            remote_bytes: Some(&remote_bytes),
+            remote_bytes: Some(remote_bytes),
             remote_etag: Some(remote_etag.as_str().to_owned()),
             remote_path: Some(meta.path.clone()),
         });
-        self.record_conflict(report, None, local_bytes.as_deref(), Some(&remote_bytes))?;
+        self.record_conflict(report, None, local_bytes.as_deref(), Some(remote_bytes))?;
         Ok(())
     }
 
@@ -519,20 +589,18 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             let Some(remote_download) = self.fetch_remote(&remote_path, false)? else {
                 continue;
             };
-            let remote_etag = remote_download.object.meta.etag.clone();
-            let remote_parsed = remote_download.parsed_nom.clone();
-            let discovered_id = remote_parsed
+            let remote_etag = &remote_download.object.meta.etag;
+            let remote_ast = remote_download
+                .parsed_nom
                 .as_ref()
                 .ok()
-                .and_then(Option::as_ref)
-                .map(|node| node.entity.id.clone());
+                .and_then(Option::as_ref);
+            let discovered_id = remote_ast.map(|node| node.entity.id.clone());
             self.record_probed_remote_entity_id(&remote_path, discovered_id.as_deref());
 
-            let etag_rolled_back = base_entry.has_prior_etag(&remote_etag);
-            let timestamp_rolled_back = self.check_nom_timestamp_rollback(
-                &base_entry,
-                remote_parsed.as_ref().ok().and_then(Option::as_ref),
-            )?;
+            let etag_rolled_back = base_entry.has_prior_etag(remote_etag);
+            let timestamp_rolled_back =
+                !etag_rolled_back && self.check_nom_timestamp_rollback(&base_entry, remote_ast)?;
             if etag_rolled_back || timestamp_rolled_back {
                 self.rollback_detected = true;
                 self.vault_rollback_detected = true;
@@ -572,20 +640,13 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         let base_bytes = self.load_baseline_bytes(Some(base))?;
         let expected_entity_id = resolve_baseline_entry_entity_id(base, base_bytes.as_deref());
         if let Some(resolved_meta) = self.remote_metas.get(resolved_path).cloned() {
-            let downloaded = self.fetch_remote(resolved_path, false)?.map(|dl| {
-                let remote_id = dl
+            if let Some(dl) = self.fetch_remote(resolved_path, false)? {
+                let remote_entity_id = dl
                     .parsed_nom
                     .as_ref()
                     .ok()
                     .and_then(Option::as_ref)
                     .map(|node| node.entity.id.clone());
-                (
-                    dl.object.bytes.clone(),
-                    dl.object.meta.etag.clone(),
-                    remote_id,
-                )
-            });
-            if let Some((bytes, etag, remote_entity_id)) = downloaded {
                 self.record_probed_remote_entity_id(resolved_path, remote_entity_id.as_deref());
                 let matches_anchored_entity = match expected_entity_id.as_deref() {
                     Some(expected_id) => remote_entity_id.as_deref() == Some(expected_id),
@@ -600,12 +661,15 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         return Ok(());
                     }
                     if self.summary.conflicts.len() >= MAX_STORED_SYNC_CONFLICTS {
+                        self.warn_conflict_limit_dropped_once(base_path);
                         return Ok(());
                     }
                     let local_bytes = match actual_local_path.as_deref() {
                         Some(local_path) => self.load_local_bytes_for_conflict(local_path)?,
                         None => None,
                     };
+                    let bytes = dl.object.bytes.as_slice();
+                    let etag = &dl.object.meta.etag;
                     let detected_at = self.now_utc()?;
                     let report = SyncConflictReport::build(SyncConflictBuilder {
                         base_bytes: base_bytes.as_deref(),
@@ -619,7 +683,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         local_bytes: local_bytes.as_deref(),
                         local_path: actual_local_path,
                         relative_path: base_path,
-                        remote_bytes: Some(&bytes),
+                        remote_bytes: Some(bytes),
                         remote_etag: Some(etag.as_str().to_owned()),
                         remote_path: Some(resolved_path.to_owned()),
                     });
@@ -627,7 +691,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         report,
                         base_bytes.as_deref(),
                         local_bytes.as_deref(),
-                        Some(&bytes),
+                        Some(bytes),
                     )?;
                     self.remove_remote_cache_entry(resolved_path);
                     return Ok(());
@@ -640,11 +704,12 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 self.find_remote_moved_path(base_id, resolved_path, Some(base_path))?
             {
                 if self.summary.conflicts.len() >= MAX_STORED_SYNC_CONFLICTS {
+                    self.warn_conflict_limit_dropped_once(base_path);
                     return Ok(());
                 }
                 if let Some(moved_dl) = self.fetch_remote(&moved_remote_path, false)? {
-                    let moved_bytes = moved_dl.object.bytes.clone();
-                    let moved_etag = moved_dl.object.meta.etag.clone();
+                    let moved_bytes = moved_dl.object.bytes.as_slice();
+                    let moved_etag = &moved_dl.object.meta.etag;
                     let local_bytes = match actual_local_path.as_deref() {
                         Some(local_path) => self.load_local_bytes_for_conflict(local_path)?,
                         None => None,
@@ -662,7 +727,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         local_bytes: local_bytes.as_deref(),
                         local_path: actual_local_path,
                         relative_path: base_path,
-                        remote_bytes: Some(&moved_bytes),
+                        remote_bytes: Some(moved_bytes),
                         remote_etag: Some(moved_etag.as_str().to_owned()),
                         remote_path: Some(moved_remote_path.clone()),
                     });
@@ -670,7 +735,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         report,
                         base_bytes.as_deref(),
                         local_bytes.as_deref(),
-                        Some(&moved_bytes),
+                        Some(moved_bytes),
                     )?;
                     self.remove_remote_cache_entry(&moved_remote_path);
                     self.mark_rollback_remote_path_handled(
@@ -687,6 +752,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         }
 
         if self.summary.conflicts.len() >= MAX_STORED_SYNC_CONFLICTS {
+            self.warn_conflict_limit_dropped_once(base_path);
             return Ok(());
         }
         let local_bytes = match actual_local_path.as_deref() {
@@ -735,8 +801,8 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         if !recorded {
             if self.vault_rollback_detected {
                 if let Some(moved_dl) = self.fetch_remote(moved_remote_path, false)? {
-                    let moved_bytes = moved_dl.object.bytes.clone();
-                    let moved_etag = moved_dl.object.meta.etag.clone();
+                    let moved_bytes = moved_dl.object.bytes.as_slice();
+                    let moved_etag = &moved_dl.object.meta.etag;
                     let detected_at = self.now_utc()?;
                     let report = SyncConflictReport::build(SyncConflictBuilder {
                         base_bytes,
@@ -752,11 +818,11 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                             .filter(|_| local_bytes.is_some())
                             .map(str::to_owned),
                         relative_path: path,
-                        remote_bytes: Some(&moved_bytes),
+                        remote_bytes: Some(moved_bytes),
                         remote_etag: Some(moved_etag.as_str().to_owned()),
                         remote_path: Some(moved_remote_path.to_owned()),
                     });
-                    self.record_conflict(report, base_bytes, local_bytes, Some(&moved_bytes))?;
+                    self.record_conflict(report, base_bytes, local_bytes, Some(moved_bytes))?;
                     self.remove_remote_cache_entry(moved_remote_path);
                     self.handled_paths.insert(path.to_owned());
                     if let Some(local_path) = actual_local_path.filter(|_| local_bytes.is_some()) {

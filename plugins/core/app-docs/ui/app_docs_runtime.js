@@ -13,7 +13,11 @@ import { createWorkspaceState } from "./workspace_model.js";
 
 const ALLOWED_DIAGNOSTIC_META_KEYS = new Set([
     "action",
+    "blockCount",
     "code",
+    "durationMs",
+    "duration_ms",
+    "entityCount",
     "entityId",
     "folderPath",
     "kind",
@@ -23,6 +27,8 @@ const ALLOWED_DIAGNOSTIC_META_KEYS = new Set([
     "paneId",
     "phase",
     "relativePath",
+    "rowCount",
+    "sizeBytes",
     "source",
     "status",
     "templateId",
@@ -40,6 +46,7 @@ const DIAGNOSTIC_SECRET_PATTERN =
     /\b(?:authorization\s*[:=]\s*\S+(?:\s+\S+)?|bearer\s+\S+|password\s*[:=]\s*\S+|token\s*[:=]\s*\S+)/gi;
 const MAX_DIAGNOSTIC_FIELD_CHARS = 240;
 export const MAX_REMOTE_ENTITY_BLOCKS_CACHE = 64;
+export const SLOW_DOCS_OP_WARN_MS = 1000;
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -99,6 +106,7 @@ export function createWorkspaceRuntime(context) {
             bookmarksCatalogVersion: 0,
             catalogResyncInFlight: null,
             catalogResyncQueued: false,
+            catalogRevision: 0,
             collapsedBookmarkGroups: new Set(),
             collapsedFolders: new Set(),
             collapsedTagKeys: new Set(),
@@ -126,6 +134,7 @@ export function createWorkspaceRuntime(context) {
             quickSwitcherOpen: false,
             reactiveRefreshTimerId: null,
             saveQueueTail: Promise.resolve(),
+            searchCacheEpoch: 0,
             searchHasMore: false,
             searchLoading: false,
             searchNextCursor: null,
@@ -347,6 +356,7 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     controllers.bookmarksTags?.dispose?.();
     controllers.conflict?.dispose();
     controllers.hoverPreview?.dispose?.();
+    controllers.undo?.clearAll?.();
     if (runtime.quickSwitcherDialogHandle !== null) {
         runtime.quickSwitcherDialogHandle.close();
         runtime.quickSwitcherDialogHandle = null;
@@ -441,7 +451,7 @@ export function getCachedRemoteEntityBlocks(cache, entityId) {
  * Emits a bounded, secret-free structured diagnostic entry through `runtime.log`.
  * Strictly filters metadata keys via an allowlist and never logs raw document body content or secrets.
  * @param {AppBaseRuntime | null | undefined} runtime Shared workspace runtime.
- * @param {"debug" | "error" | "info" | "warn"} level Log severity level.
+ * @param {"debug" | "error" | "info" | "trace" | "warn"} level Log severity level.
  * @param {string} event Canonical `docs.*` event name.
  * @param {unknown} [error] Optional caught error whose sanitized code/message is recorded.
  * @param {Record<string, unknown> | null} [meta] Optional allowlisted non-sensitive metadata fields.
@@ -452,7 +462,11 @@ export function logDocsDiagnostic(runtime, level, event, error = null, meta = nu
         return;
     }
     const methodName =
-        level === "error" || level === "warn" || level === "info" || level === "debug"
+        level === "error" ||
+        level === "warn" ||
+        level === "info" ||
+        level === "debug" ||
+        level === "trace"
             ? level
             : "warn";
     const logFn = logger[methodName];
@@ -506,6 +520,35 @@ export function logDocsDiagnostic(runtime, level, event, error = null, meta = nu
     } catch {
         // Diagnostic logging is best-effort and must never interrupt user flows.
     }
+}
+
+/**
+ * Computes elapsed milliseconds rounded to 1 decimal place from a `nowPerformanceMs` baseline.
+ * @param {AppBaseRuntime | null | undefined} runtime Shared workspace runtime.
+ * @param {number} startMs Monotonic start timestamp returned by `nowPerformanceMs`.
+ * @returns {number}
+ */
+export function measureDurationMs(runtime, startMs) {
+    const elapsed = Math.max(0, nowPerformanceMs(runtime) - startMs);
+    return Math.round(elapsed * 10) / 10;
+}
+
+/**
+ * Reads a monotonic high-resolution timestamp in milliseconds for performance trace spans.
+ * @param {AppBaseRuntime | null | undefined} runtime Shared workspace runtime.
+ * @returns {number}
+ */
+export function nowPerformanceMs(runtime) {
+    const perf = /** @type {{ now?: () => number } | null | undefined} */ (
+        runtime?.globalObject?.performance
+    );
+    if (typeof perf?.now === "function") {
+        return perf.now();
+    }
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
 }
 
 /**

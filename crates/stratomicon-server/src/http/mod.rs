@@ -254,7 +254,6 @@ async fn handle_events_sse(
     let response_headers = response.headers_mut();
     response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response_headers.insert(SSE_BUFFERING_HEADER, HeaderValue::from_static("no"));
-    middleware::log_debug("transport", "Opened GET /api/events SSE stream.");
     Ok(response)
 }
 

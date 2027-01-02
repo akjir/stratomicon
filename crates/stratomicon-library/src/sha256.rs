@@ -3,6 +3,8 @@
 
 //! Pure `std` FIPS 180-4 SHA-256 cryptographic digest and constant-time comparison helpers.
 
+use std::hint;
+
 /// Top-level development directories excluded from runtime plugin packages and package digests.
 pub const PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS: &[&str] = &["node_modules", "target", "tests", "wasm"];
 
@@ -263,25 +265,21 @@ pub fn constant_time_eq_bytes(left: &[u8], right: &[u8]) -> bool {
         return false;
     }
     let mut difference: u8 = 0;
-    for (left_byte, right_byte) in left.iter().zip(right.iter()) {
-        difference |= left_byte ^ right_byte;
+    for (&left_byte, &right_byte) in left.iter().zip(right.iter()) {
+        difference |= hint::black_box(left_byte ^ right_byte);
     }
-    difference == 0
+    hint::black_box(difference) == 0
 }
 
 /// Encodes raw bytes as a lowercase hexadecimal string.
 #[must_use]
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
+    let mut output = Vec::with_capacity(bytes.len().saturating_mul(2));
     for &byte in bytes {
-        if let Some(&high) = HEX_DIGITS_LOWER.get(usize::from(byte >> 4)) {
-            output.push(char::from(high));
-        }
-        if let Some(&low) = HEX_DIGITS_LOWER.get(usize::from(byte & 0x0F)) {
-            output.push(char::from(low));
-        }
+        output.push(HEX_DIGITS_LOWER[usize::from(byte >> 4)]);
+        output.push(HEX_DIGITS_LOWER[usize::from(byte & 0x0F)]);
     }
-    output
+    String::from_utf8(output).unwrap_or_default()
 }
 
 /// Returns true when `candidate` is an exact 64-character lowercase hexadecimal SHA-256 digest.
@@ -418,9 +416,21 @@ mod tests {
         assert!(!is_valid_sha256_hex(&format!("{valid}0")));
         assert!(!is_valid_sha256_hex(&format!("g{}", &valid[1..])));
 
+        assert!(constant_time_eq_bytes(b"", b""));
         assert!(constant_time_eq_bytes(b"digest-a", b"digest-a"));
         assert!(!constant_time_eq_bytes(b"digest-a", b"digest-b"));
+        assert!(!constant_time_eq_bytes(b"a-digest", b"b-digest"));
         assert!(!constant_time_eq_bytes(b"short", b"longer"));
+    }
+
+    #[test]
+    fn encode_hex_lower_encodes_empty_and_all_byte_values_exactly() {
+        assert_eq!(encode_hex_lower(b""), "");
+        let all_bytes: Vec<u8> = (0_u8..=255_u8).collect();
+        let encoded = encode_hex_lower(&all_bytes);
+        assert_eq!(encoded.len(), 512);
+        assert!(encoded.starts_with("000102030405060708090a0b0c0d0e0f"));
+        assert!(encoded.ends_with("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"));
     }
 
     #[test]

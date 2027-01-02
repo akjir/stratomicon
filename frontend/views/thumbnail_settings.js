@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM `Thumbnails` settings section rendered inside `Settings -> File handling` showing live
+ * Safe-DOM `Thumbnails` settings section rendered inside `Settings -> Vault & storage` showing live
  * disposable disk cache usage, device-local cache/source limits (`thumbnails.max_cache_mb`,
  * `thumbnails.max_source_file_mb`), and an immediate `Clear thumbnail cache` control.
  */
@@ -24,7 +24,7 @@ const MIN_SOURCE_MB = 1;
 const SOURCE_LIMIT_INPUT_ID = "settings-thumbnails-max-source-mb";
 
 /**
- * Creates a reusable safe-DOM `Thumbnails` section controller for `Settings -> File handling`.
+ * Creates a reusable safe-DOM `Thumbnails` section controller for `Settings -> Vault & storage`.
  * @param {Document} documentObject DOM document factory.
  * @param {{
  *   onClearCache?: () => void,

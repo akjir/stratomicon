@@ -5,15 +5,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-    createSettingsFileHandlingController,
-    renderFileHandlingOverview,
-} from "../../frontend/views/file_handling.js";
-import {
     MAX_VAULT_EXCLUSION_PATTERNS,
     normalizeVaultExclusionList,
     parseVaultExclusionLines,
     validateVaultExclusionPatterns,
 } from "../../frontend/views/vault_exclusions.js";
+import {
+    createSettingsVaultStorageController,
+    renderVaultStorageSettings,
+} from "../../frontend/views/vault_storage_settings.js";
 import { registerCoreEventHandlers } from "../../plugins/core/app-docs/ui/core_event_handlers.js";
 import { reloadActiveVaultFileFromDisk } from "../../plugins/core/app-docs/ui/external_conflict_sync.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
@@ -46,15 +46,14 @@ test("vault exclusion parser and validator enforce relative path safety and boun
     assert.notEqual(validateVaultExclusionPatterns(tooMany), null);
 });
 
-test("renderFileHandlingOverview renders compact collapsible Excluded vault paths panel and preserves unsaved edits", () => {
+test("renderVaultStorageSettings renders compact collapsible Excluded vault paths panel and preserves unsaved edits", () => {
     const doc = createMockDocument();
     const container = doc.createElement("div");
     doc.body.appendChild(container);
     const savedCalls = [];
 
-    renderFileHandlingOverview(container, [], {
+    renderVaultStorageSettings(container, {
         hasActiveVault: false,
-        linkHandlers: [],
         onSaveVaultExcludedPaths(patterns) {
             savedCalls.push(patterns);
         },
@@ -112,9 +111,8 @@ test("renderFileHandlingOverview renders compact collapsible Excluded vault path
     assert.equal(body.hidden, false);
 
     // Opening a vault with saved exclusions enables input, updates badge, and keeps expanded state.
-    renderFileHandlingOverview(container, [], {
+    renderVaultStorageSettings(container, {
         hasActiveVault: true,
-        linkHandlers: [],
         onSaveVaultExcludedPaths(patterns) {
             savedCalls.push(patterns);
         },
@@ -134,9 +132,8 @@ test("renderFileHandlingOverview renders compact collapsible Excluded vault path
     assert.equal(saveButton.disabled, true);
 
     // Background re-render while dirty preserves unsaved user draft.
-    renderFileHandlingOverview(container, [], {
+    renderVaultStorageSettings(container, {
         hasActiveVault: true,
-        linkHandlers: [],
         onSaveVaultExcludedPaths(patterns) {
             savedCalls.push(patterns);
         },
@@ -152,7 +149,7 @@ test("renderFileHandlingOverview renders compact collapsible Excluded vault path
     assert.deepEqual(savedCalls, [["Agents/", "AGENTS.md", "Notizen/"]]);
 });
 
-test("createSettingsFileHandlingController saves core.excluded_paths and surfaces embedded HTTP lock errors", async () => {
+test("createSettingsVaultStorageController saves core.excluded_paths and surfaces embedded HTTP lock errors", async () => {
     const doc = createMockDocument();
     const container = doc.createElement("div");
     doc.body.appendChild(container);
@@ -195,14 +192,14 @@ test("createSettingsFileHandlingController saves core.excluded_paths and surface
         vaultExcludedPathsSaving: false,
     };
 
-    const controller = createSettingsFileHandlingController({
-        elements: { fileHandlingListContainer: container },
+    const controller = createSettingsVaultStorageController({
+        elements: { vaultStorageSettingsContainer: container },
         formatError: (error) => String(error?.message ?? error),
         onNotify: (message, tone) => notices.push({ message, tone }),
         state,
     });
 
-    await controller.refreshFileHandlers();
+    await controller.refreshVaultStorage();
     assert.deepEqual(state.vaultExcludedPaths, ["Notizen/"]);
 
     const toggle = container.querySelector('[data-action="toggle-vault-exclusions"]');
@@ -419,13 +416,13 @@ test("switching directly between vaults resets unsaved exclusion drafts and igno
         vaultExcludedPathsSaving: false,
     };
 
-    const controller = createSettingsFileHandlingController({
-        elements: { fileHandlingListContainer: container },
+    const controller = createSettingsVaultStorageController({
+        elements: { vaultStorageSettingsContainer: container },
         formatError: (error) => String(error?.message ?? error),
         onNotify: (message, tone) => notices.push({ message, tone }),
         state,
     });
-    controller.renderFileHandlers();
+    controller.renderVaultStorage();
 
     const toggle = container.querySelector('[data-action="toggle-vault-exclusions"]');
     const textarea = container.querySelector('[data-action="vault-excluded-paths-input"]');
@@ -442,7 +439,7 @@ test("switching directly between vaults resets unsaved exclusion drafts and igno
     state.vaultContextKey = "/vaults/vault-b";
     state.vaultExcludedPaths = ["VaultBOnly/"];
     state.vaultExcludedPathsSaving = false;
-    controller.renderFileHandlers();
+    controller.renderVaultStorage();
     assert.equal(textarea.value, "VaultBOnly/");
 
     // Now Vault A's stale save resolves; it must NOT clobber Vault B's rules or emit a stale notice.

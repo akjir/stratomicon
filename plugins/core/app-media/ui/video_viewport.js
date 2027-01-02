@@ -35,7 +35,18 @@ import {
     splitStemExtension,
     stepZoomPercent,
 } from "./media_model.js";
-import { emitMediaLog, logMediaPlayRejection } from "./media_playback_diagnostics.js";
+import {
+    emitMediaLog,
+    logMediaPlayRejection,
+    measureMediaDurationMs,
+    readMediaPerfNow,
+} from "./media_playback_diagnostics.js";
+import {
+    MAX_COMPANION_SUBTITLE_TRACKS,
+    canUseAnonymousCrossOriginForVideoUrl,
+    clampCanvasExportDimensions,
+    isSafeLocalMediaUrl,
+} from "./media_security.js";
 import {
     LONG_SEEK_STEP_SECONDS,
     RESUME_REPORT_INTERVAL_MS,
@@ -467,23 +478,32 @@ export function createVideoViewportController(options) {
 
     const mountSubtitleTracks = (tracks) => {
         clearMountedTracks();
-        subtitleTracks = Array.isArray(tracks) ? [...tracks] : [];
-        if (subtitleTracks.length === 0) {
-            activeSubtitleIndex = -1;
-            state.captionsEnabled = false;
-            syncHud();
-            return;
-        }
-        if (activeSubtitleIndex < 0 || activeSubtitleIndex >= subtitleTracks.length) {
-            activeSubtitleIndex = 0;
-        }
-        for (let index = 0; index < subtitleTracks.length; index += 1) {
-            const trackInfo = subtitleTracks[index];
+        const rawTracks = Array.isArray(tracks)
+            ? tracks.slice(0, MAX_COMPANION_SUBTITLE_TRACKS)
+            : [];
+        /** @type {Array<import("./media_model.js").CompanionSubtitleTrack>} */
+        const validTracks = [];
+        for (let index = 0; index < rawTracks.length; index += 1) {
+            const trackInfo = rawTracks[index];
             const url =
                 typeof options.transport?.resolveVaultFileUrl === "function"
                     ? options.transport.resolveVaultFileUrl(trackInfo.relativePath)
                     : null;
             if (typeof url !== "string" || url.length === 0) {
+                continue;
+            }
+            if (!isSafeLocalMediaUrl(url)) {
+                emitMediaLog(
+                    log,
+                    "warn",
+                    "media.video_subtitle_url_blocked",
+                    {
+                        extension: ".vtt",
+                        srclang: trackInfo.srclang || "und",
+                        trackIndex: index,
+                    },
+                    "Blocked unsafe companion WebVTT subtitle track URL."
+                );
                 continue;
             }
             const trackEl = documentObject.createElement("track");
@@ -497,7 +517,7 @@ export function createVideoViewportController(options) {
             }
             trackEl.src = url;
             trackEl.setAttribute("src", url);
-            const trackIndex = index;
+            const trackIndex = validTracks.length;
             const srclang = trackInfo.srclang || "und";
             const onError = () => {
                 if (disposed) {
@@ -518,6 +538,24 @@ export function createVideoViewportController(options) {
             trackEl.addEventListener?.("error", onError);
             dom.video.appendChild(trackEl);
             mountedTrackElements.push({ element: trackEl, onError });
+            validTracks.push(trackInfo);
+        }
+        subtitleTracks = validTracks;
+        if (subtitleTracks.length === 0) {
+            activeSubtitleIndex = -1;
+            state.captionsEnabled = false;
+            syncHud();
+            return;
+        }
+        const activeVideoSrc =
+            typeof dom.video.getAttribute === "function"
+                ? (dom.video.getAttribute("src") ?? dom.video.src)
+                : dom.video.src;
+        if (canUseAnonymousCrossOriginForVideoUrl(activeVideoSrc)) {
+            dom.video.crossOrigin = "anonymous";
+        }
+        if (activeSubtitleIndex < 0 || activeSubtitleIndex >= subtitleTracks.length) {
+            activeSubtitleIndex = 0;
         }
         syncSubtitleTrackModes();
     };
@@ -868,15 +906,19 @@ export function createVideoViewportController(options) {
     const captureFrameSnapshot = async () => {
         const width = Math.round(Number(dom.video.videoWidth ?? state.naturalWidth));
         const height = Math.round(Number(dom.video.videoHeight ?? state.naturalHeight));
-        if (width <= 0 || height <= 0) {
+        const snapshotBounds = clampCanvasExportDimensions(width, height);
+        if (snapshotBounds === null) {
             shell?.notify?.("Video frame is not ready for snapshot yet.", "warn");
             return;
         }
+        const startedAtMs = readMediaPerfNow(globalObject);
         const canvas = documentObject.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
+        canvas.width = snapshotBounds.width;
+        canvas.height = snapshotBounds.height;
         const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
         if (!ctx || typeof ctx.drawImage !== "function") {
+            canvas.width = 0;
+            canvas.height = 0;
             shell?.notify?.("Frame snapshot is unavailable in this environment.", "warn");
             return;
         }
@@ -902,7 +944,7 @@ export function createVideoViewportController(options) {
             );
         };
         try {
-            ctx.drawImage(dom.video, 0, 0, width, height);
+            ctx.drawImage(dom.video, 0, 0, snapshotBounds.width, snapshotBounds.height);
             const pngBytes = await extractCanvasPngBytes(canvas);
             if (isSnapshotStale()) {
                 return;
@@ -925,6 +967,14 @@ export function createVideoViewportController(options) {
                 if (isSnapshotStale()) {
                     return;
                 }
+                emitMediaLog(log, "trace", "media.video.snapshot", {
+                    clamped: snapshotBounds.clamped,
+                    duration_ms: measureMediaDurationMs(startedAtMs, globalObject),
+                    height: snapshotBounds.height,
+                    outputBytes: pngBytes.byteLength,
+                    sourceKind: capturedSourceKind,
+                    width: snapshotBounds.width,
+                });
                 options.onSnapshotSaved?.(created?.relativePath ?? targetPath);
                 shell?.notify?.(
                     `Saved frame snapshot to ${created?.relativePath ?? targetPath}.`,
@@ -952,6 +1002,14 @@ export function createVideoViewportController(options) {
                 if (isSnapshotStale()) {
                     return;
                 }
+                emitMediaLog(log, "trace", "media.video.snapshot", {
+                    clamped: snapshotBounds.clamped,
+                    duration_ms: measureMediaDurationMs(startedAtMs, globalObject),
+                    height: snapshotBounds.height,
+                    outputBytes: pngBytes.byteLength,
+                    sourceKind: capturedSourceKind,
+                    width: snapshotBounds.width,
+                });
                 shell?.notify?.("Copied frame snapshot to clipboard.", "success");
                 return;
             }
@@ -1329,11 +1387,23 @@ export function createVideoViewportController(options) {
         }
     };
 
+    /** @type {number | null} */
+    let resizeRafId = null;
+    const cancelScheduledResize = () => {
+        if (resizeRafId !== null) {
+            const pendingId = resizeRafId;
+            resizeRafId = null;
+            if (typeof globalObject?.cancelAnimationFrame === "function") {
+                globalObject.cancelAnimationFrame(pendingId);
+            }
+        }
+    };
     const ResizeObserverCtor = /** @type {typeof ResizeObserver | undefined} */ (
         globalObject?.ResizeObserver ?? globalThis.ResizeObserver
     );
     if (typeof ResizeObserverCtor === "function") {
-        const stageResizeObserver = new ResizeObserverCtor(() => {
+        const applyResizedPresentation = () => {
+            resizeRafId = null;
             if (
                 !disposed &&
                 (state.rotationDegrees === 90 || state.rotationDegrees === 270) &&
@@ -1342,9 +1412,24 @@ export function createVideoViewportController(options) {
             ) {
                 applyVideoPresentation();
             }
+        };
+        const stageResizeObserver = new ResizeObserverCtor(() => {
+            if (disposed) {
+                return;
+            }
+            if (typeof globalObject?.requestAnimationFrame === "function") {
+                if (resizeRafId === null) {
+                    resizeRafId = globalObject.requestAnimationFrame(applyResizedPresentation);
+                }
+                return;
+            }
+            applyResizedPresentation();
         });
         stageResizeObserver.observe(dom.stage);
-        disposers.push(() => stageResizeObserver.disconnect());
+        disposers.push(() => {
+            cancelScheduledResize();
+            stageResizeObserver.disconnect();
+        });
     }
 
     loadFile(currentFile, {
@@ -1390,6 +1475,7 @@ export function createVideoViewportController(options) {
             }
             reportPlaybackPosition(true);
             disposed = true;
+            cancelScheduledResize();
             clearHudHideTimer();
             closeActivePopover();
             cancelActiveInteractions();
@@ -1469,6 +1555,7 @@ export function createVideoViewportController(options) {
         },
         togglePlayback,
         trimMemory() {
+            cancelScheduledResize();
             pausePlayback();
             clearMountedTracks();
             loader.trimMemory();

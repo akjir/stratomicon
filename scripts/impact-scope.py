@@ -791,6 +791,7 @@ def resolve_script_tests_for_path(
             {
                 "tests/scripts/test_verify.py",
                 "tests/scripts/test_wt.py",
+                "tests/scripts/test_install_linux.py",
                 "tests/scripts/test_plugin_sdk.py",
             }
         )
@@ -810,6 +811,8 @@ def resolve_script_tests_for_path(
         script_tests.update({"tests/scripts/test_check_rules.py", "tests/scripts/test_plugin_sdk.py"})
     elif rel_path == "scripts/build-plugin-wasm.sh":
         script_tests.update({"tests/scripts/test_check_rules.py", "tests/scripts/test_verify.py"})
+    elif rel_path in {"scripts/build-linux.sh", "scripts/install-linux.sh"}:
+        script_tests.add("tests/scripts/test_install_linux.py")
     elif rel_path == "tests/scripts/shell_helpers.py":
         script_tests.update(all_script_tests)
     elif rel_path.startswith("tests/scripts/test_") and rel_path.endswith(".py"):

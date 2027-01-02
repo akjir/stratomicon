@@ -24,7 +24,17 @@ const ALLOWED_TIMESTAMP_MODES = new Set(["local", "relative", "utc"]);
 const CANONICAL_LINE_PATTERN =
     /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\[(TRACE|DEBUG|INFO|WARN|ERROR|CRASH)\s*\]\s+\[([^\]]+)\]\s*(.*)$/;
 const DIAGNOSTIC_MARKER_EVENT = "diagnostic.marker";
-const DURATION_FIELD_KEYS = Object.freeze(["duration_ms", "hold_ms", "wait_ms"]);
+const DURATION_FIELD_KEYS = Object.freeze([
+    "duration_ms",
+    "elapsed_ms",
+    "total_ms",
+    "hold_ms",
+    "wait_ms",
+    "render_ms",
+    "query_ms",
+    "load_ms",
+]);
+export const SLOW_DURATION_THRESHOLD_MS = 50;
 const FIELD_KEY_PATTERN = /^[a-zA-Z0-9_.-]+$/;
 const FORBIDDEN_FIELD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const LEVEL_RANK = new Map([
@@ -51,6 +61,7 @@ const TIME_WINDOW_MS = Object.freeze({
 
 /**
  * @typedef {{
+ *   durationMs: number | null,
  *   event: string | null,
  *   fields: Record<string, string>,
  *   hasCanonicalPrefix: boolean,
@@ -104,16 +115,26 @@ const TIME_WINDOW_MS = Object.freeze({
  *   lastPillsSignature: string,
  *   lastVirtualRange: { endIndex: number, startIndex: number, totalCount: number } | null,
  *   minimumLevel: string,
+ *   perfOnly?: boolean,
  *   searchText: string,
  *   selectedPlugins: Set<string>,
  *   selectedSubsystems: Set<string>,
  *   timeWindow: LogTimeWindow,
  * }} LogFilterState
- */
 
-/**
+ * @typedef {{
+ *   errorIndices: Array<number>,
+ *   filteredLines: Array<LogLineEntry>,
+ *   maxDurationMs: number | null,
+ *   perfCount: number,
+ *   slowCount: number,
+ * }} FilteredLogPassResult
+
  * @typedef {{
  *   events: Array<{ count: number, errors: number, event: string, warnings: number }>,
+ *   maxDurationMs: number | null,
+ *   perfCount: number,
+ *   slowCount: number,
  *   sources: Array<{ crashes: number, errors: number, source: string, total: number, warnings: number }>,
  * }} LogBreakdownSummary
  */
@@ -301,13 +322,31 @@ export function captureLogFilterState(filterState) {
 /**
  * Filters snapshot log lines against active severity, capture floor, source, time-window, and
  * structured search criteria.
- * @param {Pick<LogFilterState, "caseSensitive" | "hasCustomPluginSelection" | "knownPluginIds" | "minimumLevel" | "searchText" | "selectedPlugins" | "selectedSubsystems" | "timeWindow">} filterState Active viewer filter state.
+ * @param {Pick<LogFilterState, "caseSensitive" | "hasCustomPluginSelection" | "knownPluginIds" | "minimumLevel" | "perfOnly" | "searchText" | "selectedPlugins" | "selectedSubsystems" | "timeWindow">} filterState Active viewer filter state.
  * @param {{ lines?: Array<LogLineEntry> } | null | undefined} snapshot Latest diagnostic log snapshot.
  * @param {number} [nowMs] Optional reference epoch milliseconds for relative time windows.
  * @param {{ captureFloorLevel?: string | null }} [filterOptions] Optional live/archive capture floor constraint.
  * @returns {Array<LogLineEntry>}
  */
 export function collectFilteredLines(filterState, snapshot, nowMs = Date.now(), filterOptions = {}) {
+    return collectFilteredLinesWithStats(filterState, snapshot, nowMs, filterOptions).filteredLines;
+}
+
+/**
+ * Single-pass filter collecting matching log lines, error/crash row indices, and duration summary
+ * (`slowCount >= 50ms`, `maxDurationMs`, `perfCount`) in one `O(N)` pass.
+ * @param {Pick<LogFilterState, "caseSensitive" | "hasCustomPluginSelection" | "knownPluginIds" | "minimumLevel" | "perfOnly" | "searchText" | "selectedPlugins" | "selectedSubsystems" | "timeWindow">} filterState Active viewer filter state.
+ * @param {{ lines?: Array<LogLineEntry> } | null | undefined} snapshot Latest diagnostic log snapshot.
+ * @param {number} [nowMs] Optional reference epoch milliseconds for relative time windows.
+ * @param {{ captureFloorLevel?: string | null }} [filterOptions] Optional live/archive capture floor constraint.
+ * @returns {FilteredLogPassResult}
+ */
+export function collectFilteredLinesWithStats(
+    filterState,
+    snapshot,
+    nowMs = Date.now(),
+    filterOptions = {}
+) {
     const allLines = snapshot?.lines ?? [];
     const selectedMinimumRank = LEVEL_RANK.get(filterState.minimumLevel) ?? 2;
     const captureFloorLevel =
@@ -326,6 +365,7 @@ export function collectFilteredLines(filterState, snapshot, nowMs = Date.now(), 
     const timeWindow = ALLOWED_TIME_WINDOWS.has(filterState.timeWindow)
         ? filterState.timeWindow
         : "all";
+    const perfOnly = Boolean(filterState.perfOnly);
 
     let startIndex = 0;
     let minTimestampMs = null;
@@ -336,26 +376,50 @@ export function collectFilteredLines(filterState, snapshot, nowMs = Date.now(), 
         minTimestampMs = referenceMs - TIME_WINDOW_MS[timeWindow];
     }
 
-    const results = [];
+    const criteria = {
+        allPluginsSelected,
+        allSubsystemsSelected,
+        headerVisibleRank,
+        minRank: minimumRank,
+        minTimestampMs,
+        normalizedQuery: filterState.searchText.trim().toLowerCase(),
+        parsedQuery,
+        perfOnly,
+        selectedPlugins: filterState.selectedPlugins,
+        selectedSubsystems: filterState.selectedSubsystems,
+    };
+
+    /** @type {Array<LogLineEntry>} */
+    const filteredLines = [];
+    /** @type {Array<number>} */
+    const errorIndices = [];
+    let perfCount = 0;
+    let slowCount = 0;
+    /** @type {number | null} */
+    let maxDurationMs = null;
+
     for (let index = startIndex; index < allLines.length; index += 1) {
         const entry = allLines[index];
-        if (
-            matchesLogLine(entry, {
-                allPluginsSelected,
-                allSubsystemsSelected,
-                headerVisibleRank,
-                minRank: minimumRank,
-                minTimestampMs,
-                normalizedQuery: filterState.searchText.trim().toLowerCase(),
-                parsedQuery,
-                selectedPlugins: filterState.selectedPlugins,
-                selectedSubsystems: filterState.selectedSubsystems,
-            })
-        ) {
-            results.push(entry);
+        const parsed = parseLogEntry(entry);
+        if (!matchesParsedLogEntry(parsed, criteria)) {
+            continue;
+        }
+        const filteredIndex = filteredLines.length;
+        filteredLines.push(entry);
+        if (!parsed.isHeader && (parsed.level === "error" || parsed.level === "crash")) {
+            errorIndices.push(filteredIndex);
+        }
+        if (!parsed.isHeader && parsed.durationMs !== null) {
+            perfCount += 1;
+            if (parsed.durationMs >= SLOW_DURATION_THRESHOLD_MS) {
+                slowCount += 1;
+            }
+            if (maxDurationMs === null || parsed.durationMs > maxDurationMs) {
+                maxDurationMs = parsed.durationMs;
+            }
         }
     }
-    return results;
+    return { errorIndices, filteredLines, maxDurationMs, perfCount, slowCount };
 }
 
 /**
@@ -372,6 +436,7 @@ export function createInitialFilterState() {
         lastPillsSignature: "",
         lastVirtualRange: null,
         minimumLevel: "info",
+        perfOnly: false,
         searchText: "",
         selectedPlugins: new Set(),
         selectedSubsystems: new Set(CORE_SUBSYSTEMS),
@@ -484,6 +549,22 @@ export function formatDiagnosticReportMarkdown(input) {
 }
 
 /**
+ * Formats a millisecond duration into a compact tabular pill string (e.g. `4.2ms`, `85ms`, `1200ms`).
+ * @param {number | null | undefined} durationMs Duration in milliseconds.
+ * @returns {string}
+ */
+export function formatDurationMs(durationMs) {
+    const value = Number(durationMs);
+    if (!Number.isFinite(value) || value < 0) {
+        return "0ms";
+    }
+    if (value < 10 && !Number.isInteger(value)) {
+        return `${value.toFixed(1)}ms`;
+    }
+    return `${Math.round(value)}ms`;
+}
+
+/**
  * Formats an unknown error into a concise Sentence-case status message.
  * @param {unknown} error Caught error object.
  * @returns {string}
@@ -528,6 +609,34 @@ export function formatLogLinesAsJson(lines, snapshot = null) {
         null,
         2
     );
+}
+
+/**
+ * Formats a sequence of log line entries as compact newline-delimited JSON (JSONL), one object
+ * per line: `{ seq, timestamp, level, subsystem, event, message, fields }`.
+ * @param {readonly LogLineEntry[] | null | undefined} lines Log line entries to format.
+ * @returns {string}
+ */
+export function formatLogLinesAsJsonl(lines) {
+    if (!Array.isArray(lines) || lines.length === 0) {
+        return "";
+    }
+    const serialized = [];
+    for (const entry of lines) {
+        const parsed = parseLogEntry(entry);
+        serialized.push(
+            JSON.stringify({
+                seq: parsed.seq,
+                timestamp: parsed.timestampUtc,
+                level: parsed.level,
+                subsystem: parsed.sourceLabel,
+                event: parsed.event,
+                message: parsed.message,
+                fields: parsed.fields,
+            })
+        );
+    }
+    return serialized.join("\n");
 }
 
 /**
@@ -619,54 +728,11 @@ export function formatLogTimestamp(timestampUtc, mode = "utc", nowMs = Date.now(
 /**
  * Evaluates whether a single log line matches active severity, source, time-window, and text/structured filters.
  * @param {{ event?: string | null, fields?: Record<string, string>, isHeader?: boolean, level?: string | null, message?: string | null, seq?: number, sourceLabel?: string | null, text: string, timestampUtc?: string | null }} entry Log line.
- * @param {{ allPluginsSelected: boolean, allSubsystemsSelected: boolean, headerVisibleRank?: number, minRank: number, minTimestampMs?: number | null, normalizedQuery?: string, parsedQuery?: ParsedSearchQuery, selectedPlugins: Set<string>, selectedSubsystems: Set<string> }} criteria Filter state.
+ * @param {{ allPluginsSelected: boolean, allSubsystemsSelected: boolean, headerVisibleRank?: number, minRank: number, minTimestampMs?: number | null, normalizedQuery?: string, parsedQuery?: ParsedSearchQuery, perfOnly?: boolean, selectedPlugins: Set<string>, selectedSubsystems: Set<string> }} criteria Filter state.
  * @returns {boolean}
  */
 export function matchesLogLine(entry, criteria) {
-    const parsed = parseLogEntry(entry);
-    const parsedQuery =
-        criteria.parsedQuery ?? parseSearchQuery(criteria.normalizedQuery ?? "", false);
-    const hasQuery = parsedQuery.tokens.length > 0;
-    const minimumRank = criteria.minRank ?? 0;
-    const headerVisibleRank = criteria.headerVisibleRank ?? 2;
-    const minTimestampMs =
-        typeof criteria.minTimestampMs === "number" && Number.isFinite(criteria.minTimestampMs)
-            ? criteria.minTimestampMs
-            : null;
-
-    if (parsed.isHeader) {
-        if (minTimestampMs !== null) {
-            return false;
-        }
-        if (hasQuery) {
-            return matchesParsedQuery(parsed, parsedQuery);
-        }
-        return minimumRank <= headerVisibleRank && criteria.allSubsystemsSelected && criteria.allPluginsSelected;
-    }
-
-    if (minTimestampMs !== null && parsed.timestampMs !== null && parsed.timestampMs < minTimestampMs) {
-        return false;
-    }
-
-    const lineRank = LEVEL_RANK.get(parsed.level ?? "info") ?? 2;
-    if (parsed.level !== "crash" && lineRank < minimumRank) {
-        return false;
-    }
-
-    const sourceLabel = parsed.sourceLabel ?? "";
-    if (sourceLabel.startsWith("PLUGIN:")) {
-        const pluginId = sourceLabel.slice(7);
-        if (!criteria.selectedPlugins.has(pluginId)) {
-            return false;
-        }
-    } else if (sourceLabel.length > 0 && !criteria.selectedSubsystems.has(sourceLabel)) {
-        return false;
-    }
-
-    if (hasQuery && !matchesParsedQuery(parsed, parsedQuery)) {
-        return false;
-    }
-    return true;
+    return matchesParsedLogEntry(parseLogEntry(entry), criteria);
 }
 
 /**
@@ -852,6 +918,35 @@ export function resolveEffectiveCaptureFloorLevel(configuredLevel, snapshot, isH
 }
 
 /**
+ * Extracts the largest numeric millisecond latency field across known duration keys
+ * (`duration_ms`, `elapsed_ms`, `total_ms`, `hold_ms`, `wait_ms`, `render_ms`, `query_ms`, `load_ms`).
+ * @param {Record<string, unknown> | null | undefined} fields Entry fields map.
+ * @returns {number | null}
+ */
+export function resolveEntryDurationMs(fields) {
+    if (!fields || typeof fields !== "object") {
+        return null;
+    }
+    /** @type {number | null} */
+    let best = null;
+    for (const key of DURATION_FIELD_KEYS) {
+        const raw = fields[key];
+        let parsed = Number.NaN;
+        if (typeof raw === "number") {
+            parsed = raw;
+        } else if (typeof raw === "string" && raw.length > 0) {
+            parsed = Number(raw);
+        } else {
+            continue;
+        }
+        if (Number.isFinite(parsed) && parsed >= 0 && (best === null || parsed > best)) {
+            best = parsed;
+        }
+    }
+    return best;
+}
+
+/**
  * Returns the ascending severity rank (`0..=5`) for a log level token, defaulting to `info` (`2`).
  * @param {string | null | undefined} level Log level token.
  * @returns {number}
@@ -874,11 +969,24 @@ export function summarizeLogBreakdown(snapshot) {
     const bySource = new Map();
     /** @type {Map<string, { count: number, errors: number, event: string, warnings: number }>} */
     const byEvent = new Map();
+    let perfCount = 0;
+    let slowCount = 0;
+    /** @type {number | null} */
+    let maxDurationMs = null;
 
     for (const entry of lines) {
         const parsed = parseLogEntry(entry);
         if (parsed.isHeader) {
             continue;
+        }
+        if (parsed.durationMs !== null) {
+            perfCount += 1;
+            if (parsed.durationMs >= SLOW_DURATION_THRESHOLD_MS) {
+                slowCount += 1;
+            }
+            if (maxDurationMs === null || parsed.durationMs > maxDurationMs) {
+                maxDurationMs = parsed.durationMs;
+            }
         }
         const level = parsed.level;
         if (level !== "warn" && level !== "error" && level !== "crash") {
@@ -933,7 +1041,7 @@ export function summarizeLogBreakdown(snapshot) {
         )
         .slice(0, MAX_BREAKDOWN_ITEMS);
 
-    return { events, sources };
+    return { events, maxDurationMs, perfCount, slowCount, sources };
 }
 
 /**
@@ -1059,7 +1167,9 @@ function buildParsedLogEntry(entry) {
         canonicalMatch !== null ||
         (!isHeader && timestampUtc !== null && level !== null && sourceLabel !== null);
 
+    const durationMs = isHeader ? null : resolveEntryDurationMs(fields);
     return {
+        durationMs,
         event,
         fields,
         hasCanonicalPrefix,
@@ -1183,6 +1293,62 @@ function formatStructuredBodyFallback(event, message, fields) {
 }
 
 /**
+ * Evaluates a pre-parsed log entry against compiled filter criteria.
+ * @param {ParsedLogEntry} parsed Normalized parsed log entry.
+ * @param {{ allPluginsSelected: boolean, allSubsystemsSelected: boolean, headerVisibleRank?: number, minRank: number, minTimestampMs?: number | null, normalizedQuery?: string, parsedQuery?: ParsedSearchQuery, perfOnly?: boolean, selectedPlugins: Set<string>, selectedSubsystems: Set<string> }} criteria Filter state.
+ * @returns {boolean}
+ */
+function matchesParsedLogEntry(parsed, criteria) {
+    const parsedQuery =
+        criteria.parsedQuery ?? parseSearchQuery(criteria.normalizedQuery ?? "", false);
+    const hasQuery = parsedQuery.tokens.length > 0;
+    const minimumRank = criteria.minRank ?? 0;
+    const headerVisibleRank = criteria.headerVisibleRank ?? 2;
+    const minTimestampMs =
+        typeof criteria.minTimestampMs === "number" && Number.isFinite(criteria.minTimestampMs)
+            ? criteria.minTimestampMs
+            : null;
+
+    if (parsed.isHeader) {
+        if (minTimestampMs !== null || criteria.perfOnly) {
+            return false;
+        }
+        if (hasQuery) {
+            return matchesParsedQuery(parsed, parsedQuery);
+        }
+        return minimumRank <= headerVisibleRank && criteria.allSubsystemsSelected && criteria.allPluginsSelected;
+    }
+
+    if (minTimestampMs !== null && parsed.timestampMs !== null && parsed.timestampMs < minTimestampMs) {
+        return false;
+    }
+
+    if (criteria.perfOnly && parsed.durationMs === null) {
+        return false;
+    }
+
+    const lineRank = LEVEL_RANK.get(parsed.level ?? "info") ?? 2;
+    if (parsed.level !== "crash" && lineRank < minimumRank) {
+        return false;
+    }
+
+    const sourceLabel = parsed.sourceLabel ?? "";
+    if (sourceLabel.startsWith("PLUGIN:")) {
+        const pluginId = sourceLabel.slice(7);
+        if (!criteria.selectedPlugins.has(pluginId)) {
+            return false;
+        }
+    } else if (sourceLabel.length > 0 && !criteria.selectedSubsystems.has(sourceLabel)) {
+        return false;
+    }
+
+    if (hasQuery && !matchesParsedQuery(parsed, parsedQuery)) {
+        return false;
+    }
+    return true;
+}
+
+/**
  * Evaluates a tokenized search query against one parsed log line entry.
  * @param {ParsedLogEntry} parsed Normalized parsed entry.
  * @param {ParsedSearchQuery} query Tokenized query.
@@ -1206,7 +1372,7 @@ function matchesParsedQuery(parsed, query) {
                 break;
             }
             case "min_ms": {
-                const duration = resolveEntryDurationMs(parsed.fields);
+                const duration = parsed.durationMs;
                 matched = duration !== null && duration >= (token.minMs ?? 0);
                 break;
             }
@@ -1334,26 +1500,6 @@ function parseFieldEqualsClause(rawClause, negated, caseSensitive) {
         negated,
         value: caseSensitive ? rawValue : rawValue.toLowerCase(),
     };
-}
-
-/**
- * Extracts the largest numeric millisecond latency field (`duration_ms`, `hold_ms`, `wait_ms`).
- * @param {Record<string, string>} fields Entry fields map.
- * @returns {number | null}
- */
-function resolveEntryDurationMs(fields) {
-    let best = null;
-    for (const key of DURATION_FIELD_KEYS) {
-        const raw = fields[key];
-        if (typeof raw !== "string" || raw.length === 0) {
-            continue;
-        }
-        const parsed = Number(raw);
-        if (Number.isFinite(parsed) && parsed >= 0 && (best === null || parsed > best)) {
-            best = parsed;
-        }
-    }
-    return best;
 }
 
 /**

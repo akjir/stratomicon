@@ -13,18 +13,33 @@
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 
+import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
+import {
+    logDocsDiagnostic,
+    measureDurationMs,
+    nowPerformanceMs,
+} from "../../plugins/core/app-docs/ui/app_docs_runtime.js";
+import { createLinkAutocomplete } from "../../plugins/core/app-docs/ui/autocomplete.js";
+import { createBlockDragController } from "../../plugins/core/app-docs/ui/block_drag.js";
 import {
     pasteBlocksIntoPane,
     pasteIntoFolder,
 } from "../../plugins/core/app-docs/ui/clipboard_actions.js";
+import {
+    registerCoreEventHandlers,
+    resetWorkspaceForVaultClose,
+} from "../../plugins/core/app-docs/ui/core_event_handlers.js";
 import { renderDisplayWorkspace } from "../../plugins/core/app-docs/ui/display_view.js";
 import {
     DOCUMENT_EVENTS,
     DOCUMENT_STATES,
 } from "../../plugins/core/app-docs/ui/document_state_machine.js";
 import { createDocumentStore } from "../../plugins/core/app-docs/ui/document_store.js";
+import { buildEditorSettingsDom } from "../../plugins/core/app-docs/ui/editor_settings_view.js";
+import { renderTemplateEntityView } from "../../plugins/core/app-docs/ui/entity_components.js";
 import {
     blocksEqualShallowContent,
     classifySingleEntityPatch,
@@ -39,26 +54,48 @@ import {
     promptMoveFolder,
     renameVaultFolder,
 } from "../../plugins/core/app-docs/ui/file_actions.js";
+import { createFileTreeDragController } from "../../plugins/core/app-docs/ui/file_tree_drag.js";
 import {
     commitInlineTags,
     ensureInlineCommitted,
     startInlineEdit,
 } from "../../plugins/core/app-docs/ui/inline_edit_session.js";
+import { renderListBlockView } from "../../plugins/core/app-docs/ui/list_block_component.js";
+import { loadActiveViewFromBackend } from "../../plugins/core/app-docs/ui/pane_loader.js";
+import { renderHeadingBlockView } from "../../plugins/core/app-docs/ui/prose_block_components.js";
+import { saveRawEntity } from "../../plugins/core/app-docs/ui/save_raw.js";
+import { syncRawEditorVisuals } from "../../plugins/core/app-docs/ui/save_raw_visuals.js";
 import {
     ensureActiveChangesSaved,
     saveStructuredEntity,
 } from "../../plugins/core/app-docs/ui/save_structured.js";
+import { appendEditableFieldArgs } from "../../plugins/core/app-docs/ui/schema_field_controls.js";
+import {
+    applySearchAndFilter,
+    invalidateSearchCache,
+    isSearchCacheCurrent,
+} from "../../plugins/core/app-docs/ui/search_inspector_controller.js";
+import { executeApplyTemplateToActiveEntity } from "../../plugins/core/app-docs/ui/template_apply_flow.js";
+import {
+    openApplyTemplateDialog,
+    openSaveAsTemplateDialog,
+} from "../../plugins/core/app-docs/ui/template_dialogs.js";
 import { createUndoHistoryController } from "../../plugins/core/app-docs/ui/undo_history_controller.js";
 import { countDocumentWords } from "../../plugins/core/app-docs/ui/wiki_aids_model.js";
 import { deleteEntityById } from "../../plugins/core/app-docs/ui/window_controller.js";
+import { bindAutoSizeResizeSync } from "../../plugins/core/app-docs/ui/workspace_bindings.js";
+import { buildViewportDom } from "../../plugins/core/app-docs/ui/workspace_dom.js";
+import { createWorkspacePaneRuntime } from "../../plugins/core/app-docs/ui/workspace_pane_state.js";
 import { createWorkspaceRenderer } from "../../plugins/core/app-docs/ui/workspace_renderer.js";
 import {
+    CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createFakeTransport,
     makeBlock,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import {
+    createMockDocument,
     createMockDocumentFromIndexHtml,
     createMockGlobalObject,
 } from "./helpers/mock_dom.mjs";
@@ -623,7 +660,8 @@ test("Task 2 [BUG]: queued structured saves (S0 -> S1 -> S2 and S0 -> S1 -> S0) 
             renderFileTree: () => {},
             syncRightPanelViews: () => {},
         },
-        navigation: { syncWindowShellMeta: () => {} },
+        inline: { startInlineEdit: async () => {} },
+        navigation: { setEditMode: async () => {}, syncWindowShellMeta: () => {} },
         reactive: { hideExternalChangeBanner: () => {} },
         renderer: { renderActiveWorkspace: () => {} },
         save: null,
@@ -1154,7 +1192,7 @@ test("Task 5 [PERF]: setInlineTarget / patchBlocks remounts only entering/exitin
             },
         },
         inline: { clearPendingInlineBlur: () => {} },
-        navigation: { syncWindowShellMeta: () => {} },
+        navigation: { loadActiveViewFromBackend: async () => {}, syncWindowShellMeta: () => {} },
         save: { isRawDirty: () => false },
     };
     const renderer = createWorkspaceRenderer(rendererRuntime, rendererControllers);
@@ -1398,4 +1436,1174 @@ test("Task 7 [PERF]: entity_patch_diff uses structural AST equality without JSON
     } finally {
         JSON.stringify = originalStringify;
     }
+});
+
+test("Wave 3A Task 1 [CRITICAL BUG]: searchCacheEpoch invalidates per-pane search cache after vault mutations and blocks stale in-flight cache writes", async () => {
+    const documentObject = createMockDocument();
+    const listNode = documentObject.createElement("div");
+    const pane = /** @type {any} */ ({
+        activeDetail: null,
+        drawers: {
+            search: {
+                searchResultsList: listNode,
+            },
+        },
+        filterDirective: "all",
+        paneId: "win-1",
+        searchHasMore: false,
+        searchLoading: false,
+        searchNextCursor: null,
+        searchNextOffset: null,
+        searchQuery: "alpha",
+        searchRequestSeq: 0,
+        searchResults: [],
+        searchTagFilter: "",
+        searchTotalCount: 0,
+    });
+    const state = /** @type {any} */ ({
+        filterDirective: "all",
+        searchCacheEpoch: 0,
+        searchHasMore: false,
+        searchLoading: false,
+        searchNextCursor: null,
+        searchNextOffset: null,
+        searchQuery: "alpha",
+        searchResults: [],
+        searchTotalCount: 0,
+        vaultGeneration: 1,
+    });
+
+    /** @type {Array<ReturnType<typeof createDeferred>>} */
+    const deferredPages = [];
+    const runtime = /** @type {any} */ ({
+        disposed: false,
+        getFocusedPane: () => pane,
+        getVisiblePanes: () => [pane],
+        state,
+        transport: {
+            listEntitiesPage: () => {
+                const deferred = createDeferred();
+                deferredPages.push(deferred);
+                return deferred.promise;
+            },
+        },
+        windows: new Map([["win-1", pane]]),
+    });
+    const controllers = /** @type {any} */ ({
+        navigation: { openEntityById: async () => {} },
+        save: { setNotice: () => {} },
+    });
+
+    // 1. Fresh search marks cache current for pane.
+    const firstSearch = applySearchAndFilter(runtime, controllers, "win-1");
+    assert.equal(deferredPages.length, 1);
+    deferredPages[0].resolve({
+        hasMore: false,
+        items: [{ id: WELCOME_ENTITY_ID, relativePath: "docs/Welcome.nom", titlePlain: "Welcome" }],
+        limit: 50,
+        nextCursor: null,
+        nextOffset: null,
+        offset: 0,
+        totalCount: 1,
+    });
+    await firstSearch;
+    assert.equal(isSearchCacheCurrent(state, pane), true, "fresh per-pane search cache must be current");
+
+    // 2. Vault mutation increments searchCacheEpoch -> invalidates per-pane cache cleanly.
+    invalidateSearchCache(state);
+    assert.equal(state.searchCacheEpoch, 1);
+    assert.equal(
+        isSearchCacheCurrent(state, pane),
+        false,
+        "invalidateSearchCache must invalidate per-pane cached search results via searchCacheEpoch"
+    );
+
+    // 3. In-flight search that started BEFORE a vault mutation resolves with pre-mutation cacheEpoch -> NOT current.
+    const raceSearch = applySearchAndFilter(runtime, controllers, "win-1");
+    invalidateSearchCache(state);
+    assert.equal(state.searchCacheEpoch, 2);
+    deferredPages[1].resolve({
+        hasMore: false,
+        items: [],
+        limit: 50,
+        nextCursor: null,
+        nextOffset: null,
+        offset: 0,
+        totalCount: 0,
+    });
+    await raceSearch;
+    assert.equal(
+        isSearchCacheCurrent(state, pane),
+        false,
+        "search started before vault mutation must not poison per-pane cache as current"
+    );
+});
+
+test("Wave 3A Task 2 [CRITICAL BUG]: saveRawEntity snapshots beforeRawFile pre-await and guards cross-entity undo stack corruption when pane switches mid-save", async () => {
+    const fileAInitial = makeDocFile([
+        makeBlock("text", "b100", [{ arguments: [{ kind: "quoted", value: "Entity A before" }], name: "body" }]),
+    ]);
+    const fileAAfter = makeDocFile([
+        makeBlock("text", "b100", [{ arguments: [{ kind: "quoted", value: "Entity A after" }], name: "body" }]),
+    ]);
+    const fileB = {
+        deleted: [],
+        entity: {
+            blocks: [
+                makeBlock("text", "b200", [{ arguments: [{ kind: "quoted", value: "Entity B text" }], name: "body" }]),
+            ],
+            directive: "document",
+            fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+            id: CORE_DESIGN_ENTITY_ID,
+            modified: "2027-01-01T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+
+    const saveDeferred = createDeferred();
+    /** @type {Array<{ afterFile: any, beforeFile: any, entityId: string, label: string }>} */
+    const recordedMutations = [];
+    const traceEvents = [];
+
+    const docObject = createMockDocument();
+    const viewportHost = docObject.createElement("div");
+    const viewport = buildViewportDom(
+        docObject,
+        viewportHost,
+        () => /** @type {any} */ (docObject.createElement("span")),
+        "win-1"
+    );
+    viewport.rawNomEditor.value = "document A after";
+    const pane = /** @type {any} */ ({
+        activeDetail: {
+            file: fileAInitial,
+            rawNom: "document A before",
+            relativePath: "docs/A.nom",
+            revision: "rev-a-1",
+            title: "A",
+        },
+        activeInvalidNom: null,
+        activeLayer2Validation: null,
+        activeNomDiagnostic: null,
+        activeRulesetErrors: [],
+        autoSaveTimerId: null,
+        document: null,
+        draftFile: structuredClone(fileAInitial),
+        draftTitle: null,
+        editMode: true,
+        inlineAutoSaved: false,
+        inlineOriginFile: null,
+        inlineTarget: null,
+        lastSavedRawSource: "document A before",
+        paneId: "win-1",
+        rawLineNumbersCache: { lineCount: 1, visualRowCounts: null },
+        rawMode: true,
+        rawValidationTimerId: null,
+        unsavedRawDialogHandle: null,
+        viewId: "win:win-1",
+        viewport,
+    });
+    const runtime = /** @type {any} */ ({
+        disposed: false,
+        documentObject: docObject,
+        documentStore: null,
+        getPane: () => pane,
+        getVisiblePanes: () => [pane],
+        log: {
+            debug: () => {},
+            error: () => {},
+            info: () => {},
+            trace: (event, fields) => traceEvents.push({ event, fields }),
+            warn: () => {},
+        },
+        shell: { notify: () => {} },
+        state: {
+            allEntities: [],
+            editorConfig: { autoFormat: false, tabWidth: 4, wordWrap: false },
+            entityLookup: new Map(),
+            entityPathLookup: new Map(),
+            entityRevisions: new Map([[WELCOME_ENTITY_ID, "rev-a-1"]]),
+            inFlightSavePromise: null,
+            remoteEntityBlocksCache: new Map(),
+            saveQueueTail: Promise.resolve(),
+            searchCacheEpoch: 0,
+            vaultGeneration: 1,
+            workspace: { focusedPaneId: "win-1", panes: {} },
+        },
+        transport: {
+            saveRawNomFile: () => saveDeferred.promise,
+        },
+        windows: new Map([["win-1", pane]]),
+    });
+    const controllers = /** @type {any} */ ({
+        explorer: {
+            rebuildLookupAndSelectors: () => {},
+            refreshHistoryDrawer: async () => {},
+            renderFileTree: () => {},
+            syncRightPanelViews: () => {},
+        },
+        inline: { startInlineEdit: async () => {} },
+        navigation: { setEditMode: async () => {}, syncWindowShellMeta: () => {} },
+        reactive: { hideExternalChangeBanner: () => {} },
+        renderer: { renderActiveWorkspace: () => {} },
+        save: { setNotice: () => {} },
+        undo: {
+            recordMutation: (entry) => recordedMutations.push(entry),
+        },
+    });
+
+    // Trigger raw save for Entity A, then switch pane to Entity B BEFORE saveRawNomFile resolves!
+    const pendingSave = saveRawEntity(runtime, controllers, { fromAutoSave: false }, "win-1");
+    await flushMicrotasks();
+
+    pane.activeDetail = {
+        file: fileB,
+        rawNom: "document B",
+        relativePath: "docs/B.nom",
+        revision: "rev-b-1",
+        title: "B",
+    };
+    pane.draftFile = structuredClone(fileB);
+
+    saveDeferred.resolve({
+        detail: {
+            file: fileAAfter,
+            rawNom: "document A after",
+            relativePath: "docs/A.nom",
+            revision: "rev-a-2",
+            title: "A",
+        },
+        status: "valid",
+    });
+    assert.equal(await pendingSave, true);
+
+    assert.equal(recordedMutations.length, 1);
+    assert.equal(recordedMutations[0].entityId, WELCOME_ENTITY_ID);
+    assert.equal(
+        recordedMutations[0].beforeFile.entity.id,
+        WELCOME_ENTITY_ID,
+        "beforeRawFile must come from Entity A pre-await snapshot, never Entity B"
+    );
+    assert.equal(
+        recordedMutations[0].beforeFile.entity.blocks[0].children[0].arguments[0].value,
+        "Entity A before"
+    );
+    assert.equal(
+        traceEvents.some((entry) => entry.event === "docs.save_raw" && typeof entry.fields.duration_ms === "number"),
+        true,
+        "saveRawEntity must emit docs.save_raw trace span with duration_ms"
+    );
+
+    // Also verify cross-entity ID rewrite skips undo recording instead of corrupting Entity B's stack.
+    recordedMutations.length = 0;
+    const rewriteDeferred = createDeferred();
+    runtime.transport.saveRawNomFile = () => rewriteDeferred.promise;
+    pane.activeDetail = {
+        file: fileAInitial,
+        rawNom: "document A before",
+        relativePath: "docs/A.nom",
+        revision: "rev-a-2",
+        title: "A",
+    };
+    pane.viewport.rawNomEditor.value = "document B rewritten";
+    const rewriteSave = saveRawEntity(runtime, controllers, { fromAutoSave: false }, "win-1");
+    await flushMicrotasks();
+    rewriteDeferred.resolve({
+        detail: {
+            file: fileB,
+            rawNom: "document B rewritten",
+            relativePath: "docs/A.nom",
+            revision: "rev-a-3",
+            title: "A",
+        },
+        status: "valid",
+    });
+    assert.equal(await rewriteSave, true);
+    assert.equal(
+        recordedMutations.length,
+        0,
+        "mismatched beforeRawFile.entity.id vs saved.file.entity.id must skip undo recording"
+    );
+});
+
+test("Wave 3A Task 3 [HIGH MEM]: undo controller deduplicates adjacent AST snapshots, trims memory, and clears on delete/vault-close", async () => {
+    const fileA0 = makeDocFile([
+        makeBlock("text", "b1", [{ arguments: [{ kind: "quoted", value: "v0" }], name: "body" }]),
+    ]);
+    const fileA1 = makeDocFile([
+        makeBlock("text", "b1", [{ arguments: [{ kind: "quoted", value: "v1" }], name: "body" }]),
+    ]);
+    const fileA2 = makeDocFile([
+        makeBlock("text", "b1", [{ arguments: [{ kind: "quoted", value: "v2" }], name: "body" }]),
+    ]);
+    const fileB0 = {
+        ...structuredClone(fileA0),
+        entity: { ...structuredClone(fileA0.entity), id: CORE_DESIGN_ENTITY_ID },
+    };
+    const fileB1 = {
+        ...structuredClone(fileA1),
+        entity: { ...structuredClone(fileA1.entity), id: CORE_DESIGN_ENTITY_ID },
+    };
+
+    /** @type {any} */
+    let activeFile = structuredClone(fileA2);
+    const pane = /** @type {any} */ (createWorkspacePaneRuntime("win-1"));
+    pane.activeDetail = { file: activeFile, relativePath: "docs/A.nom", revision: "r1", title: "A" };
+    pane.draftFile = structuredClone(activeFile);
+    pane.editMode = true;
+    const runtime = /** @type {any} */ ({
+        disposed: false,
+        getPane: () => pane,
+        state: { inFlightSavePromise: null, vaultGeneration: 1 },
+        transport: {},
+    });
+    const controllers = /** @type {any} */ ({
+        inline: {},
+        save: {
+            saveStructuredEntity: async (nextFile) => {
+                activeFile = structuredClone(nextFile);
+                pane.activeDetail = { ...pane.activeDetail, file: activeFile };
+                pane.draftFile = structuredClone(activeFile);
+                return true;
+            },
+        },
+    });
+    const undo = createUndoHistoryController(runtime, controllers);
+
+    // Record 15 sequential edits on Entity A and 2 edits on Entity B.
+    let prev = fileA0;
+    for (let step = 1; step <= 15; step += 1) {
+        const next = makeDocFile([
+            makeBlock("text", "b1", [{ arguments: [{ kind: "quoted", value: `v${step}` }], name: "body" }]),
+        ]);
+        undo.recordMutation({ afterFile: next, beforeFile: prev, entityId: WELCOME_ENTITY_ID, label: `step ${step}` });
+        prev = next;
+    }
+    activeFile = structuredClone(prev);
+    pane.activeDetail = { ...pane.activeDetail, file: activeFile };
+    undo.recordMutation({ afterFile: fileB1, beforeFile: fileB0, entityId: CORE_DESIGN_ENTITY_ID, label: "edit B" });
+
+    assert.equal(undo.canUndo("win-1"), true);
+    // Perform 1 undo so redoStack is populated before trimMemory.
+    assert.equal(await undo.undo("win-1"), true);
+    assert.equal(undo.canRedo("win-1"), true);
+    assert.equal(pane.activeDetail.file.entity.blocks[0].children[0].arguments[0].value, "v14");
+
+    // trimMemory keeping only Entity A evicts Entity B, drops redoStack, and caps Entity A depth to 10.
+    undo.trimMemory(new Set([WELCOME_ENTITY_ID]));
+    assert.equal(undo.canRedo("win-1"), false, "trimMemory must drop redo stack");
+
+    let undoSteps = 0;
+    while (undo.canUndo("win-1")) {
+        assert.equal(await undo.undo("win-1"), true);
+        undoSteps += 1;
+    }
+    assert.equal(undoSteps, 10, "trimMemory must cap retained undo stack per visible entity to 10");
+
+    // Switch pane to Entity B -> must have been evicted by trimMemory.
+    pane.activeDetail = { file: fileB1, relativePath: "docs/B.nom", revision: "r2", title: "B" };
+    assert.equal(undo.canUndo("win-1"), false, "trimMemory must evict non-visible entities");
+
+    // Re-seed Entity B and verify core:entity:deleted clears Entity B, core:vault:closing clears all.
+    undo.recordMutation({ afterFile: fileB1, beforeFile: fileB0, entityId: CORE_DESIGN_ENTITY_ID, label: "edit B" });
+    assert.equal(undo.canUndo("win-1"), true);
+
+    /** @type {Map<string, (payload?: any) => void>} */
+    const shellListeners = new Map();
+    const clearCalls = [];
+    const clearAllCalls = [];
+    const eventRuntime = /** @type {any} */ ({
+        autocomplete: { close: () => {} },
+        disposed: false,
+        documentStore: null,
+        getFocusedPane: () => pane,
+        getPane: () => pane,
+        getVisiblePanes: () => [pane],
+        globalObject: createMockGlobalObject(),
+        markSessionStateDirty: () => {},
+        pluginId: "app-docs",
+        shell: {
+            on: (topic, handler) => {
+                shellListeners.set(topic, handler);
+                return () => shellListeners.delete(topic);
+            },
+        },
+        state: {
+            allEntities: [{ id: CORE_DESIGN_ENTITY_ID, relativePath: "docs/B.nom", titlePlain: "B" }],
+            catalogRevision: 0,
+            collapsedFolders: new Set(),
+            entityLookup: new Map([[CORE_DESIGN_ENTITY_ID, { id: CORE_DESIGN_ENTITY_ID, relativePath: "docs/B.nom", titlePlain: "B" }]]),
+            entityPathLookup: new Map([["docs/B.nom", { id: CORE_DESIGN_ENTITY_ID, relativePath: "docs/B.nom", titlePlain: "B" }]]),
+            entityRevisions: new Map(),
+            remoteEntityBlocksCache: new Map(),
+            searchCacheEpoch: 0,
+            searchTimerId: null,
+            vaultFiles: [],
+            vaultFolders: [],
+            vaultGeneration: 1,
+            workspace: { focusedPaneId: "win-1", panes: {} },
+        },
+        windows: new Map([["win-1", pane]]),
+    });
+    const eventControllers = /** @type {any} */ ({
+        bookmarksTags: { clearAll: () => {}, dispose: () => {}, renderBookmarks: () => {}, renderTags: () => {}, resetForVaultClose: () => {} },
+        conflict: { closeActiveDialog: () => {}, syncIndicators: () => {} },
+        explorer: {
+            closeQuickSwitcher: () => {},
+            rebuildLookupAndSelectors: () => {},
+            renderFileTree: () => {},
+            syncRightPanelViews: () => {},
+            syncSearchFilters: () => {},
+        },
+        hoverPreview: { clearCache: () => {}, close: () => {}, invalidateEntity: () => {} },
+        inline: { clearPendingInlineBlur: () => {} },
+        navigation: { loadActiveViewFromBackend: async () => {}, syncWindowShellMeta: () => {} },
+        reactive: { applyVaultSnapshot: () => {}, hideExternalChangeBanner: () => {} },
+        renderer: {
+            disposeActiveDisplayView: () => {},
+            disposeActivePluginHost: () => {},
+            renderActiveWorkspace: () => {},
+        },
+        save: {
+            applyEditorConfig: () => {},
+            clearAutoSaveTimer: () => {},
+            clearRawValidationTimer: () => {},
+            refreshEditorConfig: async () => {},
+            refreshHistoryConfig: async () => {},
+            setNotice: () => {},
+        },
+        undo: {
+            clearAll: () => {
+                clearAllCalls.push(true);
+                undo.clearAll();
+            },
+            clearEntity: (id) => {
+                clearCalls.push(id);
+                undo.clearEntity(id);
+            },
+        },
+    });
+    const eventDisposers = [];
+    registerCoreEventHandlers(eventRuntime, eventControllers, eventDisposers);
+
+    shellListeners.get("core:entity:deleted")?.({ event: { entityId: CORE_DESIGN_ENTITY_ID } });
+    assert.deepEqual(clearCalls, [CORE_DESIGN_ENTITY_ID], "core:entity:deleted must clear deleted entity undo stack");
+    assert.equal(undo.canUndo("win-1"), false);
+
+    undo.recordMutation({ afterFile: fileA1, beforeFile: fileA0, entityId: WELCOME_ENTITY_ID, label: "edit A" });
+    shellListeners.get("core:vault:closing")?.({});
+    assert.equal(clearAllCalls.length >= 1, true, "core:vault:closing must clear all undo stacks");
+
+    resetWorkspaceForVaultClose(eventRuntime, eventControllers);
+    assert.equal(clearAllCalls.length >= 2, true, "resetWorkspaceForVaultClose must clear all undo stacks");
+    for (const dispose of eventDisposers) {
+        dispose();
+    }
+});
+
+test("Wave 3A Task 4 [HIGH PERF]: same-pane window:focused early-return, catalogRevision entity snapshot cache, rAF ResizeObserver/drag coalescing, passive autocomplete scroll, and paint-only CSS transitions", async () => {
+    // 4a. Same-pane window:focused early-returns without closing autocomplete/hoverPreview or marking session dirty.
+    /** @type {Map<string, (payload?: any) => void>} */
+    const shellListeners = new Map();
+    let autocompleteCloseCount = 0;
+    let hoverCloseCount = 0;
+    let sessionDirtyCount = 0;
+    const focusRuntime = /** @type {any} */ ({
+        autocomplete: { close: () => (autocompleteCloseCount += 1) },
+        disposed: false,
+        markSessionStateDirty: () => (sessionDirtyCount += 1),
+        pluginId: "app-docs",
+        shell: {
+            on: (topic, handler) => {
+                shellListeners.set(topic, handler);
+                return () => shellListeners.delete(topic);
+            },
+        },
+        state: { workspace: { focusedPaneId: "win-1" } },
+        windows: new Map([
+            ["win-1", { paneId: "win-1" }],
+            ["win-2", { paneId: "win-2" }],
+        ]),
+    });
+    const focusDisposers = [];
+    registerCoreEventHandlers(
+        focusRuntime,
+        /** @type {any} */ ({
+            hoverPreview: { close: () => (hoverCloseCount += 1) },
+            reactive: { applyVaultSnapshot: () => {} },
+            save: { refreshEditorConfig: async () => {}, refreshHistoryConfig: async () => {} },
+        }),
+        focusDisposers
+    );
+    shellListeners.get("window:focused")?.({ windowId: "win-1" });
+    assert.equal(autocompleteCloseCount, 0, "same-pane refocus must not close autocomplete");
+    assert.equal(hoverCloseCount, 0, "same-pane refocus must not close hover preview");
+    assert.equal(sessionDirtyCount, 0, "same-pane refocus must not mark session state dirty");
+
+    shellListeners.get("window:focused")?.({ windowId: "win-2" });
+    assert.equal(autocompleteCloseCount, 1);
+    assert.equal(hoverCloseCount, 1);
+    assert.equal(sessionDirtyCount, 1);
+    for (const dispose of focusDisposers) {
+        dispose();
+    }
+
+    // 4b. renderDisplayWorkspace reuses cached entities array for unchanged catalogRevision and avoids double-cloning on mount.
+    const documentObject = createMockDocument();
+    const entityLookup = new Map([
+        [WELCOME_ENTITY_ID, { id: WELCOME_ENTITY_ID, relativePath: "docs/Welcome.nom", titlePlain: "Welcome" }],
+    ]);
+    const detail = {
+        file: makeDocFile([
+            makeBlock("text", "b1", [{ arguments: [{ kind: "quoted", value: "Hello" }], name: "body" }]),
+        ]),
+        rawNom: "",
+        relativePath: "docs/Welcome.nom",
+        revision: "rev-1",
+        title: "Welcome",
+    };
+    /** @type {Array<Array<any>>} */
+    const seenEntityArrays = [];
+    const nomViews = /** @type {any} */ ({
+        mountBlockView: async (_container, _directive, nomContext) => {
+            seenEntityArrays.push(nomContext.entities);
+            return { dispose() {}, trimMemory() {}, update() {} };
+        },
+        resolveBlockHandler: () => ({ tagName: "stratomicon-text-block" }),
+        resolveEntityHandler: () => null,
+    });
+    const mountOpts = () => ({
+        blocksContainer: documentObject.createElement("div"),
+        headerMetaContainer: documentObject.createElement("div"),
+        titleContainer: documentObject.createElement("div"),
+    });
+    const view1 = renderDisplayWorkspace(
+        mountOpts(),
+        /** @type {any} */ (detail),
+        structuredClone(detail.file),
+        { catalogRevision: 5, editingTarget: null, highlightedBlockId: null, nomViews, readOnly: true },
+        /** @type {any} */ (entityLookup),
+        /** @type {any} */ ({})
+    );
+    await view1.ready;
+    const view2 = renderDisplayWorkspace(
+        mountOpts(),
+        /** @type {any} */ (detail),
+        structuredClone(detail.file),
+        { catalogRevision: 5, editingTarget: null, highlightedBlockId: null, nomViews, readOnly: true },
+        /** @type {any} */ (entityLookup),
+        /** @type {any} */ ({})
+    );
+    await view2.ready;
+    assert.equal(seenEntityArrays.length, 2);
+    assert.equal(
+        seenEntityArrays[0] === seenEntityArrays[1],
+        true,
+        "entities snapshot must be reused when catalogRevision is unchanged"
+    );
+    view1.dispose();
+    view2.dispose();
+
+    // 4c. bindAutoSizeResizeSync and syncRawWrapResizeObserver coalesce ResizeObserver callbacks via rAF and cancel on dispose.
+    /** @type {Array<{ callback: () => void, id: number }>} */
+    const rafQueue = [];
+    let nextRafId = 1;
+    let cancelRafCount = 0;
+    /** @type {Array<(entries?: any) => void>} */
+    const resizeCallbacks = [];
+    class FakeResizeObserver {
+        constructor(callback) {
+            resizeCallbacks.push(callback);
+        }
+        disconnect() {}
+        observe() {}
+    }
+    const rafGlobal = /** @type {any} */ ({
+        ResizeObserver: FakeResizeObserver,
+        cancelAnimationFrame(id) {
+            const index = rafQueue.findIndex((item) => item.id === id);
+            if (index >= 0) {
+                rafQueue.splice(index, 1);
+                cancelRafCount += 1;
+            }
+        },
+        requestAnimationFrame(callback) {
+            const id = nextRafId;
+            nextRafId += 1;
+            rafQueue.push({ callback, id });
+            return id;
+        },
+    });
+    const workspaceScroll = documentObject.createElement("div");
+    const resizeDisposers = [];
+    bindAutoSizeResizeSync(
+        /** @type {any} */ ({ globalObject: rafGlobal }),
+        /** @type {any} */ ({
+            disposers: resizeDisposers,
+            viewport: { displayBlocks: documentObject.createElement("div"), workspaceScroll },
+        })
+    );
+    assert.equal(resizeCallbacks.length, 1);
+    resizeCallbacks[0]([{ contentRect: { width: 500 } }]);
+    resizeCallbacks[0]([{ contentRect: { width: 510 } }]);
+    assert.equal(rafQueue.length, 1, "bindAutoSizeResizeSync must coalesce bursts into one rAF");
+    resizeDisposers[0]();
+    assert.equal(cancelRafCount, 1, "bindAutoSizeResizeSync dispose must cancel pending rAF");
+
+    const rawTextarea = documentObject.createElement("textarea");
+    rawTextarea.clientWidth = 400;
+    rawTextarea.value = "line 1";
+    const rawPane = /** @type {any} */ ({
+        activeDetail: null,
+        activeInvalidNom: null,
+        activeLayer2Validation: null,
+        activeNomDiagnostic: null,
+        activeRulesetErrors: [],
+        editMode: true,
+        lastSavedRawSource: "line 1",
+        paneId: "win-1",
+        rawLineNumbersCache: { visualRowCounts: null },
+        rawMode: true,
+        rawWrapResizeObserver: null,
+        viewport: {
+            modeRawButton: documentObject.createElement("button"),
+            modeToggleButton: documentObject.createElement("button"),
+            rawErrorBanner: documentObject.createElement("div"),
+            rawErrorHighlight: documentObject.createElement("div"),
+            rawErrorJumpButton: documentObject.createElement("button"),
+            rawErrorMessage: documentObject.createElement("span"),
+            rawLineNumbersList: documentObject.createElement("div"),
+            rawNomEditor: rawTextarea,
+            rawNomShell: documentObject.createElement("div"),
+        },
+    });
+    syncRawEditorVisuals(
+        /** @type {any} */ ({
+            disposed: false,
+            documentObject,
+            getPane: () => rawPane,
+            globalObject: rafGlobal,
+            state: { editorConfig: { autoFormat: false, tabWidth: 4, wordWrap: true } },
+        }),
+        { skipLineNumbers: true },
+        "win-1"
+    );
+    assert.equal(resizeCallbacks.length, 2);
+    resizeCallbacks[1]();
+    resizeCallbacks[1]();
+    assert.equal(rafQueue.length, 1, "syncRawWrapResizeObserver must coalesce bursts into one rAF");
+    rawPane.rawWrapResizeObserver.disconnect();
+    assert.equal(cancelRafCount, 2, "syncRawWrapResizeObserver disconnect must cancel pending rAF");
+
+    // 4d. autocomplete.js binds capture+passive scroll ONLY while open and unbinds on close.
+    /** @type {Array<{ event: string, options: any }>} */
+    const addedDocListeners = [];
+    /** @type {Array<{ event: string, options: any }>} */
+    const removedDocListeners = [];
+    const acDoc = createMockDocument();
+    const origAdd = acDoc.addEventListener.bind(acDoc);
+    const origRemove = acDoc.removeEventListener.bind(acDoc);
+    acDoc.addEventListener = (event, handler, options) => {
+        addedDocListeners.push({ event, options });
+        return origAdd(event, handler, options);
+    };
+    acDoc.removeEventListener = (event, handler, options) => {
+        removedDocListeners.push({ event, options });
+        return origRemove(event, handler, options);
+    };
+    const autocomplete = createLinkAutocomplete({
+        documentObject: acDoc,
+        getContext: () => ({
+            activeBlocks: [],
+            activeEntityId: WELCOME_ENTITY_ID,
+            entities: [{ id: CORE_DESIGN_ENTITY_ID, relativePath: "docs/Core.nom", titlePlain: "Core Design" }],
+        }),
+        globalObject: /** @type {any} */ (createMockGlobalObject()),
+    });
+    assert.equal(
+        addedDocListeners.some((entry) => entry.event === "scroll"),
+        false,
+        "autocomplete must not attach scroll listener while closed"
+    );
+    const acInput = acDoc.createElement("textarea");
+    acDoc.body.appendChild(acInput);
+    autocomplete.registerField(acInput, () => {});
+    acInput.value = "[[Cor";
+    acInput.selectionStart = 5;
+    acInput.selectionEnd = 5;
+    acInput.dispatchEvent({ target: acInput, type: "input" });
+    assert.equal(autocomplete.isOpen(), true);
+    const scrollAdd = addedDocListeners.find((entry) => entry.event === "scroll");
+    assert.equal(scrollAdd !== undefined, true);
+    assert.equal(scrollAdd?.options?.capture, true);
+    assert.equal(scrollAdd?.options?.passive, true);
+    autocomplete.close();
+    assert.equal(
+        removedDocListeners.some((entry) => entry.event === "scroll" && entry.options === true),
+        true,
+        "autocomplete.close() must unbind scroll capture listener"
+    );
+    autocomplete.dispose();
+
+    // 4e. block_drag.js and file_tree_drag.js coalesce pointermove via rAF and flush synchronously on pointerup.
+    const dragDoc = createMockDocument();
+    const dragGlobal = /** @type {any} */ ({
+        ...createMockGlobalObject(),
+        cancelAnimationFrame: rafGlobal.cancelAnimationFrame,
+        requestAnimationFrame: rafGlobal.requestAnimationFrame,
+    });
+    const blocksHost = dragDoc.createElement("div");
+    const card0 = dragDoc.createElement("div");
+    card0.className = "block-card";
+    card0.dataset.blockId = "b0";
+    card0.getBoundingClientRect = () => ({ bottom: 50, height: 50, left: 0, right: 200, top: 0, width: 200 });
+    const card1 = dragDoc.createElement("div");
+    card1.className = "block-card";
+    card1.dataset.blockId = "b1";
+    card1.getBoundingClientRect = () => ({ bottom: 100, height: 50, left: 0, right: 200, top: 50, width: 200 });
+    blocksHost.append(card0, card1);
+    dragDoc.body.appendChild(blocksHost);
+    /** @type {Array<{ from: number, to: number }>} */
+    const blockMoves = [];
+    const blockDrag = createBlockDragController({
+        documentObject: dragDoc,
+        globalObject: dragGlobal,
+    });
+    blockDrag.beginDrag(
+        /** @type {any} */ ({ button: 0, clientX: 20, clientY: 10, pointerId: 1 }),
+        {
+            blockIndex: 0,
+            cardElement: card0,
+            containerElement: blocksHost,
+            onReorder: (from, to) => blockMoves.push({ from, to }),
+        }
+    );
+    dragDoc.dispatchEvent({ clientX: 20, clientY: 40, pointerId: 1, type: "pointermove" });
+    dragDoc.dispatchEvent({ clientX: 20, clientY: 90, pointerId: 1, type: "pointermove" });
+    assert.equal(rafQueue.length, 1, "block_drag must coalesce pointermove updates via rAF");
+    dragDoc.dispatchEvent({ clientX: 20, clientY: 90, pointerId: 1, type: "pointerup" });
+    assert.equal(rafQueue.length, 0, "block_drag pointerup must flush and cancel pending rAF");
+    assert.deepEqual(blockMoves, [{ from: 0, to: 1 }]);
+    blockDrag.dispose();
+
+    const treeContainer = dragDoc.createElement("div");
+    treeContainer.getBoundingClientRect = () => ({ bottom: 200, height: 200, left: 0, right: 200, top: 0, width: 200 });
+    const folderGroup = dragDoc.createElement("div");
+    folderGroup.className = "tree-folder-group";
+    folderGroup.setAttribute("data-folder-group-path", "archive");
+    folderGroup.getBoundingClientRect = () => ({ bottom: 120, height: 40, left: 0, right: 200, top: 80, width: 200 });
+    const folderRow = dragDoc.createElement("div");
+    folderRow.className = "tree-folder-row";
+    folderRow.setAttribute("data-folder-path", "archive");
+    folderRow.getBoundingClientRect = () => ({ bottom: 120, height: 40, left: 0, right: 200, top: 80, width: 200 });
+    folderGroup.appendChild(folderRow);
+    const fileItem = dragDoc.createElement("div");
+    treeContainer.append(folderGroup, fileItem);
+    dragDoc.body.appendChild(treeContainer);
+    /** @type {Array<{ source: string, target: string }>} */
+    const droppedFiles = [];
+    const fileDrag = createFileTreeDragController({
+        documentObject: dragDoc,
+        globalObject: dragGlobal,
+        treeContainer,
+    });
+    fileDrag.beginDrag(
+        /** @type {any} */ ({ button: 0, clientX: 20, clientY: 10, pointerId: 2 }),
+        {
+            displayName: "Welcome",
+            itemElement: fileItem,
+            onDropToFolder: (source, target) => droppedFiles.push({ source, target }),
+            relativePath: "docs/Welcome.nom",
+        }
+    );
+    dragDoc.dispatchEvent({ clientX: 20, clientY: 40, pointerId: 2, type: "pointermove" });
+    dragDoc.dispatchEvent({ clientX: 20, clientY: 100, pointerId: 2, type: "pointermove" });
+    assert.equal(rafQueue.length, 1, "file_tree_drag must coalesce pointermove updates via rAF");
+    dragDoc.dispatchEvent({ clientX: 20, clientY: 100, pointerId: 2, type: "pointerup" });
+    assert.equal(rafQueue.length, 0, "file_tree_drag pointerup must flush and cancel pending rAF");
+    assert.deepEqual(droppedFiles, [{ source: "docs/Welcome.nom", target: "archive" }]);
+    fileDrag.dispose();
+
+    // 4f. app-docs.css replaces layout transitions on chip remove buttons and adds safe containment.
+    const cssSource = fs.readFileSync("plugins/core/app-docs/ui/app-docs.css", "utf8");
+    assert.equal(/\.tag-chip-remove[\s\S]*?transition:\s*[^;]*\bwidth\b/.test(cssSource), false);
+    assert.equal(/\.tag-chip-remove[\s\S]*?transition:\s*[^;]*\bmargin-left\b/.test(cssSource), false);
+    assert.equal(cssSource.includes("contain: layout paint;"), true);
+});
+
+test("Wave 3A Task 7 [UI CONSISTENCY]: app-docs boolean option toggles use STRAT-UI bubble switches while list task items remain checkboxes", async () => {
+    const documentObject = createMockDocument();
+
+    // 7a. editor_settings_view.js fallback (ui = null) renders button[role="switch"].skit-toggle.
+    const settingsDom = buildEditorSettingsDom(documentObject, null);
+    for (const control of [
+        settingsDom.autoFormatCheckbox,
+        settingsDom.autoIndentCheckbox,
+        settingsDom.wordWrapCheckbox,
+        settingsDom.historyEnabledCheckbox,
+    ]) {
+        assert.equal(control.tagName, "BUTTON");
+        assert.equal(control.getAttribute("role"), "switch");
+        assert.equal(control.classList.contains("skit-toggle"), true);
+    }
+    assert.equal(settingsDom.wordWrapCheckbox.checked, false);
+    settingsDom.wordWrapCheckbox.dispatchEvent({ type: "click" });
+    assert.equal(settingsDom.wordWrapCheckbox.checked, true);
+
+    // 7b. prose_block_components.js heading editor renders bubble switches.
+    const headingHost = documentObject.createElement("div");
+    renderHeadingBlockView(
+        headingHost,
+        /** @type {any} */ ({
+            nom: {
+                block: makeBlock("heading", "h1", [
+                    { arguments: [{ kind: "bare", value: "2" }], name: "level" },
+                    { arguments: [{ kind: "quoted", value: "Intro" }], name: "text" },
+                ]),
+                isEditing: true,
+                onInputBlock: () => {},
+                readOnly: false,
+            },
+            ui: STRATOMICON_UI,
+        })
+    );
+    assert.equal(headingHost.querySelectorAll('input[type="checkbox"]').length, 0);
+    assert.equal(headingHost.querySelectorAll('button[role="switch"].skit-toggle').length, 2);
+
+    // 7c. schema_field_controls.js bool arg renders bubble switch.
+    const argsWrap = documentObject.createElement("div");
+    const boolField = { arguments: [{ kind: "bare", value: "false" }], name: "archived" };
+    appendEditableFieldArgs(
+        documentObject,
+        argsWrap,
+        /** @type {any} */ (boolField),
+        /** @type {any} */ ({ fixedArgs: [{ name: "value", primitiveType: "bool" }], name: "archived", restArg: null }),
+        /** @type {any} */ ({ onInputFile: () => {}, ui: STRATOMICON_UI }),
+        { firstControl: null, lastTextControl: null }
+    );
+    const boolSwitch = argsWrap.querySelector('button[role="switch"].skit-toggle');
+    assert.equal(boolSwitch !== null, true);
+    assert.equal(argsWrap.querySelectorAll('input[type="checkbox"]').length, 0);
+    boolSwitch.dispatchEvent({ type: "click" });
+    assert.equal(boolField.arguments[0].value, "true");
+
+    // 7d. entity_components.js template lock control renders bubble switch with .checked compatibility.
+    const tplHost = documentObject.createElement("div");
+    const tplEntity = {
+        blocks: [],
+        directive: "template",
+        fields: [
+            { arguments: [{ kind: "bare", value: "0.1.0" }], name: "template_spec" },
+            { arguments: [{ kind: "bare", value: "document" }], name: "target_entity" },
+        ],
+        id: "tPl0000001",
+        modified: "2027-01-01T00:00:00Z",
+    };
+    renderTemplateEntityView(
+        tplHost,
+        /** @type {any} */ ({
+            nom: {
+                file: { deleted: [], entity: tplEntity, nomVersion: "1.0.0" },
+                onMutateFile: () => true,
+                readOnly: false,
+            },
+            ui: STRATOMICON_UI,
+        })
+    );
+    const lockSwitch = tplHost.querySelector(".template-fixed-all-checkbox");
+    assert.equal(lockSwitch !== null, true);
+    assert.equal(lockSwitch.tagName, "BUTTON");
+    assert.equal(lockSwitch.getAttribute("role"), "switch");
+    assert.equal(lockSwitch.classList.contains("skit-toggle"), true);
+
+    // 7e. template_dialogs.js apply & save dialogs render bubble switches for boolean options.
+    /** @type {Array<HTMLElement>} */
+    const dialogBodies = [];
+    const dialogRuntime = /** @type {any} */ ({
+        disposed: false,
+        documentObject,
+        getPane: () => ({
+            activeDetail: {
+                file: makeDocFile([
+                    makeBlock("text", "b1", [{ arguments: [{ kind: "quoted", value: "Body" }], name: "body" }]),
+                ]),
+                relativePath: "docs/Welcome.nom",
+                revision: "rev-1",
+                title: "Welcome",
+            },
+            externalChangeConflict: null,
+            isApplyingTemplate: false,
+            paneId: "win-1",
+            rawMode: false,
+        }),
+        shell: {
+            showDialog: (opts) => {
+                const body = documentObject.createElement("div");
+                opts.body(body);
+                dialogBodies.push(body);
+                return { close() {} };
+            },
+        },
+        state: {
+            allEntities: [
+                {
+                    directive: "template",
+                    id: "tPl0000001",
+                    relativePath: "templates/Doc.nom",
+                    targetEntity: "document",
+                    titlePlain: "Doc Template",
+                },
+            ],
+            vaultGeneration: 1,
+        },
+        templateDialogHandle: null,
+        transport: {
+            getEntity: async () => ({
+                file: { deleted: [], entity: tplEntity, nomVersion: "1.0.0" },
+                relativePath: "templates/Doc.nom",
+                revision: "rev-tpl",
+                title: "Doc Template",
+            }),
+        },
+        ui: STRATOMICON_UI,
+    });
+    const dialogControllers = /** @type {any} */ ({
+        save: { ensureActiveChangesSaved: async () => true, setNotice: () => {} },
+    });
+    await openApplyTemplateDialog(dialogRuntime, dialogControllers, "win-1", {
+        initialTemplateDetail: /** @type {any} */ ({
+            file: { deleted: [], entity: tplEntity, nomVersion: "1.0.0" },
+            relativePath: "templates/Doc.nom",
+            revision: "rev-tpl",
+            title: "Doc Template",
+        }),
+        initialTemplateId: "tPl0000001",
+    });
+    await openSaveAsTemplateDialog(dialogRuntime, dialogControllers, "win-1");
+    assert.equal(dialogBodies.length, 2);
+    assert.equal(dialogBodies[0].querySelectorAll('input[type="checkbox"]').length, 0);
+    assert.equal(dialogBodies[0].querySelectorAll('button[role="switch"].skit-toggle').length >= 2, true);
+    assert.equal(dialogBodies[1].querySelectorAll('input[type="checkbox"]').length, 0);
+    assert.equal(dialogBodies[1].querySelectorAll('button[role="switch"].skit-toggle').length >= 1, true);
+
+    // 7f. list_block_component.js keeps genuine task checklist items as <input type="checkbox">.
+    const listHost = documentObject.createElement("div");
+    renderListBlockView(
+        listHost,
+        /** @type {any} */ ({
+            nom: {
+                block: makeBlock("list", "l1", [
+                    {
+                        arguments: [
+                            { kind: "bare", value: "0" },
+                            { kind: "bare", value: "unchecked" },
+                            { kind: "quoted", value: "Buy milk" },
+                        ],
+                        name: "item",
+                    },
+                ]),
+                isEditing: false,
+                readOnly: false,
+            },
+            ui: STRATOMICON_UI,
+        })
+    );
+    assert.equal(listHost.querySelectorAll('input[type="checkbox"]').length, 1);
+});
+
+test("Wave 3A Task 8 [TRACE PERF]: logDocsDiagnostic preserves trace level + timing keys and emits redacted trace spans across structured save, pane load, and template apply", async () => {
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const recordedLogs = [];
+    let fakeNowMs = 100;
+    const perfGlobal = /** @type {any} */ ({
+        performance: { now: () => fakeNowMs },
+    });
+    const diagRuntime = /** @type {any} */ ({
+        globalObject: perfGlobal,
+        log: {
+            debug: (event, fields) => recordedLogs.push({ event, fields: fields ?? {}, level: "debug" }),
+            error: (event, fields) => recordedLogs.push({ event, fields: fields ?? {}, level: "error" }),
+            info: (event, fields) => recordedLogs.push({ event, fields: fields ?? {}, level: "info" }),
+            trace: (event, fields) => recordedLogs.push({ event, fields: fields ?? {}, level: "trace" }),
+            warn: (event, fields) => recordedLogs.push({ event, fields: fields ?? {}, level: "warn" }),
+        },
+    });
+
+    const startMs = nowPerformanceMs(diagRuntime);
+    fakeNowMs = 112.34;
+    const elapsed = measureDurationMs(diagRuntime, startMs);
+    assert.equal(elapsed, 12.3);
+
+    logDocsDiagnostic(diagRuntime, "trace", "docs.perf_probe", null, {
+        blockCount: 4,
+        durationMs: elapsed,
+        duration_ms: elapsed,
+        entityCount: 10,
+        rowCount: 3,
+        secretPath: "/vault/private/secret.nom",
+        sizeBytes: 512,
+    });
+    assert.equal(recordedLogs.length, 1);
+    assert.equal(recordedLogs[0].level, "trace", "trace level must not be coerced to warn");
+    assert.equal(recordedLogs[0].fields.duration_ms, 12.3);
+    assert.equal(recordedLogs[0].fields.durationMs, 12.3);
+    assert.equal(recordedLogs[0].fields.blockCount, 4);
+    assert.equal(recordedLogs[0].fields.entityCount, 10);
+    assert.equal(recordedLogs[0].fields.rowCount, 3);
+    assert.equal(recordedLogs[0].fields.sizeBytes, 512);
+    assert.equal(Object.hasOwn(recordedLogs[0].fields, "secretPath"), false, "non-allowlisted keys must be dropped");
+
+    // Verify pane_loader, save_structured, and template_apply_flow emit trace spans.
+    recordedLogs.length = 0;
+    const transport = createFakeTransport({ enableEntityPatches: true, enforceOcc: true });
+    const initialDetail = await transport.getEntity(WELCOME_ENTITY_ID);
+    const flowDocStore = createDocumentStore({ getVaultGeneration: () => 1 });
+    const pane = /** @type {any} */ ({
+        activeDetail: initialDetail,
+        activeInvalidNom: null,
+        activeLayer2Validation: null,
+        activeNomDiagnostic: null,
+        activeRulesetErrors: [],
+        activeVaultFile: null,
+        autoSaveTimerId: null,
+        document: null,
+        documentUnsubscribe: null,
+        draftFile: structuredClone(initialDetail.file),
+        draftTitle: null,
+        drawers: { backlinks: null, outline: null, outgoing: null, search: null },
+        editMode: true,
+        externalChangeConflict: null,
+        highlightedBlockId: null,
+        inlineAutoSaved: false,
+        inlineOriginFile: null,
+        inlineTarget: null,
+        isApplyingTemplate: false,
+        lastSavedRawSource: initialDetail.rawNom,
+        loadSequence: 0,
+        paneId: "win-1",
+        rawMode: false,
+        viewId: "win:win-1",
+        viewport: null,
+    });
+    const flowRuntime = /** @type {any} */ ({
+        autocomplete: { close: () => {} },
+        disposed: false,
+        documentStore: flowDocStore,
+        getPane: () => pane,
+        getVisiblePanes: () => [pane],
+        globalObject: perfGlobal,
+        log: diagRuntime.log,
+        shell: { notify: () => {} },
+        state: {
+            allEntities: [],
+            collapsedFolders: new Set(),
+            entityLookup: new Map(),
+            entityPathLookup: new Map(),
+            entityRevisions: new Map([[WELCOME_ENTITY_ID, initialDetail.revision]]),
+            inFlightSavePromise: null,
+            remoteEntityBlocksCache: new Map(),
+            saveQueueTail: Promise.resolve(),
+            searchCacheEpoch: 0,
+            vaultGeneration: 1,
+            workspace: {
+                focusedPaneId: "win-1",
+                panes: {
+                    "win-1": {
+                        editMode: true,
+                        entityId: WELCOME_ENTITY_ID,
+                        highlightedBlockId: null,
+                        history: [WELCOME_ENTITY_ID],
+                        historyIndex: 0,
+                        rawMode: false,
+                        scrollTop: 0,
+                        vaultFilePath: null,
+                    },
+                },
+            },
+        },
+        transport,
+        windows: new Map([["win-1", pane]]),
+    });
+    /** @type {any} */
+    const flowControllers = {
+        explorer: {
+            rebuildLookupAndSelectors: () => {},
+            refreshHistoryDrawer: async () => {},
+            renderFileTree: () => {},
+            syncRightPanelViews: () => {},
+        },
+        inline: { startInlineEdit: async () => {} },
+        navigation: { setEditMode: async () => {}, syncWindowShellMeta: () => {} },
+        reactive: { hideExternalChangeBanner: () => {} },
+        renderer: {
+            disposeActiveDisplayView: () => {},
+            disposeActivePluginHost: () => {},
+            renderActiveWorkspace: () => {},
+        },
+        save: {
+            clearAutoSaveTimer: () => {},
+            clearRawValidationTimer: () => {},
+            ensureActiveChangesSaved: async () => true,
+            saveStructuredEntity: (nextFile, msg, before, paneId, opts) =>
+                saveStructuredEntity(flowRuntime, flowControllers, nextFile, msg, before, paneId, opts),
+            setNotice: () => {},
+        },
+        undo: { recordMutation: () => {} },
+    };
+
+    await loadActiveViewFromBackend(flowRuntime, flowControllers, "win-1");
+    const editedFile = structuredClone(pane.activeDetail.file);
+    editedFile.entity.blocks.push(
+        makeBlock("text", "b999", [{ arguments: [{ kind: "quoted", value: "Trace check" }], name: "body" }])
+    );
+    await saveStructuredEntity(flowRuntime, flowControllers, editedFile, "Add block.", null, "win-1");
+    const templateDetail = {
+        file: {
+            deleted: [],
+            entity: {
+                blocks: [
+                    makeBlock("text", "tb1", [{ arguments: [{ kind: "quoted", value: "Template text" }], name: "body" }]),
+                ],
+                directive: "template",
+                fields: [
+                    { arguments: [{ kind: "bare", value: "0.1.0" }], name: "template_spec" },
+                    { arguments: [{ kind: "bare", value: "document" }], name: "target_entity" },
+                ],
+                id: "tPlTrace01",
+                modified: "2027-01-01T00:00:00Z",
+            },
+            nomVersion: "1.0.0",
+        },
+        relativePath: "templates/Trace.nom",
+        revision: "rev-tpl",
+        title: "Trace Template",
+    };
+    await executeApplyTemplateToActiveEntity(
+        flowRuntime,
+        flowControllers,
+        pane,
+        /** @type {any} */ (templateDetail),
+        { expandPlaceholders: true, mergeTags: false, mode: "append", moveToDefaultFolder: false }
+    );
+
+    assert.equal(
+        recordedLogs.some((entry) => entry.level === "trace" && entry.event === "docs.pane_load" && typeof entry.fields.duration_ms === "number"),
+        true,
+        "loadActiveViewFromBackend must emit docs.pane_load trace span"
+    );
+    assert.equal(
+        recordedLogs.some((entry) => entry.level === "trace" && entry.event === "docs.save_structured" && typeof entry.fields.duration_ms === "number"),
+        true,
+        "saveStructuredEntity must emit docs.save_structured trace span"
+    );
+    assert.equal(
+        recordedLogs.some((entry) => entry.level === "trace" && entry.event === "docs.template_apply" && typeof entry.fields.duration_ms === "number"),
+        true,
+        "executeApplyTemplateToActiveEntity must emit docs.template_apply trace span"
+    );
+    assert.equal(
+        JSON.stringify(recordedLogs).includes("docs/Welcome.nom"),
+        false,
+        "trace spans must never include vault file paths"
+    );
 });

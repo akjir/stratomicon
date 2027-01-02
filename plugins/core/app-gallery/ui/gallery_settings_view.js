@@ -98,6 +98,8 @@ export function createGallerySettingsController(options) {
         });
 
         const showCardInfoToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Turn off for a compact media-only grid while keeping full metadata in the Details drawer.",
             id: "settings-gallery-show-card-info",
             label: "Show media info on cards",
             onChange: (checked) => {
@@ -107,18 +109,13 @@ export function createGallerySettingsController(options) {
                     "Updated gallery card info display."
                 );
             },
-            signal: scope.signal,
-        });
-        const showCardInfoRow = buildPreferenceRow(documentObject, ui, {
-            control: showCardInfoToggle.button,
-            description:
-                "Turn off for a compact media-only grid while keeping full metadata in the Details drawer.",
-            id: "settings-gallery-show-card-info",
             scopeBucket: "device",
-            title: "Show media info on cards",
+            signal: scope.signal,
         });
 
         const showToolbarToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Display the top bar with media type tabs, import, thumbnail size, sort, refresh, and item count.",
             id: "settings-gallery-show-toolbar",
             label: "Show gallery toolbar",
             onChange: (checked) => {
@@ -128,15 +125,8 @@ export function createGallerySettingsController(options) {
                     "Updated gallery toolbar display."
                 );
             },
-            signal: scope.signal,
-        });
-        const showToolbarRow = buildPreferenceRow(documentObject, ui, {
-            control: showToolbarToggle.button,
-            description:
-                "Display the top bar with media type tabs, import, thumbnail size, sort, refresh, and item count.",
-            id: "settings-gallery-show-toolbar",
             scopeBucket: "device",
-            title: "Show gallery toolbar",
+            signal: scope.signal,
         });
 
         const importFolderInput = buildInputControl(documentObject, ui, {
@@ -173,14 +163,14 @@ export function createGallerySettingsController(options) {
 
         const openFileHandlingButton = buildActionButton(documentObject, ui, {
             action: "open-file-handling-settings",
-            label: "Open File handling",
+            label: "Open Vault & storage",
             onClick: () => options.onOpenFileHandlingSettings?.(),
             signal: scope.signal,
         });
         const tagStorageLinkRow = buildPreferenceRow(documentObject, ui, {
             control: openFileHandlingButton,
             description:
-                "Configure whether edited media tags write .xmp sidecars (recommended) or embedded XMP in File handling.",
+                "Configure whether edited media tags write .xmp sidecars (recommended) or embedded XMP in Vault & storage.",
             scopeBucket: "vault_shared",
             title: "Media tag storage",
         });
@@ -200,7 +190,7 @@ export function createGallerySettingsController(options) {
         });
 
         const displaySection = buildSettingsSection(documentObject, ui, {
-            children: [gridSizeRow, showCardInfoRow, showToolbarRow],
+            children: [gridSizeRow, showCardInfoToggle.root, showToolbarToggle.root],
             description: "Device-local grid density and display preferences.",
             title: "Display",
         });
@@ -433,10 +423,11 @@ function buildSettingsSection(documentObject, ui, config) {
 }
 
 /**
- * Builds a `role="switch"` toggle via `createToggle` or matching fallback.
+ * Builds a `role="switch"` toggle row via `createToggle` (mounted directly via `.root` without
+ * detaching `.button`) with an optional scope badge inside `.skit-toggle-info`.
  * @param {Document} documentObject DOM factory.
  * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
- * @param {{ id: string, label: string, onChange: (checked: boolean) => void, signal?: AbortSignal | null }} config Toggle metadata.
+ * @param {{ description?: string, id: string, label: string, onChange: (checked: boolean) => void, scopeBucket?: "device" | "vault_shared" | null, signal?: AbortSignal | null }} config Toggle metadata.
  * @returns {UiToggleHandle}
  */
 function buildToggleControl(documentObject, ui, config) {
@@ -444,15 +435,38 @@ function buildToggleControl(documentObject, ui, config) {
         const handle = ui.components.createToggle(documentObject, {
             ariaLabel: config.label,
             checked: false,
+            className: "settings-row",
+            description: config.description,
+            label: config.label,
             onChange: (checked) => config.onChange(checked),
             signal: config.signal ?? undefined,
         });
         handle.button.id = config.id;
+        decorateToggleRowWithScopeBadge(documentObject, ui, handle.root, config.scopeBucket ?? null);
         return handle;
     }
     let checked = false;
     const root = documentObject.createElement("div");
-    root.className = "skit-toggle-row";
+    root.className = "skit-toggle-row settings-row";
+    const info = documentObject.createElement("div");
+    info.className = "skit-toggle-info";
+    const labelSpan = documentObject.createElement("span");
+    labelSpan.className = "skit-toggle-label settings-label";
+    labelSpan.textContent = config.label;
+    if (config.scopeBucket) {
+        const labelRow = documentObject.createElement("div");
+        labelRow.className = "settings-label-row";
+        labelRow.append(labelSpan, buildScopeBadge(documentObject, ui, config.scopeBucket));
+        info.appendChild(labelRow);
+    } else {
+        info.appendChild(labelSpan);
+    }
+    if (typeof config.description === "string" && config.description.length > 0) {
+        const desc = documentObject.createElement("span");
+        desc.className = "skit-toggle-description";
+        desc.textContent = config.description;
+        info.appendChild(desc);
+    }
     const button = documentObject.createElement("button");
     button.type = "button";
     button.id = config.id;
@@ -475,7 +489,7 @@ function buildToggleControl(documentObject, ui, config) {
         },
         { signal: config.signal ?? undefined }
     );
-    root.appendChild(button);
+    root.append(info, button);
     return {
         button,
         isChecked: () => checked,
@@ -488,6 +502,31 @@ function buildToggleControl(documentObject, ui, config) {
             button.disabled = Boolean(next);
         },
     };
+}
+
+/**
+ * Wraps a `createToggle` label inside `.settings-label-row` with its scope badge when specified.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {HTMLElement} toggleRoot Mounted `.skit-toggle-row` container.
+ * @param {"device" | "vault_shared" | null} scopeBucket Optional settings storage scope.
+ */
+function decorateToggleRowWithScopeBadge(documentObject, ui, toggleRoot, scopeBucket) {
+    const info = toggleRoot.querySelector?.(".skit-toggle-info");
+    const labelNode = info?.querySelector?.(".skit-toggle-label");
+    if (!info || !labelNode) {
+        return;
+    }
+    labelNode.classList?.add("settings-label");
+    if (scopeBucket === null) {
+        return;
+    }
+    const existingChildren = Array.from(info.childNodes ?? []);
+    const labelRow = documentObject.createElement("div");
+    labelRow.className = "settings-label-row";
+    labelRow.append(labelNode, buildScopeBadge(documentObject, ui, scopeBucket));
+    const trailingChildren = existingChildren.filter((child) => child !== labelNode);
+    info.replaceChildren(labelRow, ...trailingChildren);
 }
 
 /**

@@ -21,7 +21,11 @@ import { findSplitNode } from "../tiling/bsp_tree.js";
 import { createTileDragController } from "../tiling/drag_controller.js";
 import { createFastSwitcher } from "../tiling/fast_switcher.js";
 import { createRibbonBar } from "../tiling/ribbon_bar.js";
-import { bindTileShortcuts, createShortcutsModal } from "../tiling/shortcuts.js";
+import {
+    PARAMETERIZED_SHELL_SHORTCUTS,
+    bindTileShortcuts,
+    createShortcutsModal,
+} from "../tiling/shortcuts.js";
 import { createTilingStage } from "../tiling/stage.js";
 import { createShellToastController } from "../tiling/toasts.js";
 import { createTopBar } from "../tiling/top_bar.js";
@@ -60,6 +64,7 @@ import { createShellHostActions } from "./host_actions.js";
 import {
     bindLifecycleUnloadListeners,
     bindViewportObservers,
+    createFocusOscillationBreaker,
     createShellViewportController,
     fetchOptionalBootstrapConfig,
     subscribeTransportStreams,
@@ -195,6 +200,7 @@ export function createShellHost(options) {
     const toastController = createShellToastController({
         documentObject,
         hostElement: elements.toastHost,
+        onError: (topic, error) => logShellListenerError(state, topic, error),
     });
     shortcutsModal = createShortcutsModal(documentObject, {
         onModalStateChange: syncAppShellInert,
@@ -202,6 +208,7 @@ export function createShellHost(options) {
     const openShortcutsModal = () => shortcutsModal.open();
     const closeShortcutsModal = () => shortcutsModal.close();
     const workspaceStore = createWorkspaceStore();
+    const focusBreaker = createFocusOscillationBreaker(state);
     const bridgeDiagnostics = createPluginBridgeDiagnosticsCollector();
     /**
      * @param {string} message
@@ -388,6 +395,7 @@ export function createShellHost(options) {
         globalObject,
         hoverProbeTimeoutMs: options.hoverProbeTimeoutMs,
         isModalOpen,
+        onError: (topic, error) => logShellListenerError(state, topic, error),
         workspaceHoverSwitchDelayMs: options.workspaceHoverSwitchDelayMs,
         workspaceStore,
     });
@@ -452,11 +460,18 @@ export function createShellHost(options) {
             logShellDiagnostic(state, "trace", "ui", "shell.window.dom_focus", fields, null);
         },
         onFocusWindow: (windowId, focusMeta) => {
-            recordPendingFocusTrace(
-                state,
-                focusMeta?.trigger ?? "stage",
-                focusMeta?.target ?? null
-            );
+            const trigger = focusMeta?.trigger ?? "stage";
+            const currentWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+            if (
+                !focusBreaker.shouldAllowFocusSwitch({
+                    currentWindowId,
+                    targetWindowId: windowId,
+                    trigger,
+                })
+            ) {
+                return;
+            }
+            recordPendingFocusTrace(state, trigger, focusMeta?.target ?? null);
             workspaceStore.focusWindow(windowId, { switchWorkspace: false });
         },
         onKeyboardResizeSplit: actions.handleKeyboardResizeSplit,
@@ -594,16 +609,87 @@ export function createShellHost(options) {
         state,
     });
 
-    settingsController = createShellSettingsController({
+    const buildActionsCatalog = () =>
+        buildUnifiedActionsCatalog({
+            clipboardController,
+            commandRegistry,
+            state,
+            syncPresetCommands: actions.syncPresetCommands,
+        });
+
+    const executeCatalogAction = (actionId) => {
+        if (state.disposed || typeof actionId !== "string" || actionId.length === 0) {
+            return false;
+        }
+        commandRegistry.syncPresetCommands?.();
+        if (actionId.startsWith("ribbon:")) {
+            const allRibbon = [...state.ribbonActions, ...state.ribbonBottomActions];
+            const matched = allRibbon.find(
+                (entry) => `ribbon:${entry.pluginId}:${entry.id}` === actionId
+            );
+            if (!matched || typeof matched.onClick !== "function") {
+                return false;
+            }
+            try {
+                matched.onClick();
+                return true;
+            } catch (error) {
+                logShellListenerError(
+                    state,
+                    `ribbon.action:${matched.pluginId}:${matched.id}`,
+                    error
+                );
+                return false;
+            }
+        }
+        return commandRegistry.executeCommand(actionId);
+    };
+
+    const subscribeActionsCatalog = (listener) => {
+        if (typeof listener !== "function") {
+            return () => {};
+        }
+        const notifyCatalogChange = () => {
+            if (state.disposed) {
+                return;
+            }
+            try {
+                listener();
+            } catch (error) {
+                logShellListenerError(state, "actions:catalog-subscriber", error);
+            }
+        };
+        const unsubscribers = [
+            commandRegistry.subscribe(notifyCatalogChange),
+            on("plugins:changed", notifyCatalogChange),
+            on("ribbon-actions:changed", notifyCatalogChange),
+            on("clipboard:actions-changed", notifyCatalogChange),
+        ];
+        let disposed = false;
+        return () => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            for (const unsubscribe of unsubscribers) {
+                unsubscribe();
+            }
+        };
+    };
+
+    const settingsControllerOptions = {
         addListener,
         documentObject,
         elements,
+        getActionsCatalog: buildActionsCatalog,
         getAvailableActions: () => commandRegistry.listAllActions(),
         getCustomContextMenus: () => state.customContextMenus,
         getVaultEpoch: () => state.activeVaultEpoch,
         isOverlayModalOpen: () => overlayController.isModalOpen(),
         onConfirmAction: (spec) => overlayController.showConfirm(spec),
         onContextMenuModeChange: (nextMode) => actions.setContextMenuMode(nextMode, { persist: true }),
+        onCopyText: (text) => copyText(text),
+        onExecuteAction: (actionId) => executeCatalogAction(actionId),
         onFileHandlersChanged: (handlers) => emit("file-handlers:changed", { handlers }),
         onLinkHandlersChanged: (handlers) => {
             state.linkHandlers = Array.isArray(handlers) ? handlers : [];
@@ -674,7 +760,9 @@ export function createShellHost(options) {
             actions.setWindowHeaderMode(nextMode, { persist: true }),
         onWindowHoverFocusChange: (nextEnabled) =>
             actions.setWindowHoverFocus(nextEnabled, { persist: true }),
-    });
+        subscribeActionsCatalog,
+    };
+    settingsController = createShellSettingsController(settingsControllerOptions);
 
     sessionStateController = createShellSessionStateController({
         debounceMs: options.sessionStateDebounceMs,
@@ -689,6 +777,7 @@ export function createShellHost(options) {
     const unsubscribeStore = subscribeWorkspaceStore({
         documentObject,
         emit,
+        focusBreaker,
         getDataTransfer: () => dataTransferController,
         getDragController: () => dragController,
         getExternalFileDrop: () => externalFileDrop,
@@ -700,6 +789,7 @@ export function createShellHost(options) {
         overlayController,
         pruneClosedWindowActiveEntities: actions.pruneClosedWindowActiveEntities,
         pruneClosingWindowIds: actions.pruneClosingWindowIds,
+        reconcileFocusOnly: viewport.reconcileFocusOnly,
         reconcileShellView: viewport.reconcileShellView,
         state,
         syncActiveEntityForFocusedWindow: actions.syncActiveEntityForFocusedWindow,
@@ -863,6 +953,7 @@ export function createShellHost(options) {
         sessionStateController,
         state,
         unfocusedMemoryTrimDelayMs: options.unfocusedMemoryTrimDelayMs,
+        workspaceStore,
     });
 
     bindShellChromeListeners({
@@ -967,7 +1058,30 @@ async function bootstrapShellHost(hostDeps, transport) {
         return;
     }
 
+    const bootstrapStartMs =
+        typeof globalThis.performance?.now === "function"
+            ? globalThis.performance.now()
+            : Date.now();
     state.transport = transport;
+    transport.setPerfTraceObserver?.({
+        isEnabled: () => shouldEmitShellDiagnostic(state, "trace"),
+        onSlowRequest: (detail) => {
+            logShellDiagnostic(
+                state,
+                "trace",
+                "transport",
+                "transport.perf.slow_request",
+                {
+                    duration_ms: detail.durationMs,
+                    method: detail.method,
+                    ok: detail.ok,
+                    target: detail.target,
+                    transport: detail.transport,
+                },
+                null
+            );
+        },
+    });
     settingsController.setTransport(transport);
     vaultController.setTransport(transport);
 
@@ -1131,6 +1245,26 @@ async function bootstrapShellHost(hostDeps, transport) {
     }
     hostDeps.hideStartupErrorScreen?.();
     subscribeTransportStreams(hostDeps, transport);
+    if (shouldEmitShellDiagnostic(state, "trace")) {
+        const nowMs =
+            typeof globalThis.performance?.now === "function"
+                ? globalThis.performance.now()
+                : Date.now();
+        const durationMs = Math.max(0, Math.round((nowMs - bootstrapStartMs) * 100) / 100);
+        logShellDiagnostic(
+            state,
+            "trace",
+            "ui",
+            "shell.perf.bootstrap",
+            {
+                duration_ms: durationMs,
+                opened_vault: openedVault !== null,
+                plugin_count: Array.isArray(plugins) ? plugins.length : 0,
+                transport: transport.kind,
+            },
+            null
+        );
+    }
     void Promise.resolve()
         .then(() => {
             if (!state.disposed) {
@@ -1213,10 +1347,179 @@ function disposeShellHost(hostDeps) {
     if (hostDeps.elements.appShell) {
         hostDeps.elements.appShell.inert = false;
     }
+    state.transport?.setPerfTraceObserver?.(null);
     state.transport = null;
     state.eventListeners.clear();
     for (const disposeListener of disposers) {
         disposeListener();
     }
     disposers.length = 0;
+}
+
+/**
+ * Merges registered commands/context actions, ribbon actions, clipboard `Paste as` actions, and
+ * parameterized shell shortcuts into one sorted read-only catalog for Settings -> Actions.
+ * @param {{ clipboardController: ShellClipboardController, commandRegistry: ShellActionRegistry, state: ShellHostState, syncPresetCommands?: () => void }} deps Catalog dependencies.
+ * @returns {ReadonlyArray<Readonly<ShellActionCatalogEntry>>}
+ */
+function buildUnifiedActionsCatalog(deps) {
+    const { clipboardController, commandRegistry, state, syncPresetCommands } = deps;
+    if (typeof commandRegistry.syncPresetCommands === "function") {
+        commandRegistry.syncPresetCommands();
+    } else if (typeof syncPresetCommands === "function") {
+        syncPresetCommands();
+    }
+
+    /** @type {Array<Readonly<ShellActionCatalogEntry>>} */
+    const entries = [];
+    for (const action of commandRegistry.listAllActions()) {
+        entries.push(
+            Object.freeze({
+                canExecuteGlobally: Boolean(action.canExecuteGlobally),
+                category: action.category,
+                contexts: action.contexts,
+                danger: action.danger,
+                description: action.description,
+                hasDynamicCondition: Boolean(action.hasDynamicCondition),
+                icon: action.icon,
+                id: action.id,
+                keywords: action.keywords,
+                menuGroup: action.menuGroup,
+                menuOrder: action.menuOrder,
+                origin: action.origin ?? "external",
+                placements: action.placements ?? Object.freeze([]),
+                pluginId: action.pluginId,
+                routing: action.routing ?? null,
+                shortLabel: action.shortLabel,
+                shortcut: action.shortcut,
+                shortcuts: action.shortcuts ?? Object.freeze(action.shortcut ? [action.shortcut] : []),
+                sourceKind: action.sourceKind ?? "command",
+                title: action.title,
+                windowTypeId: action.windowTypeId ?? null,
+            })
+        );
+    }
+
+    const allRibbonActions = [...(state.ribbonActions ?? []), ...(state.ribbonBottomActions ?? [])];
+    for (const ribbonEntry of allRibbonActions) {
+        const pluginId = typeof ribbonEntry?.pluginId === "string" ? ribbonEntry.pluginId : null;
+        const descriptor = pluginId ? state.pluginDescriptors?.get(pluginId) : null;
+        /** @type {"shell" | "core" | "external"} */
+        const origin = descriptor?.origin === "core" ? "core" : "external";
+        const placement = ribbonEntry.placement === "bottom" ? "ribbon_bottom" : "ribbon";
+        const title = String(ribbonEntry.title ?? ribbonEntry.id ?? "");
+        const tooltip = String(ribbonEntry.tooltip ?? "");
+        entries.push(
+            Object.freeze({
+                canExecuteGlobally: typeof ribbonEntry.onClick === "function",
+                category: "Ribbon",
+                contexts: Object.freeze(["global"]),
+                danger: false,
+                description: tooltip && tooltip !== title ? tooltip : "",
+                hasDynamicCondition: false,
+                icon: String(ribbonEntry.icon ?? "plug"),
+                id: `ribbon:${pluginId ?? ""}:${ribbonEntry.id}`,
+                keywords: Object.freeze(
+                    pluginId ? ["ribbon", pluginId, String(ribbonEntry.id ?? "")] : ["ribbon"]
+                ),
+                menuGroup: "",
+                menuOrder: Number.isFinite(ribbonEntry.order) ? ribbonEntry.order : 100,
+                origin,
+                placements: Object.freeze([placement]),
+                pluginId,
+                routing: null,
+                shortLabel: title.slice(0, 32),
+                shortcut: "",
+                shortcuts: Object.freeze([]),
+                sourceKind: "ribbon_action",
+                title,
+                windowTypeId: null,
+            })
+        );
+    }
+
+    const registeredClipboardActions =
+        typeof clipboardController?.listRegisteredActions === "function"
+            ? clipboardController.listRegisteredActions()
+            : [];
+    for (const clipAction of registeredClipboardActions) {
+        const accepts = Array.isArray(clipAction.accepts) ? clipAction.accepts : Object.freeze([]);
+        const surfaces = Array.isArray(clipAction.surfaces)
+            ? clipAction.surfaces
+            : Object.freeze(["global"]);
+        const label = String(clipAction.label ?? clipAction.id ?? "");
+        entries.push(
+            Object.freeze({
+                canExecuteGlobally: false,
+                category: "Clipboard",
+                contexts: surfaces,
+                danger: false,
+                description:
+                    accepts.length > 0
+                        ? `Paste as (${accepts.join(", ")})`
+                        : "Clipboard paste action.",
+                hasDynamicCondition: true,
+                icon: String(clipAction.icon || "paste"),
+                id: `clipboard:${clipAction.actionId}`,
+                keywords: Object.freeze(["clipboard", "paste", ...accepts.slice(0, 6)]),
+                menuGroup: "clipboard",
+                menuOrder: Number.isFinite(clipAction.priority) ? clipAction.priority : 100,
+                origin: clipAction.isCore ? "core" : "external",
+                placements: Object.freeze(["clipboard_paste_as"]),
+                pluginId: clipAction.pluginId ?? null,
+                routing: null,
+                shortLabel: label.slice(0, 32),
+                shortcut: "",
+                shortcuts: Object.freeze([]),
+                sourceKind: "clipboard_action",
+                title: label,
+                windowTypeId: null,
+            })
+        );
+    }
+
+    for (const shortcutSpec of PARAMETERIZED_SHELL_SHORTCUTS) {
+        entries.push(
+            Object.freeze({
+                canExecuteGlobally: false,
+                category: shortcutSpec.category,
+                contexts: Object.freeze(["global"]),
+                danger: false,
+                description: shortcutSpec.description,
+                hasDynamicCondition: false,
+                icon: shortcutSpec.icon,
+                id: shortcutSpec.id,
+                keywords: shortcutSpec.keywords,
+                menuGroup: "",
+                menuOrder: 100,
+                origin: "shell",
+                placements: Object.freeze(["shortcut"]),
+                pluginId: null,
+                routing: null,
+                shortLabel: shortcutSpec.shortLabel,
+                shortcut: shortcutSpec.shortcut,
+                shortcuts: shortcutSpec.shortcuts,
+                sourceKind: "shortcut",
+                title: shortcutSpec.title,
+                windowTypeId: null,
+            })
+        );
+    }
+
+    entries.sort((left, right) => {
+        const categoryOrder = left.category.localeCompare(right.category, undefined, {
+            sensitivity: "base",
+        });
+        if (categoryOrder !== 0) {
+            return categoryOrder;
+        }
+        const titleOrder = left.title.localeCompare(right.title, undefined, {
+            sensitivity: "base",
+        });
+        if (titleOrder !== 0) {
+            return titleOrder;
+        }
+        return left.id.localeCompare(right.id);
+    });
+    return Object.freeze(entries);
 }

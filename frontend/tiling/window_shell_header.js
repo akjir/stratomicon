@@ -182,7 +182,6 @@ export function createWindowHeader(options) {
             if (event.button !== 0) {
                 return;
             }
-            callbacks.onFocus();
             callbacks.onStartWindowDrag(event);
         },
         { signal }

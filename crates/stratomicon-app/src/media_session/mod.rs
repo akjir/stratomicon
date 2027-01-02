@@ -17,6 +17,7 @@ mod state;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
+use stratomicon_protocol::CoreBridge;
 use tauri::AppHandle;
 
 use crate::dto::OsMediaSessionUpdateDto;
@@ -60,14 +61,24 @@ impl OsMediaSessionService {
 
     /// Sanitizes `dto` and synchronizes it with the active native OS media session provider.
     #[cfg(target_os = "linux")]
-    pub(crate) fn update(&self, app_handle: AppHandle, dto: &OsMediaSessionUpdateDto) {
+    pub(crate) fn update(
+        &self,
+        app_handle: AppHandle,
+        bridge: &CoreBridge,
+        dto: &OsMediaSessionUpdateDto,
+    ) {
         let sanitized = sanitize_media_session_update(dto, Instant::now());
-        self.linux_mpris.update(app_handle, sanitized);
+        self.linux_mpris.update(app_handle, bridge, sanitized);
     }
 
     /// No-op on non-Linux targets where the frontend synchronizes `navigator.mediaSession` directly.
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn update(&self, app_handle: AppHandle, dto: &OsMediaSessionUpdateDto) {
-        let _ = (self, app_handle, dto);
+    pub(crate) fn update(
+        &self,
+        app_handle: AppHandle,
+        bridge: &CoreBridge,
+        dto: &OsMediaSessionUpdateDto,
+    ) {
+        let _ = (self, app_handle, bridge, dto);
     }
 }

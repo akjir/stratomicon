@@ -33,6 +33,7 @@ import {
     isPluginEffectiveActive,
     resolvePluginTrustProfile,
 } from "./plugins_trust.js";
+import { enhanceSwitchElement } from "./switch_helpers.js";
 
 const UNSAFE_DOM_ID_CHARS_PATTERN = /[^a-zA-Z0-9_-]+/g;
 
@@ -271,7 +272,7 @@ function buildExternalWasmActionRow(documentObject, plugin, cardOptions) {
 }
 
 /**
- * Builds hash-pinned host-permission approval controls reading live checkbox states so
+ * Builds hash-pinned host-permission approval controls reading live switch states so
  * rapid sequential toggles never overwrite earlier selections.
  * @param {Document} documentObject DOM document factory.
  * @param {string} pluginId Plugin identifier.
@@ -289,35 +290,49 @@ function buildHostPermissionsSection(
 ) {
     const approvedSet = new Set(approvedHostPermissions);
     const allApproved = declaredHostPermissions.every((permission) => approvedSet.has(permission));
-    /** @type {Map<string, HTMLInputElement>} */
-    const checkboxByPermission = new Map();
+    /** @type {Map<string, UiToggleHandle>} */
+    const toggleByPermission = new Map();
 
     const wrapper = documentObject.createElement("div");
     wrapper.className = "plugin-host-permissions-box";
     wrapper.setAttribute("data-no-expand", "true");
 
+    const commitPermissionToggle = (permission, nextChecked) => {
+        syncReadWriteCoupling(toggleByPermission, permission, nextChecked);
+        onSetHostPermissions(pluginId, collectCheckedPermissions(toggleByPermission));
+    };
+
     const toggleList = documentObject.createElement("div");
     toggleList.className = "plugin-host-permissions-list";
     for (const permission of declaredHostPermissions) {
-        const label = documentObject.createElement("label");
-        label.className = "plugin-host-permission-toggle";
-        const checkbox = documentObject.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.checked = approvedSet.has(permission);
-        checkbox.setAttribute("data-action", "toggle-host-permission");
-        checkbox.setAttribute("data-plugin-id", pluginId);
-        checkbox.setAttribute("data-permission", permission);
-        checkboxByPermission.set(permission, checkbox);
-        checkbox.addEventListener("change", (event) => {
-            event.stopPropagation?.();
-            syncReadWriteCoupling(checkboxByPermission, permission, checkbox.checked);
-            onSetHostPermissions(pluginId, collectCheckedPermissions(checkboxByPermission));
+        const labelText = HOST_PERMISSION_LABELS.get(permission) ?? permission;
+        const toggle = createToggle(documentObject, {
+            ariaLabel: labelText,
+            checked: approvedSet.has(permission),
+            className: "plugin-host-permission-toggle",
+            label: labelText,
+            onChange(nextChecked, event) {
+                event?.stopPropagation?.();
+                commitPermissionToggle(permission, Boolean(nextChecked));
+            },
         });
-        label.append(
-            checkbox,
-            createStyledSpan(documentObject, "", HOST_PERMISSION_LABELS.get(permission) ?? permission)
+        const switchButton = /** @type {HTMLButtonElement & { checked?: boolean }} */ (
+            toggle.button
         );
-        toggleList.appendChild(label);
+        switchButton.setAttribute("data-action", "toggle-host-permission");
+        switchButton.setAttribute("data-plugin-id", pluginId);
+        switchButton.setAttribute("data-permission", permission);
+        enhanceSwitchElement(switchButton, {
+            onSetChecked(nextChecked) {
+                toggle.setChecked(nextChecked);
+            },
+        });
+        switchButton.addEventListener("change", (event) => {
+            event.stopPropagation?.();
+            commitPermissionToggle(permission, Boolean(switchButton.checked));
+        });
+        toggleByPermission.set(permission, toggle);
+        toggleList.appendChild(toggle.root);
     }
 
     const actionRow = documentObject.createElement("div");
@@ -332,8 +347,8 @@ function buildHostPermissionsSection(
         onClick: (event) => {
             event.stopPropagation?.();
             const grantAll = !allApproved;
-            for (const checkbox of checkboxByPermission.values()) {
-                checkbox.checked = grantAll;
+            for (const toggle of toggleByPermission.values()) {
+                toggle.setChecked(grantAll);
             }
             onSetHostPermissions(pluginId, grantAll ? [...declaredHostPermissions] : []);
         },
@@ -634,10 +649,10 @@ function canManagePluginHostPermissions(plugin, declaredHostPermissions, cardOpt
     );
 }
 
-function collectCheckedPermissions(checkboxByPermission) {
+function collectCheckedPermissions(toggleByPermission) {
     const selected = [];
-    for (const [permission, checkbox] of checkboxByPermission) {
-        if (checkbox.checked) {
+    for (const [permission, toggle] of toggleByPermission) {
+        if (toggle.isChecked()) {
             selected.push(permission);
         }
     }
@@ -724,31 +739,19 @@ function resolvePluginSwitchState(plugin, allowExternalPlugins, pluginNamesById 
 
 /**
  * Enforces `system_fs:write` -> `system_fs:read` and `system_devices:manage` -> `system_devices:read`
- * coupling directly on live permission checkboxes.
- * @param {Map<string, HTMLInputElement>} checkboxByPermission Live checkbox map.
+ * coupling directly on live permission toggle switches.
+ * @param {Map<string, UiToggleHandle>} toggleByPermission Live permission toggle map.
  * @param {string} permission Changed permission key.
  * @param {boolean} checked Next checked state of `permission`.
  */
-function syncReadWriteCoupling(checkboxByPermission, permission, checked) {
+function syncReadWriteCoupling(toggleByPermission, permission, checked) {
     if (permission === "system_fs:write" && checked) {
-        const readCheckbox = checkboxByPermission.get("system_fs:read");
-        if (readCheckbox) {
-            readCheckbox.checked = true;
-        }
+        toggleByPermission.get("system_fs:read")?.setChecked(true);
     } else if (permission === "system_fs:read" && !checked) {
-        const writeCheckbox = checkboxByPermission.get("system_fs:write");
-        if (writeCheckbox) {
-            writeCheckbox.checked = false;
-        }
+        toggleByPermission.get("system_fs:write")?.setChecked(false);
     } else if (permission === "system_devices:manage" && checked) {
-        const readDevicesCheckbox = checkboxByPermission.get("system_devices:read");
-        if (readDevicesCheckbox) {
-            readDevicesCheckbox.checked = true;
-        }
+        toggleByPermission.get("system_devices:read")?.setChecked(true);
     } else if (permission === "system_devices:read" && !checked) {
-        const manageDevicesCheckbox = checkboxByPermission.get("system_devices:manage");
-        if (manageDevicesCheckbox) {
-            manageDevicesCheckbox.checked = false;
-        }
+        toggleByPermission.get("system_devices:manage")?.setChecked(false);
     }
 }

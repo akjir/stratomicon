@@ -461,27 +461,43 @@ export function renderBinaryUnsupportedView(container, openedFile, callbacks) {
         extension.length > 0 &&
         typeof onToggleAlwaysOpenExternally === "function"
     ) {
-        const alwaysLabel = documentObject.createElement("label");
-        alwaysLabel.className = "file-fallback-checkbox";
-
-        const alwaysCheckbox = documentObject.createElement("input");
-        alwaysCheckbox.type = "checkbox";
-        alwaysCheckbox.checked = Boolean(openedFile.alwaysOpenExternally);
-        alwaysCheckbox.setAttribute("data-action", "always-open-externally");
-        alwaysCheckbox.setAttribute("data-extension", extension);
-        alwaysCheckbox.addEventListener("change", () => {
+        const toggleHandle = STRATOMICON_UI.components.createToggle(documentObject, {
+            ariaLabel: "Always open externally",
+            checked: Boolean(openedFile.alwaysOpenExternally),
+            className: "file-fallback-checkbox",
+            label: "Always open externally",
+            onChange(nextEnabled) {
+                onToggleAlwaysOpenExternally(
+                    extension,
+                    Boolean(nextEnabled),
+                    /** @type {any} */ (toggleHandle.button)
+                );
+            },
+        });
+        const toggleButton = toggleHandle.button;
+        toggleButton.setAttribute("data-action", "always-open-externally");
+        toggleButton.setAttribute("data-extension", extension);
+        Object.defineProperty(toggleButton, "checked", {
+            configurable: true,
+            get: () => toggleHandle.isChecked(),
+            set: (nextValue) => {
+                toggleHandle.setChecked(Boolean(nextValue));
+            },
+        });
+        toggleButton.addEventListener("change", () => {
             onToggleAlwaysOpenExternally(
                 extension,
-                Boolean(alwaysCheckbox.checked),
-                alwaysCheckbox
+                toggleHandle.isChecked(),
+                /** @type {any} */ (toggleButton)
             );
         });
-        alwaysLabel.appendChild(alwaysCheckbox);
-
-        const alwaysText = documentObject.createElement("span");
-        alwaysText.textContent = "Always open externally";
-        alwaysLabel.appendChild(alwaysText);
-        actions.appendChild(alwaysLabel);
+        const labelInfo = toggleHandle.root.querySelector?.(".skit-toggle-info") ?? null;
+        if (labelInfo !== null && typeof labelInfo.addEventListener === "function") {
+            labelInfo.addEventListener("click", () => {
+                toggleButton.click();
+            });
+        }
+        actions.appendChild(toggleHandle.root);
     }
 
     card.appendChild(actions);

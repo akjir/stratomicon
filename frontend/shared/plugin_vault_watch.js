@@ -31,6 +31,7 @@ const MAX_PENDING_PATHS = 512;
  *   isDisposed?: (() => boolean) | null,
  *   lifecycleSignal?: AbortSignal | null,
  *   maybeCallback?: unknown,
+ *   onError?: ((topic: string, error: unknown) => void) | null,
  *   onShellEvent: ((topic: string, handler: (envelope?: any) => void) => () => void) | null,
  *   optionsOrCallback: unknown,
  *   registerCleanup?: ((fn: () => void) => void) | null,
@@ -44,11 +45,22 @@ export function createPluginVaultWatcher(deps) {
         isDisposed: externalIsDisposed = null,
         lifecycleSignal = null,
         maybeCallback,
+        onError = null,
         onShellEvent,
         optionsOrCallback,
         registerCleanup = null,
         unregisterCleanup = null,
     } = deps;
+    const reportError = (topic, error) => {
+        if (typeof onError !== "function") {
+            return;
+        }
+        try {
+            onError(topic, error);
+        } catch {
+            // Isolate diagnostic reporter failures from vault watcher stability.
+        }
+    };
 
     /** @type {PluginVaultWatchOptions} */
     let watchOptions = {};
@@ -129,8 +141,8 @@ export function createPluginVaultWatcher(deps) {
         });
         try {
             listener(batch);
-        } catch {
-            // Isolate watcher callback errors from sibling shell event subscribers.
+        } catch (error) {
+            reportError("vault_watch.callback_failed", error);
         }
     };
 
@@ -302,8 +314,8 @@ export function createPluginVaultWatcher(deps) {
         for (const unsub of [...unsubscribers]) {
             try {
                 unsub();
-            } catch {
-                // Isolate unsubscribe errors during vault watch cleanup.
+            } catch (error) {
+                reportError("vault_watch.unsubscribe_failed", error);
             }
         }
         unsubscribers.length = 0;

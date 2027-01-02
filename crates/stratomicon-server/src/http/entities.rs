@@ -20,9 +20,7 @@ use crate::error::ServerError;
 use crate::security;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{
-    self, BoundedJson, BoundedOptionalJson, EmptyJsonObject, RelativePathBody,
-};
+use super::middleware::{BoundedJson, BoundedOptionalJson, EmptyJsonObject, RelativePathBody};
 
 /// Request wrapper for `POST /api/entities/create`.
 #[derive(Deserialize)]
@@ -279,7 +277,6 @@ async fn handle_create_entity(
     BoundedJson(payload): BoundedJson<CreateEntityBody>,
 ) -> Result<Response, ServerError> {
     let detail = run_blocking(move || Ok(state.core().create_entity(payload.request)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/entities/create.");
     Ok(Json(detail).into_response())
 }
 
@@ -290,7 +287,6 @@ async fn handle_create_folder(
 ) -> Result<Response, ServerError> {
     let folders =
         run_blocking(move || Ok(state.core().create_folder(&payload.relative_path)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/folders/create.");
     Ok(Json(folders).into_response())
 }
 
@@ -305,7 +301,6 @@ async fn handle_delete_entity(
             .delete_entity(&payload.entity_id, payload.expected_revision.as_deref())?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/entities/delete.");
     Ok(Json(index_stats).into_response())
 }
 
@@ -320,7 +315,6 @@ async fn handle_delete_folder(
             .delete_folder(&payload.relative_path, payload.recursive)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/folders/delete.");
     Ok(Json(deleted).into_response())
 }
 
@@ -329,7 +323,6 @@ async fn handle_get_active_schema(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let schema = run_blocking(move || Ok(state.core().get_active_schema()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/schema.");
     Ok(Json(schema).into_response())
 }
 
@@ -344,7 +337,6 @@ async fn handle_get_entity(
         .ok_or(ServerError::InvalidPathSegment)?;
     let entity_id = security::percent_decode_single_segment(raw_entity_id)?;
     let detail = run_blocking(move || Ok(state.core().get_entity(&entity_id)?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/entities/{entity_id}.");
     Ok(Json(detail).into_response())
 }
 
@@ -353,7 +345,6 @@ async fn handle_get_index_health(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let health = run_blocking(move || Ok(state.core().get_index_health()?)).await?;
-    middleware::log_debug("index", "Handled GET /api/index/health.");
     Ok(Json(health).into_response())
 }
 
@@ -363,7 +354,6 @@ async fn handle_get_link_graph(
     BoundedOptionalJson(GetLinkGraphBody(request)): BoundedOptionalJson<GetLinkGraphBody>,
 ) -> Result<Response, ServerError> {
     let graph = run_blocking(move || Ok(state.core().get_link_graph(request)?)).await?;
-    middleware::log_debug("index", "Handled POST /api/entities/graph.");
     Ok(Json(graph).into_response())
 }
 
@@ -374,7 +364,6 @@ async fn handle_list_entities(
 ) -> Result<Response, ServerError> {
     let filter = payload.filter.unwrap_or_default();
     let entities = run_blocking(move || Ok(state.core().list_entities(filter)?)).await?;
-    middleware::log_debug("index", "Handled POST /api/entities/list.");
     Ok(Json(entities).into_response())
 }
 
@@ -385,14 +374,12 @@ async fn handle_list_entities_page(
 ) -> Result<Response, ServerError> {
     let filter = payload.filter.unwrap_or_default();
     let page = run_blocking(move || Ok(state.core().list_entities_page(filter)?)).await?;
-    middleware::log_debug("index", "Handled POST /api/entities/page.");
     Ok(Json(page).into_response())
 }
 
 /// Handles `GET /api/folders`.
 async fn handle_list_folders(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let folders = run_blocking(move || Ok(state.core().list_folders()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/folders.");
     Ok(Json(folders).into_response())
 }
 
@@ -409,7 +396,6 @@ async fn handle_move_entity(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/entities/move.");
     Ok(Json(detail).into_response())
 }
 
@@ -424,7 +410,6 @@ async fn handle_copy_folder(
             .copy_folder(&payload.source_relative_path, &payload.target_relative_path)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/folders/copy.");
     Ok(Json(copied).into_response())
 }
 
@@ -439,7 +424,6 @@ async fn handle_move_folder(
             .move_folder(&payload.old_relative_path, &payload.new_relative_path)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/folders/move.");
     Ok(Json(moved).into_response())
 }
 
@@ -456,7 +440,6 @@ async fn handle_plugin_copy_folder(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/folders/copy.");
     Ok(Json(copied).into_response())
 }
 
@@ -473,7 +456,6 @@ async fn handle_plugin_delete_folder(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/folders/delete.");
     Ok(Json(deleted).into_response())
 }
 
@@ -490,7 +472,6 @@ async fn handle_plugin_move_folder(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/folders/move.");
     Ok(Json(moved).into_response())
 }
 
@@ -507,7 +488,6 @@ async fn handle_plugin_rename_folder(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/folders/rename.");
     Ok(Json(renamed).into_response())
 }
 
@@ -517,7 +497,6 @@ async fn handle_query_vault(
     BoundedOptionalJson(QueryVaultBody(query)): BoundedOptionalJson<QueryVaultBody>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().query_vault(query)?)).await?;
-    middleware::log_debug("index", "Handled POST /api/query.");
     Ok(Json(result).into_response())
 }
 
@@ -527,7 +506,6 @@ async fn handle_rebuild_index(
     BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let index_stats = run_blocking(move || Ok(state.core().rebuild_index()?)).await?;
-    middleware::log_debug("index", "Handled POST /api/index/rebuild.");
     Ok(Json(index_stats).into_response())
 }
 
@@ -538,7 +516,6 @@ async fn handle_repair_index(
 ) -> Result<Response, ServerError> {
     let force_rebuild = payload.force_rebuild.unwrap_or(false);
     let report = run_blocking(move || Ok(state.core().repair_index(force_rebuild)?)).await?;
-    middleware::log_debug("index", "Handled POST /api/index/repair.");
     Ok(Json(report).into_response())
 }
 
@@ -553,7 +530,6 @@ async fn handle_rename_folder(
             .rename_folder(&payload.old_relative_path, &payload.new_name)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/folders/rename.");
     Ok(Json(renamed).into_response())
 }
 
@@ -570,7 +546,6 @@ async fn handle_save_entity(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/entities/save.");
     Ok(Json(detail).into_response())
 }
 
@@ -587,7 +562,6 @@ async fn handle_save_raw_nom(
         )?)
     })
     .await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/save-raw.");
     Ok(Json(detail).into_response())
 }
 
@@ -604,7 +578,6 @@ async fn handle_save_raw_nom_file(
         )?)
     })
     .await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/save-raw-file.");
     Ok(Json(outcome).into_response())
 }
 
@@ -619,6 +592,5 @@ async fn handle_validate_raw_nom(
             .validate_raw_nom(payload.relative_path.as_deref(), &payload.raw_source)?)
     })
     .await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/validate-raw.");
     Ok(Json(validation).into_response())
 }

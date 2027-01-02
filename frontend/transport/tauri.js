@@ -49,6 +49,9 @@ import {
 } from "./tauri_events.js";
 import { createTauriSystemFsMethods } from "./tauri_system_fs.js";
 
+const LOGGING_IPC_COMMANDS = new Set(["log_event", "plugin_log_batch", "plugin_log_event"]);
+const SLOW_TAURI_IPC_THRESHOLD_MS = 50;
+
 /**
  * Creates a Tauri IPC transport adapter bound to the provided Tauri runtime object.
  * @param {TauriGlobal | undefined} tauriGlobal Global Tauri bridge object exposing `core.invoke`.
@@ -65,11 +68,41 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         );
     }
 
+    /** @type {TransportPerfTraceObserver | null} */
+    let perfTraceObserver = null;
+
     const invoke = async (command, argumentsObject) => {
+        const shouldTrace =
+            perfTraceObserver !== null &&
+            !LOGGING_IPC_COMMANDS.has(command) &&
+            perfTraceObserver.isEnabled();
+        const startMs = shouldTrace ? readTransportNowMs() : 0;
+        const observer = shouldTrace ? perfTraceObserver : null;
+        let ok = false;
         try {
-            return await invokeFunction(command, argumentsObject);
+            const result = await invokeFunction(command, argumentsObject);
+            ok = true;
+            return result;
         } catch (error) {
             throw normalizeTransportError(error, "tauri");
+        } finally {
+            if (observer !== null && observer.isEnabled()) {
+                const durationMs =
+                    Math.max(0, Math.round((readTransportNowMs() - startMs) * 100) / 100);
+                if (durationMs >= SLOW_TAURI_IPC_THRESHOLD_MS) {
+                    try {
+                        observer.onSlowRequest({
+                            durationMs,
+                            method: "IPC",
+                            ok,
+                            target: command,
+                            transport: "tauri",
+                        });
+                    } catch {
+                        // Isolate perf observer errors from Tauri IPC calls.
+                    }
+                }
+            }
         }
     };
 
@@ -297,6 +330,14 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizePickedPath(payload);
         },
+        setPerfTraceObserver(observer) {
+            perfTraceObserver =
+                observer &&
+                typeof observer.isEnabled === "function" &&
+                typeof observer.onSlowRequest === "function"
+                    ? observer
+                    : null;
+        },
         async setWindowFullscreen(fullscreen) {
             const payload = await invoke("window_set_fullscreen", {
                 fullscreen: Boolean(fullscreen),
@@ -374,6 +415,17 @@ export function resolveTauriInvoker(tauriGlobal) {
     }
     const invoke = /** @type {Record<string, unknown>} */ (core).invoke;
     return typeof invoke === "function" ? invoke.bind(core) : null;
+}
+
+/**
+ * Reads a monotonic timestamp in milliseconds for optional slow-IPC trace spans.
+ * @returns {number}
+ */
+function readTransportNowMs() {
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
 }
 
 /**

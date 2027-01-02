@@ -51,7 +51,8 @@ use crate::ipc::AppState;
 use crate::protocol::{
     build_plugin_protocol_http_response_from_headers,
     build_plugin_protocol_preflight_response_from_headers,
-    try_build_sandbox_host_protocol_response, PLUGIN_PROTOCOL_SCHEME,
+    build_protocol_service_unavailable_response, estimate_protocol_request_budget_bytes,
+    try_build_sandbox_host_protocol_response, ProtocolMediaLimiter, PLUGIN_PROTOCOL_SCHEME,
 };
 #[cfg(not(target_os = "android"))]
 use crate::window_state::{DebouncedFlushAction, LiveWindowSample};
@@ -102,7 +103,6 @@ pub fn run() {
 ///
 /// Returns [`tauri::Error`] if Tauri fails to initialize the runtime or main webview window.
 pub fn try_run() -> Result<(), tauri::Error> {
-    commands::log_debug("transport", "Starting Stratomicon Tauri v2 shell.");
     let cli_options = cli::parse_cli_args().map_err(|message| {
         eprintln!("[error][transport] Invalid command-line arguments: {message}");
         tauri::Error::Io(std::io::Error::new(
@@ -128,6 +128,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
     #[cfg(not(target_os = "android"))]
     let builder = builder.manage(platform_os::DesktopClipboardState::new());
 
+    let protocol_media_limiter = Arc::new(ProtocolMediaLimiter::new());
     let builder = builder
         .manage(app_state)
         .on_window_event(handle_window_event)
@@ -145,7 +146,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
         })
         .register_asynchronous_uri_scheme_protocol(
             PLUGIN_PROTOCOL_SCHEME,
-            |context, request, responder| {
+            move |context, request, responder| {
                 let method = request.method().clone();
                 if let Some(sandbox_response) =
                     try_build_sandbox_host_protocol_response(&method, request.uri().path())
@@ -163,12 +164,40 @@ pub fn try_run() -> Result<(), tauri::Error> {
                 let state = context.app_handle().state::<AppState>().inner().clone();
                 let uri_path = request.uri().path().to_owned();
                 let headers = request.headers().clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let response = build_plugin_protocol_http_response_from_headers(
-                        &state, &method, &uri_path, &headers,
-                    );
-                    responder.respond(response);
-                });
+                let limiter = Arc::clone(&protocol_media_limiter);
+                let budget_bytes =
+                    estimate_protocol_request_budget_bytes(&method, &uri_path, &headers);
+                #[cfg(not(target_os = "android"))]
+                {
+                    drop(tauri::async_runtime::spawn(async move {
+                        let Some(permit) = limiter.acquire(budget_bytes).await else {
+                            responder.respond(build_protocol_service_unavailable_response());
+                            return;
+                        };
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            let _held_permit = permit;
+                            let response = build_plugin_protocol_http_response_from_headers(
+                                &state, &method, &uri_path, &headers,
+                            );
+                            responder.respond(response);
+                        })
+                        .await;
+                    }));
+                }
+                #[cfg(target_os = "android")]
+                {
+                    drop(tauri::async_runtime::spawn_blocking(move || {
+                        let Some(permit) = limiter.acquire_blocking(budget_bytes) else {
+                            responder.respond(build_protocol_service_unavailable_response());
+                            return;
+                        };
+                        let _held_permit = permit;
+                        let response = build_plugin_protocol_http_response_from_headers(
+                            &state, &method, &uri_path, &headers,
+                        );
+                        responder.respond(response);
+                    }));
+                }
             },
         );
     let app = commands::register_ipc_handlers(builder).build(context)?;
@@ -221,7 +250,9 @@ fn handle_desktop_window_close_requested(window: &tauri::Window, api: &tauri::Cl
     let sample = sample_window_state(window);
     let tracker = state.window_state();
     let _ = tracker.record_explicit_sample(sample);
-    let _ = tracker.flush_now();
+    commands::spawn_blocking_detached(Box::new(move || {
+        let _ = tracker.flush_now();
+    }));
 
     if state.is_window_close_allowed() {
         return;

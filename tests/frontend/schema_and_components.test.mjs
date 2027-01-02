@@ -492,10 +492,10 @@ test("schema_form_view renders and edits external ruleset-only entities, typed f
     selectControl.dispatchEvent({ type: "change" });
     assert.equal(getBlockFieldString(laneBlock, "priority", ""), "low");
 
-    const checkboxControl = blockContainer.querySelector('input[type="checkbox"]');
-    assert.ok(checkboxControl, "Bool field must render checkbox control");
-    checkboxControl.checked = true;
-    checkboxControl.dispatchEvent({ type: "change" });
+    const switchControl = blockContainer.querySelector('[role="switch"]');
+    assert.ok(switchControl, "Bool field must render switch toggle control");
+    switchControl.checked = true;
+    switchControl.dispatchEvent({ type: "change" });
     assert.equal(getBlockFieldBool(laneBlock, "archived", false), true);
     assert.ok(dirtyCount >= 2);
     assert.equal(
@@ -1369,7 +1369,7 @@ test("STRAT-DOC-005 heading editor omits canonical default numbered=false and co
         },
     });
 
-    const [numberedBox, continuousBox] = headingEl.querySelectorAll('input[type="checkbox"]');
+    const [numberedBox, continuousBox] = headingEl.querySelectorAll('[role="switch"]');
     // Checking continuous (true = canonical default) must remove continuous field.
     continuousBox.checked = true;
     continuousBox.dispatchEvent({ type: "change" });

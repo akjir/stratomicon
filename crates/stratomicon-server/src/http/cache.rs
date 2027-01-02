@@ -17,7 +17,7 @@ use stratomicon_protocol::{
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedCacheJson, BoundedJson, BoundedOptionalJson};
+use super::middleware::{BoundedCacheJson, BoundedJson, BoundedOptionalJson};
 
 /// Builds the sub-router for host and plugin-scoped Cache API HTTP endpoints.
 pub(super) fn router() -> Router<ServerState> {
@@ -41,14 +41,12 @@ async fn handle_clear_cache(
     BoundedOptionalJson(body): BoundedOptionalJson<CacheClearRequestDto>,
 ) -> Result<Response, ServerError> {
     let report = run_blocking(move || state.clear_cache(&body)).await?;
-    middleware::log_debug("transport", "Handled POST /api/cache/clear.");
     Ok(Json(report).into_response())
 }
 
 /// Handles `GET /api/cache/stats`.
 async fn handle_get_cache_stats(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let cache_stats = run_blocking(move || Ok(state.core().get_cache_stats()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/cache/stats.");
     Ok(Json(cache_stats).into_response())
 }
 
@@ -58,7 +56,6 @@ async fn handle_plugin_cache_clear(
     BoundedJson(body): BoundedJson<PluginCacheClearRequestDto>,
 ) -> Result<Response, ServerError> {
     let report = run_blocking(move || Ok(state.core().plugin_cache_clear(&body)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/cache/clear.");
     Ok(Json(report).into_response())
 }
 
@@ -68,7 +65,6 @@ async fn handle_plugin_cache_delete(
     BoundedJson(body): BoundedJson<PluginCacheDeleteRequestDto>,
 ) -> Result<Response, ServerError> {
     let report = run_blocking(move || Ok(state.core().plugin_cache_delete(&body)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/cache/delete.");
     Ok(Json(report).into_response())
 }
 
@@ -78,7 +74,6 @@ async fn handle_plugin_cache_get(
     BoundedJson(body): BoundedJson<PluginCacheGetRequestDto>,
 ) -> Result<Response, ServerError> {
     let entry = run_blocking(move || Ok(state.core().plugin_cache_get(&body)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/cache/get.");
     Ok(Json(entry).into_response())
 }
 
@@ -88,7 +83,6 @@ async fn handle_plugin_cache_list(
     BoundedJson(body): BoundedJson<PluginCacheListRequestDto>,
 ) -> Result<Response, ServerError> {
     let listing = run_blocking(move || Ok(state.core().plugin_cache_list(&body)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/cache/list.");
     Ok(Json(listing).into_response())
 }
 
@@ -98,7 +92,6 @@ async fn handle_plugin_cache_put(
     BoundedCacheJson(body): BoundedCacheJson<PluginCachePutRequestDto>,
 ) -> Result<Response, ServerError> {
     let meta = run_blocking(move || Ok(state.core().plugin_cache_put(&body)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/cache/put.");
     Ok(Json(meta).into_response())
 }
 
@@ -108,6 +101,5 @@ async fn handle_plugin_cache_stats(
     BoundedJson(body): BoundedJson<PluginCacheStatsRequestDto>,
 ) -> Result<Response, ServerError> {
     let plugin_stats = run_blocking(move || Ok(state.core().plugin_cache_stats(&body)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/cache/stats.");
     Ok(Json(plugin_stats).into_response())
 }

@@ -66,6 +66,21 @@ const BROWSER_WINDOW_STATE = Object.freeze({
     platform: "browser",
 });
 const MAX_HTTP_KEEPALIVE_BODY_BYTES = 60_000;
+const SLOW_HTTP_REQUEST_THRESHOLD_MS = 50;
+const STATIC_ENTITY_ROUTE_SEGMENTS = new Set([
+    "blocks",
+    "create",
+    "delete",
+    "fields",
+    "graph",
+    "list",
+    "move",
+    "page",
+    "save",
+    "save-raw",
+    "save-raw-file",
+    "validate-raw",
+]);
 const UTF8_ENCODER = new TextEncoder();
 
 /**
@@ -91,6 +106,8 @@ export function createHttpTransport(configuration) {
             : rawFetchFunction;
 
     const hasExplicitTimeout = configuration?.timeoutMs !== undefined;
+    /** @type {TransportPerfTraceObserver | null} */
+    let perfTraceObserver = null;
     /**
      * @param {string} method
      * @param {string} routePath
@@ -98,8 +115,13 @@ export function createHttpTransport(configuration) {
      * @param {{ keepalive?: boolean, minTimeoutMs?: number } | null} [requestOptions]
      * @returns {Promise<unknown>}
      */
-    const sendJson = (method, routePath, body, requestOptions = null) =>
-        requestHttpJson({
+    const sendJson = (method, routePath, body, requestOptions = null) => {
+        const shouldTrace =
+            perfTraceObserver !== null &&
+            !routePath.startsWith("/api/logs/") &&
+            perfTraceObserver.isEnabled();
+        const startMs = shouldTrace ? readTransportNowMs() : 0;
+        const promise = requestHttpJson({
             body,
             fetchFunction,
             keepalive: Boolean(requestOptions?.keepalive),
@@ -110,6 +132,42 @@ export function createHttpTransport(configuration) {
                     : timeoutMs,
             url: `${normalizedBaseUrl}${routePath}`,
         });
+        if (!shouldTrace) {
+            return promise;
+        }
+        const observer = perfTraceObserver;
+        const reportDuration = (ok) => {
+            if (!observer || !observer.isEnabled()) {
+                return;
+            }
+            const durationMs =
+                Math.max(0, Math.round((readTransportNowMs() - startMs) * 100) / 100);
+            if (durationMs < SLOW_HTTP_REQUEST_THRESHOLD_MS) {
+                return;
+            }
+            try {
+                observer.onSlowRequest({
+                    durationMs,
+                    method,
+                    ok,
+                    target: sanitizeHttpPerfRoute(routePath),
+                    transport: "http",
+                });
+            } catch {
+                // Isolate perf observer errors from transport calls.
+            }
+        };
+        return promise.then(
+            (value) => {
+                reportDuration(true);
+                return value;
+            },
+            (error) => {
+                reportDuration(false);
+                throw error;
+            }
+        );
+    };
 
     const sharedMethods = bindSharedRpcMethods("http", createHttpCoreExecutors(sendJson));
 
@@ -216,6 +274,14 @@ export function createHttpTransport(configuration) {
         },
         async saveFile() {
             return null;
+        },
+        setPerfTraceObserver(observer) {
+            perfTraceObserver =
+                observer &&
+                typeof observer.isEnabled === "function" &&
+                typeof observer.onSlowRequest === "function"
+                    ? observer
+                    : null;
         },
         async setWindowFullscreen() {
             return { ...BROWSER_WINDOW_STATE };
@@ -500,6 +566,32 @@ async function parseJsonSafely(response) {
     } catch {
         return null;
     }
+}
+
+/**
+ * Reads a monotonic timestamp in milliseconds for optional slow-request trace spans.
+ * @returns {number}
+ */
+function readTransportNowMs() {
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
+}
+
+/**
+ * Redacts dynamic entity IDs from HTTP route paths before recording slow-request trace events.
+ * @param {string} routePath Relative HTTP API route path.
+ * @returns {string}
+ */
+function sanitizeHttpPerfRoute(routePath) {
+    if (routePath.startsWith("/api/entities/")) {
+        const segment = routePath.slice("/api/entities/".length).split("/")[0] ?? "";
+        if (segment.length > 0 && !STATIC_ENTITY_ROUTE_SEGMENTS.has(segment)) {
+            return "/api/entities/:id";
+        }
+    }
+    return routePath.split("?")[0];
 }
 
 /**

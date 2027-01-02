@@ -172,7 +172,7 @@
     <text x="14" y="107" class="label-muted">• Direct frozen capability proxies</text>
     <text x="14" y="122" class="label-muted">• Shared STRATOMICON_UI + WindowShell</text>
     <text x="14" y="137" class="label-muted">• Zero hardcoded Shell DOM hooks</text>
-    <text x="14" y="158" class="mono">docs/sync/log + media/gal/graph/pdf/shot/tbl</text>
+    <text x="14" y="158" class="mono">3 req + 7 opt Core (incl. infobox, pdf)</text>
     <text x="14" y="173" class="label-muted">Adds Core-only host admin methods</text>
   </g>
 
@@ -290,7 +290,7 @@
     <text x="12" y="36" class="mono">transport, files, thumbnails, previews</text>
     <line x1="12" y1="44" x2="254" y2="44" class="divider" />
     <text x="12" y="60" class="label-md">Always (Active Plugin):</text>
-    <text x="12" y="75" class="mono">getActiveSchema() / call(42 allowlist)</text>
+    <text x="12" y="75" class="mono">getActiveSchema() / call(51 allowlist)</text>
     <text x="12" y="94" class="label-md">Permission file:read:</text>
     <text x="12" y="109" class="mono">getEntity / getLinkGraph / queryVault</text>
     <text x="12" y="124" class="mono">listVaultFiles(Page) / listFolders</text>
@@ -300,7 +300,7 @@
     <text x="12" y="188" class="mono">create/save/move/deleteEntity, RawNom</text>
     <text x="12" y="203" class="mono">append/insert/update/move/deleteBlock</text>
     <text x="12" y="218" class="mono">set/removeEntityField, ChangeGroups</text>
-    <text x="12" y="233" class="mono">files.* (CRUD + *VaultFileTags)</text>
+    <text x="12" y="233" class="mono">files.* (CRUD, MediaUrlPool, *Tags)</text>
     <text x="12" y="244" class="label-muted">sync:rules -&gt; getSyncRulesFor(path)</text>
   </g>
 
@@ -323,7 +323,7 @@
     <text x="12" y="176" class="label-muted">OS keyring v1:plugin:&lt;id&gt; + RAM fallback</text>
     <text x="12" y="193" class="label-md">state (state/workspace.json) &amp; log (128/s):</text>
     <text x="12" y="207" class="mono">registerProvider / load / save / clear</text>
-    <text x="12" y="221" class="mono">debug / info / warn / error / batch / ctx</text>
+    <text x="12" y="221" class="mono">trace / debug / info / warn / error / batch</text>
     <text x="12" y="236" class="label-muted">Stamped PLUGIN:&lt;id&gt;, redacted, 7d/5 files</text>
   </g>
 

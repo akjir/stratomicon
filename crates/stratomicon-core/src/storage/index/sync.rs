@@ -16,18 +16,19 @@ use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
 use crate::fs_util::FileStatSignature;
+use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
 
-use super::extract::parse_and_prepare_nom_file_for_index;
+use super::extract::{parse_and_prepare_nom_file_for_index, ExtractSkipCounts};
 use super::file_tags_index::{
     rebuild_vault_file_tags_from_discovered_in_tx, sync_vault_file_tags_from_discovered_in_tx,
 };
 use super::fingerprint::compute_ruleset_fingerprint;
-use super::query::collect_rows;
+use super::query::query_count;
 use super::schema::{
     discover_vault_entries, run_bounded_parallel, wrap_sqlite_error, DiscoveredNomFile,
-    InsertStatements, PreparedEntityRows, EXCLUSION_FINGERPRINT_META_KEY, INDEX_BATCH_SIZE,
-    INDEX_DELETE_TRIGGER_SQL, INDEX_DROP_SECONDARY_INDEXES_SQL, INDEX_SECONDARY_INDEXES_SQL,
-    RULESET_FINGERPRINT_META_KEY,
+    DiscoveredVaultEntries, InsertStatements, PreparedEntityRows, EXCLUSION_FINGERPRINT_META_KEY,
+    INDEX_BATCH_SIZE, INDEX_DELETE_TRIGGER_SQL, INDEX_DROP_SECONDARY_INDEXES_SQL,
+    INDEX_SECONDARY_INDEXES_SQL, RULESET_FINGERPRINT_META_KEY,
 };
 
 /// `RAII` guard suspending `SQLite` `PRAGMA foreign_keys` outside a bulk rebuild transaction and
@@ -79,12 +80,12 @@ struct IndexedPathState {
 }
 
 /// Partitioned incremental diff separating unchanged entity IDs/paths, paths to re-parse, and
-/// stale IDs to delete prior to insertion.
+/// stale IDs to delete prior to insertion without cloning entity IDs or relative paths.
 struct IncrementalPartition<'a> {
-    stale_ids: Vec<String>,
+    stale_ids: Vec<&'a str>,
     to_parse: Vec<&'a DiscoveredNomFile>,
-    unchanged_ids: HashSet<String>,
-    unchanged_paths: HashSet<String>,
+    unchanged_ids: HashSet<&'a str>,
+    unchanged_paths: HashSet<&'a str>,
 }
 
 /// Bulk-populates a fresh staging `SQLite` database (opened with tables only, zero secondary
@@ -95,9 +96,12 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
     vault_root: &Path,
     registry: &CompiledRegistry,
     exclusions: &PathExclusionSet,
+    log_queue: Option<&DeferredLogQueue>,
 ) -> Result<(), CoreError> {
+    let trace_span = log_queue.map(DeferredLogQueue::start_trace_span);
     let discovered = discover_vault_entries(vault_root, exclusions)?;
     let fingerprint = compute_ruleset_fingerprint(registry);
+    let skip_counts = ExtractSkipCounts::default();
 
     let mut fk_guard = ForeignKeysOffGuard::new(connection)?;
     {
@@ -107,7 +111,12 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
             .map_err(wrap_sqlite_error)?;
         {
             let mut statements = InsertStatements::prepare(&transaction)?;
-            insert_discovered_nom_pipelined(&mut statements, &discovered.nom_files, registry)?;
+            insert_discovered_nom_pipelined(
+                &mut statements,
+                &discovered.nom_files,
+                registry,
+                Some(&skip_counts),
+            )?;
         }
         rebuild_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
         write_rebuild_meta_in_tx(&transaction, &fingerprint, exclusions)?;
@@ -123,6 +132,27 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
         .execute_batch("PRAGMA analysis_limit = 400; ANALYZE;")
         .map_err(wrap_sqlite_error)?;
     fk_guard.restore()?;
+    let _ = connection.execute_batch("PRAGMA shrink_memory;");
+    skip_counts.log_skipped_summary(log_queue);
+    if let (Some(queue), Some(span)) = (log_queue, trace_span) {
+        let nom_count = discovered.nom_files.len();
+        let image_count = discovered.images.len();
+        span.finish_with(|duration_us, duration_ms| {
+            queue.record_lazy(
+                LogLevel::Trace,
+                LogSubsystem::Index,
+                "index.rebuild.bulk",
+                None,
+                |fields| {
+                    fields.insert("duration_ms".to_owned(), duration_ms);
+                    fields.insert("duration_us".to_owned(), duration_us.to_string());
+                    fields.insert("images".to_owned(), image_count.to_string());
+                    fields.insert("mode".to_owned(), "staging".to_owned());
+                    fields.insert("nom_files".to_owned(), nom_count.to_string());
+                },
+            );
+        });
+    }
     Ok(())
 }
 
@@ -134,9 +164,12 @@ pub(super) fn rebuild_connection_from_vault_directory(
     vault_root: &Path,
     registry: &CompiledRegistry,
     exclusions: &PathExclusionSet,
+    log_queue: Option<&DeferredLogQueue>,
 ) -> Result<(), CoreError> {
+    let trace_span = log_queue.map(DeferredLogQueue::start_trace_span);
     let discovered = discover_vault_entries(vault_root, exclusions)?;
     let fingerprint = compute_ruleset_fingerprint(registry);
+    let skip_counts = ExtractSkipCounts::default();
 
     let mut fk_guard = ForeignKeysOffGuard::new(connection)?;
     {
@@ -164,7 +197,12 @@ pub(super) fn rebuild_connection_from_vault_directory(
             .map_err(wrap_sqlite_error)?;
         {
             let mut statements = InsertStatements::prepare(&transaction)?;
-            insert_discovered_nom_pipelined(&mut statements, &discovered.nom_files, registry)?;
+            insert_discovered_nom_pipelined(
+                &mut statements,
+                &discovered.nom_files,
+                registry,
+                Some(&skip_counts),
+            )?;
         }
         rebuild_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
         write_rebuild_meta_in_tx(&transaction, &fingerprint, exclusions)?;
@@ -181,6 +219,27 @@ pub(super) fn rebuild_connection_from_vault_directory(
         .execute_batch("PRAGMA analysis_limit = 400; ANALYZE;")
         .map_err(wrap_sqlite_error)?;
     fk_guard.restore()?;
+    let _ = connection.execute_batch("PRAGMA shrink_memory;");
+    skip_counts.log_skipped_summary(log_queue);
+    if let (Some(queue), Some(span)) = (log_queue, trace_span) {
+        let nom_count = discovered.nom_files.len();
+        let image_count = discovered.images.len();
+        span.finish_with(|duration_us, duration_ms| {
+            queue.record_lazy(
+                LogLevel::Trace,
+                LogSubsystem::Index,
+                "index.rebuild.bulk",
+                None,
+                |fields| {
+                    fields.insert("duration_ms".to_owned(), duration_ms);
+                    fields.insert("duration_us".to_owned(), duration_us.to_string());
+                    fields.insert("images".to_owned(), image_count.to_string());
+                    fields.insert("mode".to_owned(), "in_place".to_owned());
+                    fields.insert("nom_files".to_owned(), nom_count.to_string());
+                },
+            );
+        });
+    }
     Ok(())
 }
 
@@ -195,11 +254,49 @@ pub(super) fn sync_connection_from_vault_directory(
     vault_root: &Path,
     registry: &CompiledRegistry,
     exclusions: &PathExclusionSet,
+    log_queue: Option<&DeferredLogQueue>,
 ) -> Result<bool, CoreError> {
+    sync_connection_with_optional_discovered(
+        connection, vault_root, registry, exclusions, log_queue, None,
+    )
+}
+
+/// Incrementally synchronizes `connection` against `vault_root`, reusing pre-discovered vault
+/// entries when the caller already scanned `vault_root` concurrently with `PRAGMA quick_check(1)`.
+pub(super) fn sync_connection_with_discovered(
+    connection: &mut Connection,
+    vault_root: &Path,
+    registry: &CompiledRegistry,
+    exclusions: &PathExclusionSet,
+    log_queue: Option<&DeferredLogQueue>,
+    pre_discovered: DiscoveredVaultEntries,
+) -> Result<bool, CoreError> {
+    sync_connection_with_optional_discovered(
+        connection,
+        vault_root,
+        registry,
+        exclusions,
+        log_queue,
+        Some(pre_discovered),
+    )
+}
+
+/// Shared incremental sync entry supporting either live parallel discovery or pre-discovered entries.
+fn sync_connection_with_optional_discovered(
+    connection: &mut Connection,
+    vault_root: &Path,
+    registry: &CompiledRegistry,
+    exclusions: &PathExclusionSet,
+    log_queue: Option<&DeferredLogQueue>,
+    pre_discovered: Option<DiscoveredVaultEntries>,
+) -> Result<bool, CoreError> {
+    let trace_span = log_queue.map(DeferredLogQueue::start_trace_span);
     let fingerprint = compute_ruleset_fingerprint(registry);
     let stored_fingerprint = read_meta(connection, RULESET_FINGERPRINT_META_KEY)?;
     if stored_fingerprint.as_deref() != Some(fingerprint.as_str()) {
-        rebuild_connection_from_vault_directory(connection, vault_root, registry, exclusions)?;
+        rebuild_connection_from_vault_directory(
+            connection, vault_root, registry, exclusions, log_queue,
+        )?;
         return Ok(true);
     }
 
@@ -209,22 +306,29 @@ pub(super) fn sync_connection_from_vault_directory(
         None => !exclusions.is_empty(),
     };
 
-    let (discovered_result, indexed_result) = thread::scope(|scope| {
-        let discover_handle = scope.spawn(move || discover_vault_entries(vault_root, exclusions));
-        let indexed_res = load_indexed_path_states(connection);
-        let discovered_res = match discover_handle.join() {
-            Ok(result) => result,
-            Err(_) => discover_vault_entries(vault_root, exclusions),
-        };
-        (discovered_res, indexed_res)
-    });
-    let discovered = discovered_result?;
-    let indexed_by_path = indexed_result?;
+    let (discovered, indexed_by_path) = if let Some(entries) = pre_discovered {
+        (entries, load_indexed_path_states(connection)?)
+    } else {
+        let (discovered_result, indexed_result) = thread::scope(|scope| {
+            let discover_handle =
+                scope.spawn(move || discover_vault_entries(vault_root, exclusions));
+            let indexed_res = load_indexed_path_states(connection);
+            let discovered_res = match discover_handle.join() {
+                Ok(result) => result,
+                Err(_) => discover_vault_entries(vault_root, exclusions),
+            };
+            (discovered_res, indexed_res)
+        });
+        (discovered_result?, indexed_result?)
+    };
     let partition = partition_incremental_changes(&discovered.nom_files, &indexed_by_path);
 
     let nom_changed = !partition.to_parse.is_empty()
         || !partition.stale_ids.is_empty()
         || exclusion_fingerprint_changed;
+    let to_parse_count = partition.to_parse.len();
+    let stale_count = partition.stale_ids.len();
+    let skip_counts = ExtractSkipCounts::default();
 
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
     if nom_changed {
@@ -239,6 +343,7 @@ pub(super) fn sync_connection_from_vault_directory(
                 &partition.unchanged_ids,
                 &partition.unchanged_paths,
                 registry,
+                Some(&skip_counts),
             )?;
         }
         if exclusion_fingerprint_changed || stored_exclusion_fingerprint.is_none() {
@@ -255,18 +360,40 @@ pub(super) fn sync_connection_from_vault_directory(
     }
     let image_tags_changed =
         sync_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
-    if !nom_changed && !image_tags_changed {
-        return Ok(false);
+    let changed = nom_changed || image_tags_changed;
+    if changed {
+        transaction.commit().map_err(wrap_sqlite_error)?;
+        let _ = connection.execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;");
     }
-    transaction.commit().map_err(wrap_sqlite_error)?;
-    let _ = connection.execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;");
-    Ok(true)
+    skip_counts.log_skipped_summary(log_queue);
+    if let (Some(queue), Some(span)) = (log_queue, trace_span) {
+        let nom_count = discovered.nom_files.len();
+        let image_count = discovered.images.len();
+        span.finish_with(|duration_us, duration_ms| {
+            queue.record_lazy(
+                LogLevel::Trace,
+                LogSubsystem::Index,
+                "index.sync.incremental",
+                None,
+                |fields| {
+                    fields.insert("changed".to_owned(), changed.to_string());
+                    fields.insert("duration_ms".to_owned(), duration_ms);
+                    fields.insert("duration_us".to_owned(), duration_us.to_string());
+                    fields.insert("images".to_owned(), image_count.to_string());
+                    fields.insert("nom_files".to_owned(), nom_count.to_string());
+                    fields.insert("stale_ids".to_owned(), stale_count.to_string());
+                    fields.insert("to_parse".to_owned(), to_parse_count.to_string());
+                },
+            );
+        });
+    }
+    Ok(changed)
 }
 
 /// Deletes a slice of entity IDs inside an open `SQLite` transaction.
 fn delete_entity_ids_in_tx(
     transaction: &Transaction<'_>,
-    entity_ids: &[String],
+    entity_ids: &[&str],
 ) -> Result<(), CoreError> {
     if entity_ids.is_empty() {
         return Ok(());
@@ -282,28 +409,30 @@ fn delete_entity_ids_in_tx(
     Ok(())
 }
 
-/// Pipelines `rayon` chunk parsing with `SQLite` insertion over a bounded `sync_channel(1)` so
-/// chunk `k+1` parses across CPU cores while `SQLite` inserts chunk `k`.
-fn insert_discovered_nom_pipelined(
+/// Pipelines `rayon` chunk parsing with `SQLite` insertion over a rendezvous `sync_channel(0)` so
+/// at most one parsed batch is held in flight while `SQLite` inserts the current batch, borrowing
+/// `&str` paths from `nom_files` with zero path-string clones.
+fn insert_discovered_nom_pipelined<'a>(
     statements: &mut InsertStatements<'_>,
-    nom_files: &[DiscoveredNomFile],
+    nom_files: &'a [DiscoveredNomFile],
     registry: &CompiledRegistry,
+    skip_counts: Option<&ExtractSkipCounts>,
 ) -> Result<(), CoreError> {
     if nom_files.is_empty() {
         return Ok(());
     }
-    let mut seen_ids = HashSet::with_capacity(nom_files.len());
-    let mut seen_paths = HashSet::with_capacity(nom_files.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(nom_files.len());
+    let mut seen_paths: HashSet<&'a str> = HashSet::with_capacity(nom_files.len());
     if nom_files.len() <= INDEX_BATCH_SIZE {
-        let batch = parse_chunk_in_parallel(nom_files, registry);
-        return insert_rebuild_batch(statements, &mut seen_ids, &mut seen_paths, &batch);
+        let batch = parse_chunk_in_parallel(nom_files, registry, skip_counts);
+        return insert_rebuild_batch(statements, &mut seen_ids, &mut seen_paths, batch);
     }
 
-    let (sender, receiver) = sync_channel::<Vec<Option<PreparedEntityRows>>>(1);
+    let (sender, receiver) = sync_channel::<Vec<(&'a str, PreparedEntityRows)>>(0);
     thread::scope(|scope| {
         scope.spawn(move || {
             for chunk in nom_files.chunks(INDEX_BATCH_SIZE) {
-                let batch = parse_chunk_in_parallel(chunk, registry);
+                let batch = parse_chunk_in_parallel(chunk, registry, skip_counts);
                 if sender.send(batch).is_err() {
                     break;
                 }
@@ -313,9 +442,10 @@ fn insert_discovered_nom_pipelined(
         let mut insert_result = Ok(());
         for batch in receiver {
             if let Err(error) =
-                insert_rebuild_batch(statements, &mut seen_ids, &mut seen_paths, &batch)
+                insert_rebuild_batch(statements, &mut seen_ids, &mut seen_paths, batch)
             {
                 insert_result = Err(error);
+                // Dropping the `for` iterator closes `receiver`, unblocking the parser thread.
                 break;
             }
         }
@@ -324,64 +454,62 @@ fn insert_discovered_nom_pipelined(
 }
 
 /// Inserts one incremental parallel-parsed batch into the active transaction without retaining
-/// earlier batches in memory, deduplicating both entity IDs and relative paths.
-fn insert_incremental_batch(
+/// earlier batches in memory, borrowing `&str` paths and moving entity IDs without cloning.
+fn insert_incremental_batch<'a>(
     statements: &mut InsertStatements<'_>,
-    unchanged_ids: &HashSet<String>,
-    unchanged_paths: &HashSet<String>,
+    unchanged_ids: &HashSet<&str>,
+    unchanged_paths: &HashSet<&str>,
     inserted_ids: &mut HashSet<String>,
-    inserted_paths: &mut HashSet<String>,
-    batch: &[Option<PreparedEntityRows>],
+    inserted_paths: &mut HashSet<&'a str>,
+    batch: Vec<(&'a str, PreparedEntityRows)>,
 ) -> Result<(), CoreError> {
-    for maybe_prepared in batch {
-        let Some(prepared) = maybe_prepared else {
-            continue;
-        };
-        if unchanged_ids.contains(&prepared.id)
-            || unchanged_paths.contains(&prepared.relative_path)
-            || inserted_ids.contains(&prepared.id)
-            || inserted_paths.contains(&prepared.relative_path)
+    for (relative_path, prepared) in batch {
+        if unchanged_ids.contains(prepared.id.as_str())
+            || unchanged_paths.contains(relative_path)
+            || inserted_ids.contains(prepared.id.as_str())
+            || inserted_paths.contains(relative_path)
         {
             continue;
         }
-        inserted_ids.insert(prepared.id.clone());
-        inserted_paths.insert(prepared.relative_path.clone());
-        statements.insert_prepared(prepared)?;
+        statements.insert_prepared(&prepared)?;
+        inserted_paths.insert(relative_path);
+        inserted_ids.insert(prepared.id);
     }
     Ok(())
 }
 
-/// Pipelines incremental `rayon` chunk parsing with `SQLite` insertion over a bounded
-/// `sync_channel(1)` whenever more than one batch requires re-parsing.
-fn insert_incremental_nom_pipelined(
+/// Pipelines incremental `rayon` chunk parsing with `SQLite` insertion over a rendezvous
+/// `sync_channel(0)` whenever more than one batch requires re-parsing.
+fn insert_incremental_nom_pipelined<'a>(
     statements: &mut InsertStatements<'_>,
-    to_parse: &[&DiscoveredNomFile],
-    unchanged_ids: &HashSet<String>,
-    unchanged_paths: &HashSet<String>,
+    to_parse: &[&'a DiscoveredNomFile],
+    unchanged_ids: &HashSet<&str>,
+    unchanged_paths: &HashSet<&str>,
     registry: &CompiledRegistry,
+    skip_counts: Option<&ExtractSkipCounts>,
 ) -> Result<(), CoreError> {
     if to_parse.is_empty() {
         return Ok(());
     }
     let mut inserted_ids: HashSet<String> = HashSet::with_capacity(to_parse.len());
-    let mut inserted_paths: HashSet<String> = HashSet::with_capacity(to_parse.len());
+    let mut inserted_paths: HashSet<&'a str> = HashSet::with_capacity(to_parse.len());
     if to_parse.len() <= INDEX_BATCH_SIZE {
-        let batch = parse_incremental_chunk_in_parallel(to_parse, registry);
+        let batch = parse_incremental_chunk_in_parallel(to_parse, registry, skip_counts);
         return insert_incremental_batch(
             statements,
             unchanged_ids,
             unchanged_paths,
             &mut inserted_ids,
             &mut inserted_paths,
-            &batch,
+            batch,
         );
     }
 
-    let (sender, receiver) = sync_channel::<Vec<Option<PreparedEntityRows>>>(1);
+    let (sender, receiver) = sync_channel::<Vec<(&'a str, PreparedEntityRows)>>(0);
     thread::scope(|scope| {
         scope.spawn(move || {
             for chunk in to_parse.chunks(INDEX_BATCH_SIZE) {
-                let batch = parse_incremental_chunk_in_parallel(chunk, registry);
+                let batch = parse_incremental_chunk_in_parallel(chunk, registry, skip_counts);
                 if sender.send(batch).is_err() {
                     break;
                 }
@@ -396,7 +524,7 @@ fn insert_incremental_nom_pipelined(
                 unchanged_paths,
                 &mut inserted_ids,
                 &mut inserted_paths,
-                &batch,
+                batch,
             ) {
                 insert_result = Err(error);
                 break;
@@ -406,93 +534,99 @@ fn insert_incremental_nom_pipelined(
     })
 }
 
-/// Inserts one full-rebuild parallel-parsed batch into the active transaction, deduplicating both
-/// entity IDs and relative paths.
-fn insert_rebuild_batch(
+/// Inserts one full-rebuild parallel-parsed batch into the active transaction, borrowing `&str`
+/// paths from `nom_files` and moving entity IDs into `seen_ids` without cloning.
+fn insert_rebuild_batch<'a>(
     statements: &mut InsertStatements<'_>,
     seen_ids: &mut HashSet<String>,
-    seen_paths: &mut HashSet<String>,
-    batch: &[Option<PreparedEntityRows>],
+    seen_paths: &mut HashSet<&'a str>,
+    batch: Vec<(&'a str, PreparedEntityRows)>,
 ) -> Result<(), CoreError> {
-    for maybe_record in batch {
-        let Some(record) = maybe_record else {
-            continue;
-        };
-        if seen_ids.contains(&record.id) || seen_paths.contains(&record.relative_path) {
+    for (relative_path, record) in batch {
+        if seen_ids.contains(record.id.as_str()) || seen_paths.contains(relative_path) {
             continue;
         }
-        seen_ids.insert(record.id.clone());
-        seen_paths.insert(record.relative_path.clone());
-        statements.insert_prepared(record)?;
+        statements.insert_prepared(&record)?;
+        seen_paths.insert(relative_path);
+        seen_ids.insert(record.id);
     }
     Ok(())
 }
 
-/// Loads `(relative_path -> (id, stat))` for all currently indexed entities.
+/// Loads `(relative_path -> (id, stat))` for all currently indexed entities directly into a
+/// pre-sized map without collecting an intermediate row vector.
 fn load_indexed_path_states(
     connection: &Connection,
 ) -> Result<HashMap<String, IndexedPathState>, CoreError> {
+    let expected_count = query_count(connection, "SELECT COUNT(*) FROM entities").unwrap_or(0);
     let mut statement = connection
         .prepare("SELECT id, relative_path, file_mtime_ns, file_size_bytes FROM entities")
         .map_err(wrap_sqlite_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(1)?,
-                IndexedPathState {
-                    id: row.get(0)?,
-                    stat: FileStatSignature {
-                        mtime_ns: row.get(2)?,
-                        size_bytes: row.get(3)?,
-                    },
+    let mut rows = statement.query([]).map_err(wrap_sqlite_error)?;
+    let mut map = HashMap::with_capacity(expected_count);
+    while let Some(row) = rows.next().map_err(wrap_sqlite_error)? {
+        let id: String = row.get(0).map_err(wrap_sqlite_error)?;
+        let relative_path: String = row.get(1).map_err(wrap_sqlite_error)?;
+        let mtime_ns: i64 = row.get(2).map_err(wrap_sqlite_error)?;
+        let size_bytes: i64 = row.get(3).map_err(wrap_sqlite_error)?;
+        map.insert(
+            relative_path,
+            IndexedPathState {
+                id,
+                stat: FileStatSignature {
+                    mtime_ns,
+                    size_bytes,
                 },
-            ))
-        })
-        .map_err(wrap_sqlite_error)?;
-    let mut map = HashMap::new();
-    for pair in collect_rows(rows)? {
-        map.insert(pair.0, pair.1);
+            },
+        );
     }
     Ok(map)
 }
 
 /// Parses one bounded slice of discovered `.nom` files in parallel (capped at 4 worker threads on Android).
-fn parse_chunk_in_parallel(
-    chunk: &[DiscoveredNomFile],
+fn parse_chunk_in_parallel<'a>(
+    chunk: &'a [DiscoveredNomFile],
     registry: &CompiledRegistry,
-) -> Vec<Option<PreparedEntityRows>> {
+    skip_counts: Option<&ExtractSkipCounts>,
+) -> Vec<(&'a str, PreparedEntityRows)> {
     run_bounded_parallel(|| {
         chunk
             .par_iter()
-            .map(|entry| parse_and_prepare_nom_file_for_index(entry, registry))
+            .filter_map(|entry| {
+                parse_and_prepare_nom_file_for_index(entry, registry, skip_counts)
+                    .map(|prepared| (entry.relative_path.as_str(), prepared))
+            })
             .collect()
     })
 }
 
 /// Parses one bounded incremental-update slice of `.nom` files in parallel.
-fn parse_incremental_chunk_in_parallel(
-    chunk: &[&DiscoveredNomFile],
+fn parse_incremental_chunk_in_parallel<'a>(
+    chunk: &[&'a DiscoveredNomFile],
     registry: &CompiledRegistry,
-) -> Vec<Option<PreparedEntityRows>> {
+    skip_counts: Option<&ExtractSkipCounts>,
+) -> Vec<(&'a str, PreparedEntityRows)> {
     run_bounded_parallel(|| {
         chunk
             .par_iter()
-            .map(|entry| parse_and_prepare_nom_file_for_index(entry, registry))
+            .filter_map(|entry| {
+                parse_and_prepare_nom_file_for_index(entry, registry, skip_counts)
+                    .map(|prepared| (entry.relative_path.as_str(), prepared))
+            })
             .collect()
     })
 }
 
-/// Partitions discovered `.nom` files against indexed rows into unchanged IDs, files to re-parse,
-/// and all stale entity IDs (both removed paths and previous IDs of modified paths).
+/// Partitions discovered `.nom` files against indexed rows into borrowed stale IDs and files to
+/// re-parse, skipping `unchanged_ids`/`unchanged_paths` allocations entirely on clean opens.
 fn partition_incremental_changes<'a>(
     discovered: &'a [DiscoveredNomFile],
-    indexed_by_path: &HashMap<String, IndexedPathState>,
+    indexed_by_path: &'a HashMap<String, IndexedPathState>,
 ) -> IncrementalPartition<'a> {
-    let mut discovered_paths: HashSet<&str> = HashSet::with_capacity(discovered.len());
-    let mut unchanged_ids: HashSet<String> = HashSet::with_capacity(discovered.len());
-    let mut unchanged_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
+    let mut discovered_paths: HashSet<&'a str> = HashSet::with_capacity(discovered.len());
     let mut to_parse: Vec<&'a DiscoveredNomFile> = Vec::new();
-    let mut stale_ids: Vec<String> = Vec::new();
+    let mut stale_ids: Vec<&'a str> = Vec::new();
+    let mut unchanged_count: usize = 0;
 
     for entry in discovered {
         let relative = entry.relative_path.as_str();
@@ -505,20 +639,39 @@ fn partition_incremental_changes<'a>(
                 && indexed.stat.size_bytes == entry.stat.size_bytes
                 && indexed.stat.mtime_ns == entry.stat.mtime_ns;
             if is_unchanged {
-                unchanged_ids.insert(indexed.id.clone());
-                unchanged_paths.insert(relative.to_owned());
+                unchanged_count = unchanged_count.saturating_add(1);
                 continue;
             }
-            stale_ids.push(indexed.id.clone());
+            stale_ids.push(indexed.id.as_str());
         }
         to_parse.push(entry);
     }
 
     for (indexed_path, state) in indexed_by_path {
         if !discovered_paths.contains(indexed_path.as_str()) {
-            stale_ids.push(state.id.clone());
+            stale_ids.push(state.id.as_str());
         }
     }
+
+    let (unchanged_ids, unchanged_paths) = if to_parse.is_empty() || unchanged_count == 0 {
+        (HashSet::new(), HashSet::new())
+    } else {
+        let mut ids: HashSet<&'a str> = HashSet::with_capacity(unchanged_count);
+        let mut paths: HashSet<&'a str> = HashSet::with_capacity(unchanged_count);
+        for entry in discovered {
+            let relative = entry.relative_path.as_str();
+            if let Some(indexed) = indexed_by_path.get(relative) {
+                let is_unchanged = indexed.stat.size_bytes > 0
+                    && indexed.stat.mtime_ns > 0
+                    && indexed.stat.size_bytes == entry.stat.size_bytes
+                    && indexed.stat.mtime_ns == entry.stat.mtime_ns;
+                if is_unchanged && paths.insert(relative) {
+                    ids.insert(indexed.id.as_str());
+                }
+            }
+        }
+        (ids, paths)
+    };
 
     IncrementalPartition {
         stale_ids,
@@ -640,9 +793,39 @@ mod tests {
             partition.to_parse[0].relative_path.as_str(),
             "ZeroMtime.nom"
         );
-        assert_eq!(partition.stale_ids, vec!["4zErOmT001".to_owned()]);
+        assert_eq!(partition.stale_ids, vec!["4zErOmT001"]);
         assert!(partition.unchanged_ids.contains("5pOsMtM002"));
         assert!(!partition.unchanged_ids.contains("4zErOmT001"));
+    }
+
+    #[test]
+    fn partition_incremental_changes_skips_unchanged_sets_on_clean_open() {
+        let discovered = vec![DiscoveredNomFile {
+            absolute_path: PathBuf::from("/vault/Clean.nom"),
+            relative_path: RelativeNomPath::parse("Clean.nom").expect("parse path"),
+            stat: FileStatSignature {
+                mtime_ns: 1_700_000_000_000_000_000,
+                size_bytes: 256,
+            },
+        }];
+        let mut indexed_by_path = HashMap::new();
+        indexed_by_path.insert(
+            "Clean.nom".to_owned(),
+            IndexedPathState {
+                id: "5cLeAn0001".to_owned(),
+                stat: FileStatSignature {
+                    mtime_ns: 1_700_000_000_000_000_000,
+                    size_bytes: 256,
+                },
+            },
+        );
+        let partition = partition_incremental_changes(&discovered, &indexed_by_path);
+        assert_eq!(partition.to_parse.len(), 0);
+        assert_eq!(partition.stale_ids.len(), 0);
+        assert!(
+            partition.unchanged_ids.is_empty() && partition.unchanged_paths.is_empty(),
+            "clean open with zero files to parse must skip populating unchanged sets"
+        );
     }
 
     #[test]
@@ -834,7 +1017,7 @@ mod tests {
         let live_db = vault_root.join(".stratomicon").join(INDEX_FILE_NAME);
         let mut live_index = VaultIndex::open(&live_db).expect("open live index");
         let live_stats = live_index
-            .rebuild_from_vault_directory_with_exclusions(&vault_root, &registry, &exclusions)
+            .rebuild_from_vault_directory_with_exclusions(&vault_root, &registry, &exclusions, None)
             .expect("rebuild live index");
         assert_eq!(live_stats.entity_count, doc_count);
         assert_eq!(live_stats.block_count, doc_count);
@@ -906,7 +1089,7 @@ mod tests {
         let staging_db = vault_root.join(".stratomicon").join("staging.sqlite3");
         let mut staging_index = VaultIndex::open_staging_bulk(&staging_db).expect("open staging");
         let staging_stats = staging_index
-            .rebuild_staging_bulk_from_vault_directory(&vault_root, &registry, &exclusions)
+            .rebuild_staging_bulk_from_vault_directory(&vault_root, &registry, &exclusions, None)
             .expect("rebuild staging index");
         assert_eq!(staging_stats.entity_count, doc_count);
         assert_eq!(staging_stats.block_count, doc_count);

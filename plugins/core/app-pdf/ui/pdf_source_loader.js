@@ -7,7 +7,14 @@
  * the multi-window `app-pdf:viewer` Tile Window and the embedded `<stratomicon-pdf-viewer>` fallback.
  */
 
-import { PDF_MIME_TYPE, decodeBase64ToBytes } from "./pdf_model.js";
+import {
+    MAX_VAULT_BINARY_BYTES,
+    PDF_MIME_TYPE,
+    decodeBase64ToBytes,
+    extractSafePdfErrorCode,
+    hasPdfMagicHeader,
+    isWithinPdfBase64Cap,
+} from "./pdf_model.js";
 
 /**
  * @typedef {"lazy" | "workspace"} PdfLoaderScope
@@ -50,7 +57,7 @@ const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
  *   globalObject?: StratomiconGlobalObject,
  *   log?: Readonly<PluginLogApi> | null,
  *   mediaUrlPool?: Readonly<PluginMediaUrlPool> | null,
- *   onError?: (message: string) => void,
+ *   onError?: (message: string, errorCode?: string) => void,
  *   onSourceReady?: (sourceUrl: string | null) => void,
  *   onTrimmed?: () => void,
  *   scope?: PdfLoaderScope,
@@ -144,7 +151,7 @@ export function createManagedPdfLoader(options) {
             },
             "Blocked unsafe PDF preview source URL."
         );
-        options.onError?.("Blocked unsafe PDF source URL.");
+        options.onError?.("Blocked unsafe PDF source URL.", "unsafe_source_url");
         options.onSourceReady?.(null);
     };
 
@@ -153,7 +160,7 @@ export function createManagedPdfLoader(options) {
             return;
         }
         try {
-            const pdfSafeSource = buildPdfSafeMediaPoolSource(source);
+            const pdfSafeSource = buildPdfSafeMediaPoolSource(source, globalObject);
             const handle = await mediaPool.acquireBlobFallback(pdfSafeSource, {
                 mimeType: PDF_MIME_TYPE,
             });
@@ -167,7 +174,7 @@ export function createManagedPdfLoader(options) {
             }
             if (handle.mimeType !== PDF_MIME_TYPE) {
                 handle.release();
-                options.onError?.(loadErrorMessage(source));
+                options.onError?.(loadErrorMessage(source), "mime_mismatch");
                 options.onSourceReady?.(null);
                 return;
             }
@@ -188,41 +195,67 @@ export function createManagedPdfLoader(options) {
                 error instanceof Error && error.message.trim().length > 0
                     ? error.message.trim()
                     : loadErrorMessage(source);
-            options.onError?.(detail);
+            options.onError?.(detail, extractSafePdfErrorCode(error, "source_load_failed"));
             options.onSourceReady?.(null);
         }
     };
 
     const loadFromBase64Fallback = async (source, loadGeneration) => {
         try {
-            let bytes = /** @type {Uint8Array<ArrayBuffer> | null} */ (null);
-            if (source.kind === "system") {
-                const binaryFile =
-                    typeof source.readBase64 === "function" ? await source.readBase64() : null;
-                const rawBase64 =
-                    typeof binaryFile?.bytesBase64 === "string" ? binaryFile.bytesBase64 : null;
-                if (rawBase64 !== null && rawBase64.length > 0) {
-                    bytes = decodeBase64ToBytes(rawBase64, globalObject);
-                }
-            } else {
-                bytes = await readVaultPdfBytes(
-                    options.transport,
-                    source.relativePath,
-                    globalObject
-                );
-            }
+            const rawBase64 = await readSourceBase64(options.transport, source);
             if (disposed || trimmed || loadGeneration !== generation) {
+                return;
+            }
+            if (rawBase64 === null || rawBase64.length === 0) {
+                options.onSourceReady?.(null);
+                return;
+            }
+            if (!isWithinPdfBase64Cap(rawBase64, MAX_VAULT_BINARY_BYTES)) {
+                emitPdfLoaderLog(
+                    options.log,
+                    "warn",
+                    "pdf.fallback_size_limit",
+                    {
+                        code: "base64_size_limit",
+                        limitBytes: MAX_VAULT_BINARY_BYTES,
+                        sourceKind: source.kind,
+                    },
+                    "Skipped PDF Base64 Blob fallback because payload exceeds 32 MiB limit."
+                );
+                options.onError?.(
+                    "PDF exceeds the 32 MiB binary file limit.",
+                    "base64_size_limit"
+                );
+                options.onSourceReady?.(null);
+                return;
+            }
+            const bytes = decodeBase64ToBytes(rawBase64, globalObject);
+            if (disposed || trimmed || loadGeneration !== generation) {
+                return;
+            }
+            if (bytes === null || !hasPdfMagicHeader(bytes)) {
+                emitPdfLoaderLog(
+                    options.log,
+                    "warn",
+                    "pdf.invalid_magic_header",
+                    {
+                        code: "invalid_pdf_header",
+                        sourceKind: source.kind,
+                    },
+                    "Blocked non-PDF payload before creating a Blob preview URL."
+                );
+                options.onError?.(
+                    "File does not have a valid PDF header.",
+                    "invalid_pdf_header"
+                );
+                options.onSourceReady?.(null);
                 return;
             }
             const BlobCtor = /** @type {typeof Blob | undefined} */ (
                 globalObject?.Blob ?? globalThis.Blob
             );
             const createObjectURL = urlBridge?.createObjectURL;
-            if (
-                bytes === null ||
-                typeof BlobCtor !== "function" ||
-                typeof createObjectURL !== "function"
-            ) {
+            if (typeof BlobCtor !== "function" || typeof createObjectURL !== "function") {
                 options.onSourceReady?.(null);
                 return;
             }
@@ -252,7 +285,7 @@ export function createManagedPdfLoader(options) {
                 error instanceof Error && error.message.trim().length > 0
                     ? error.message.trim()
                     : loadErrorMessage(source);
-            options.onError?.(detail);
+            options.onError?.(detail, extractSafePdfErrorCode(error, "source_load_failed"));
             options.onSourceReady?.(null);
         }
     };
@@ -512,7 +545,11 @@ export async function readVaultPdfBytes(transport, relativePath, globalObject = 
         );
     }
     const rawBase64 = typeof binaryFile?.bytesBase64 === "string" ? binaryFile.bytesBase64 : null;
-    if (rawBase64 === null || rawBase64.length === 0) {
+    if (
+        rawBase64 === null ||
+        rawBase64.length === 0 ||
+        !isWithinPdfBase64Cap(rawBase64, MAX_VAULT_BINARY_BYTES)
+    ) {
         return null;
     }
     return decodeBase64ToBytes(rawBase64, globalObject);
@@ -562,23 +599,40 @@ function appendCacheBustQuery(baseUrl, cacheBustToken = null) {
 
 /**
  * Sanitizes a vault or system PDF source before passing it to `PluginMediaUrlPool` so system
- * `readBase64()` responses can never inject a non-`application/pdf` active MIME type into an iframe.
+ * `readBase64()` responses enforce size caps, `%PDF-` magic header bytes, and `application/pdf`.
  * @param {ManagedPdfSource} source Normalized PDF source.
+ * @param {StratomiconGlobalObject} globalObject Optional realm providing `atob`.
  * @returns {PluginMediaUrlSource}
  */
-function buildPdfSafeMediaPoolSource(source) {
+function buildPdfSafeMediaPoolSource(source, globalObject) {
+    const validateDecodedBytes = (bytes) => (hasPdfMagicHeader(bytes) ? PDF_MIME_TYPE : null);
     if (source.kind === "system") {
         return {
             displayPath: source.displayPath,
             fileName: source.fileName,
             fileUrl: source.fileUrl,
             kind: "system",
+            maxBase64Bytes: MAX_VAULT_BINARY_BYTES,
             mimeType: PDF_MIME_TYPE,
             readBase64:
                 typeof source.readBase64 === "function"
                     ? async () => {
                           const payload = await source.readBase64();
-                          if (!payload || typeof payload.bytesBase64 !== "string") {
+                          if (
+                              !payload ||
+                              typeof payload.bytesBase64 !== "string" ||
+                              payload.bytesBase64.length === 0 ||
+                              !isWithinPdfBase64Cap(payload.bytesBase64, MAX_VAULT_BINARY_BYTES)
+                          ) {
+                              return null;
+                          }
+                          const prefix = payload.bytesBase64
+                              .slice(0, 32)
+                              .replace(/\s+/g, "")
+                              .slice(0, 8);
+                          const prefixBytes =
+                              prefix.length >= 8 ? decodeBase64ToBytes(prefix, globalObject) : null;
+                          if (!hasPdfMagicHeader(prefixBytes)) {
                               return null;
                           }
                           return {
@@ -587,13 +641,37 @@ function buildPdfSafeMediaPoolSource(source) {
                           };
                       }
                     : null,
+            validateDecodedBytes,
         };
     }
     return {
         kind: "vault",
+        maxBase64Bytes: MAX_VAULT_BINARY_BYTES,
         mimeType: PDF_MIME_TYPE,
         relativePath: source.relativePath,
+        validateDecodedBytes,
     };
+}
+
+/**
+ * Reads raw Base64 text for a vault or system PDF source without decoding upfront.
+ * @param {Readonly<ScopedPluginTransport> | StratomiconTransport | null | undefined} transport Active transport.
+ * @param {ManagedPdfSource} source Normalized PDF source.
+ * @returns {Promise<string | null>}
+ */
+async function readSourceBase64(transport, source) {
+    /** @type {{ bytesBase64?: string } | null} */
+    let binaryFile = null;
+    if (source.kind === "system") {
+        binaryFile = typeof source.readBase64 === "function" ? await source.readBase64() : null;
+    } else if (typeof transport?.readVaultFileBase64 === "function") {
+        binaryFile = /** @type {any} */ (await transport.readVaultFileBase64(source.relativePath));
+    } else if (typeof transport?.call === "function") {
+        binaryFile = /** @type {any} */ (
+            await transport.call("read_vault_file_base64", { relativePath: source.relativePath })
+        );
+    }
+    return typeof binaryFile?.bytesBase64 === "string" ? binaryFile.bytesBase64 : null;
 }
 
 /**

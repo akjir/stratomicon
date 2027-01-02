@@ -688,6 +688,14 @@ test("tile shortcuts inspect Shadow DOM composedPath and shortcuts modal traps a
 test("tile shortcuts bind Alt+ exclusively without standalone Ctrl+ alternatives and shell controls omit transport badge", () => {
     for (const section of SHORTCUT_CHEAT_SHEET) {
         for (const item of section.items) {
+            if (item.description === "Toggle true screen fullscreen") {
+                assert.deepEqual(
+                    item.keys,
+                    ["F11", "Alt+Ctrl+F"],
+                    "Toggle true screen fullscreen must align F11 and Alt+Ctrl+F consistently"
+                );
+                continue;
+            }
             assert.equal(
                 item.keys.length,
                 1,
@@ -4669,7 +4677,11 @@ test("drawer tab bar adapts between full and compact icon modes, supports roving
             "keyboard tab navigation must preserve tab button DOM nodes"
         );
         assert.ok(stateChanges.length >= 5, "keyboard tab navigation must notify onDrawerStateChange");
-        assert.ok(observeCalls >= 3, "window drawers must observe drawer resize when ResizeObserver exists");
+        assert.equal(
+            observeCalls,
+            2,
+            "window drawers must lazily observe only drawer sides with more than one view"
+        );
     } finally {
         shell.dispose();
     }
@@ -5704,11 +5716,14 @@ test("fast switcher re-renders subtitle and active filter results live on update
     );
 });
 
-test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mode with real mouse movement and strict guards", (t) => {
+test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mode with real mouse movement and strict guards", async (t) => {
     const documentObject = createMockDocument();
     let osWindowFocused = true;
     documentObject.hasFocus = () => osWindowFocused;
     const globalObject = createMockGlobalObject({ document: documentObject });
+    const waitHoverDwell = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 45));
+    };
     const stageContainer = documentObject.createElement("div");
     const outerButton = documentObject.createElement("button");
     const outerInput = documentObject.createElement("input");
@@ -5774,7 +5789,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         origShell1Focus();
     };
 
-    // Moving mouse over win1 focuses win1 immediately.
+    // Moving mouse over win1 schedules dwell focus and focuses win1 after dwell (~28ms).
     shell1.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
@@ -5783,6 +5798,8 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    assert.deepEqual(focusCalls, [], "hover focus must coalesce behind dwell timer instead of flipping synchronously");
+    await waitHoverDwell();
     assert.deepEqual(focusCalls, [win1.windowId]);
     assert.equal(store.getActiveWorkspace().focusedWindowId, win1.windowId);
     stage.reconcile(stageRect, tiledPolicy);
@@ -5804,6 +5821,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "pen",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, win1.windowId);
 
     // Held mouse buttons (e.g. text selection or drag) must not switch focus.
@@ -5815,9 +5833,10 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, win1.windowId);
 
-    // Real mouse move with buttons=0 onto win2 focuses win2.
+    // Real mouse move with buttons=0 onto win2 focuses win2 after dwell.
     shell2.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
@@ -5826,10 +5845,11 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, win2.windowId);
     stage.reconcile(stageRect, tiledPolicy);
 
-    // Stationary coordinates (synthetic pointerover/pointermove after keyboard focus change) must not steal focus.
+    // Stationary or sub-deadband (< 2px) pointer events must not steal focus.
     store.focusWindow(win1.windowId, { switchWorkspace: false });
     stage.reconcile(stageRect, tiledPolicy);
     shell2.root.dispatchEvent({
@@ -5843,18 +5863,19 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
     shell2.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
-        clientX: 660,
-        clientY: 220,
+        clientX: 661,
+        clientY: 221,
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(
         store.getActiveWorkspace().focusedWindowId,
         win1.windowId,
-        "stationary pointer events at unchanged coordinates must not steal focus"
+        "stationary or sub-deadband pointer events must not steal focus"
     );
 
-    // Entering a sandboxed iframe via pointerover at new coordinates focuses its tile immediately.
+    // Redundant capture pointerover must not flip focus; pointermove over iframe tile focuses after dwell.
     iframeElement.dispatchEvent({
         bubbles: true,
         buttons: 0,
@@ -5863,10 +5884,25 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointerover",
     });
+    await waitHoverDwell();
+    assert.equal(
+        store.getActiveWorkspace().focusedWindowId,
+        win1.windowId,
+        "capture pointerover must not trigger redundant hover focus flips"
+    );
+    iframeElement.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 980,
+        clientY: 420,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    await waitHoverDwell();
     assert.equal(
         store.getActiveWorkspace().focusedWindowId,
         iframeWin.windowId,
-        "host pointerover on an iframe tile after movement must focus that tile"
+        "pointermove on an iframe tile after movement and dwell must focus that tile"
     );
     stage.reconcile(stageRect, tiledPolicy);
 
@@ -5880,6 +5916,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
     hoverBlocked = false;
 
@@ -5892,6 +5929,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointerover",
     });
+    await waitHoverDwell();
     assert.equal(
         store.getActiveWorkspace().focusedWindowId,
         iframeWin.windowId,
@@ -5908,6 +5946,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
     stage.closeActionMenu();
 
@@ -5921,6 +5960,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
     osWindowFocused = true;
 
@@ -5934,6 +5974,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
     documentObject.body.classList.remove("tile-is-dragging");
 
@@ -5957,9 +5998,10 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(
-        documentObject.activeElement,
-        outerButton,
+        documentObject.activeElement === outerButton,
+        true,
         "Maximum Mode must not steal DOM focus from outer chrome on hover"
     );
 
@@ -5973,6 +6015,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointerover",
     });
+    await waitHoverDwell();
     assert.equal(
         store.getActiveWorkspace().focusedWindowId,
         win1.windowId,
@@ -5990,7 +6033,8 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
-    assert.equal(documentObject.activeElement, shell1.root);
+    await waitHoverDwell();
+    assert.equal(documentObject.activeElement === shell1.root, true);
     assert.deepEqual(shell1FocusOptions, [{ preventScroll: true }]);
 
     // Hot-path fast exit: moving inside already-focused win1 skips isHoverFocusBlocked entirely.
@@ -5998,11 +6042,12 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
     shell1.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
-        clientX: 162,
-        clientY: 262,
+        clientX: 165,
+        clientY: 265,
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(
         hoverBlockedChecks,
         checksBeforeInWindowMove,
@@ -6014,12 +6059,13 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
     shell1.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
-        clientX: 165,
+        clientX: 175,
         clientY: 260,
         pointerType: "mouse",
         type: "pointermove",
     });
-    assert.equal(documentObject.activeElement, outerInput);
+    await waitHoverDwell();
+    assert.equal(documentObject.activeElement === outerInput, true);
 
     // Omitting hoverFocusEnabled from policy defaults safely to off.
     stage.reconcile(stageRect, {
@@ -6038,6 +6084,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(
         store.getActiveWorkspace().focusedWindowId,
         win1.windowId,
@@ -6055,6 +6102,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
+    await waitHoverDwell();
     assert.equal(focusCalls.length, callsBeforeDispose);
 });
 
@@ -6880,4 +6928,47 @@ test("window shell reports throwing onBeforeClose guard via onBeforeCloseError w
     assert.equal(guardErrors.length, 1, "throwing onBeforeClose guard must invoke onBeforeCloseError");
     assert.equal(guardErrors[0].windowId, "win-flaky-close");
     assert.equal(guardErrors[0].pluginId, "flaky-plugin");
+});
+
+test("workspaceStore memoizes getMinSizeMap across focus changes and trimMemory strips old history capturedState", () => {
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const w1 = store.spawnWindow("mock-notes:doc");
+    const w2 = store.spawnWindow("mock-board:kanban");
+    assert.ok(w1 && w2);
+
+    const map1 = store.getMinSizeMap();
+    store.focusWindow(w1.windowId, { switchWorkspace: false });
+    const map2 = store.getMinSizeMap();
+    assert.equal(map1 === map2, true, "non-structural focus change must reuse memoized minSizeMap");
+
+    const w3 = store.spawnWindow("mock-notes:doc");
+    assert.ok(w3);
+    const map3 = store.getMinSizeMap();
+    assert.equal(map3 !== map2, true, "topology change must invalidate memoized minSizeMap");
+
+    // Push 6 closed windows with capturedState into undo history, then trimMemory().
+    for (let i = 0; i < 6; i += 1) {
+        const win = store.spawnWindow("mock-notes:doc");
+        assert.ok(win);
+        store.closeWindow(win.windowId, {
+            capturedState: { payload: `state-${i}` },
+        });
+    }
+    store.trimMemory();
+    let retainedCapturedCount = 0;
+    for (let i = 0; i < 6; i += 1) {
+        if (!store.undoLastLayoutAction()) {
+            break;
+        }
+        const restored = store.getAllWindows().find((entry) => entry.restoredState != null);
+        if (restored) {
+            retainedCapturedCount += 1;
+            restored.restoredState = null;
+        }
+    }
+    assert.equal(
+        retainedCapturedCount <= 4,
+        true,
+        `workspaceStore.trimMemory() must strip capturedState from undo entries older than 4 (saw ${retainedCapturedCount})`
+    );
 });

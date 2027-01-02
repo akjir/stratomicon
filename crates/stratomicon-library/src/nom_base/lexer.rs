@@ -3,6 +3,8 @@
 
 //! Single-pass physical line lexer and argument token scanners for `NOM Base 1.0.0`.
 
+use std::borrow::Cow;
+
 use crate::nom_base::model::{
     self, ArgumentToken, NomBaseError, NomBaseErrorCode, SourceSpan, MAX_ARGS_PER_STMT,
     MAX_IDENTIFIER_LENGTH, MAX_TOKEN_BYTES,
@@ -13,50 +15,75 @@ use crate::NomUtcTimestamp;
 /// Initial extra byte slack reserved when lazily allocating an escaped quoted string buffer.
 const QUOTED_ESCAPE_CAPACITY_SLACK: usize = 16;
 
-/// Decoded single physical statement line with 1-based coordinates.
-pub(super) enum ParsedLine {
-    /// Closing `}` line.
-    CloseBrace { column: usize, line: usize },
-    /// Blank or `#`-comment-only line.
-    Empty,
-    /// Field statement `<directive> <arg1> [<arg2> ...]`.
-    Field {
-        arguments: ScannedArguments,
-        directive: String,
-        directive_column: usize,
-        line: usize,
-    },
-    /// Opening block header `<directive> [<arg>...] {`.
-    OpenBlock {
-        arguments: ScannedArguments,
-        directive: String,
-        directive_column: usize,
-        line: usize,
-    },
+/// Borrowed or lazily unescaped lexical argument scanned into [`LexerScratch`].
+pub(super) enum LexedArgument<'a> {
+    /// Unquoted safe-ASCII token borrowed directly from the input line slice.
+    BareWord(&'a str),
+    /// Double-quoted string literal borrowed when escape-free or owned when unescaped.
+    QuotedString(Cow<'a, str>),
 }
 
-/// Parallel argument tokens and 1-based source spans scanned directly for one statement line.
-pub(super) struct ScannedArguments {
+impl LexedArgument<'_> {
+    /// Materializes this scanned argument into an owned [`ArgumentToken`].
+    pub(super) fn into_argument_token(self) -> ArgumentToken {
+        match self {
+            Self::BareWord(raw) => ArgumentToken::BareWord(raw.to_owned()),
+            Self::QuotedString(text) => ArgumentToken::QuotedString(text.into_owned()),
+        }
+    }
+}
+
+/// Reusable per-parser scratch buffers holding scanned argument tokens and 1-based source spans
+/// for the current physical line without per-line `Vec` allocations.
+pub(super) struct LexerScratch<'a> {
     /// One-based UTF-8 byte coordinates parallel to `tokens`.
     pub(super) spans: Vec<SourceSpan>,
-    /// Lexical argument tokens in statement order.
-    pub(super) tokens: Vec<ArgumentToken>,
+    /// Borrowed or lazily unescaped argument tokens in statement order.
+    pub(super) tokens: Vec<LexedArgument<'a>>,
 }
 
-impl ScannedArguments {
-    /// Creates an empty token/span pair without allocating.
-    const fn new() -> Self {
+impl<'a> LexerScratch<'a> {
+    /// Creates an empty reusable scratch buffer without allocating upfront.
+    pub(super) const fn new() -> Self {
         Self {
             spans: Vec::new(),
             tokens: Vec::new(),
         }
     }
 
+    /// Clears both scratch vectors while retaining allocated capacity for subsequent lines.
+    pub(super) fn clear(&mut self) {
+        self.tokens.clear();
+        self.spans.clear();
+    }
+
     /// Appends one scanned argument token alongside its 1-based source coordinate.
-    fn push(&mut self, token: ArgumentToken, line: usize, column: usize) {
+    fn push(&mut self, token: LexedArgument<'a>, line: usize, column: usize) {
         self.tokens.push(token);
         self.spans.push(SourceSpan { column, line });
     }
+}
+
+/// Decoded single physical statement line with 1-based coordinates borrowing directly from the
+/// input buffer; statement arguments reside in [`LexerScratch`].
+#[derive(Clone, Copy)]
+pub(super) enum ParsedLine<'a> {
+    /// Closing `}` line.
+    CloseBrace { column: usize, line: usize },
+    /// Blank or `#`-comment-only line.
+    Empty,
+    /// Field statement `<directive> <arg1> [<arg2> ...]`.
+    Field {
+        directive: &'a str,
+        directive_column: usize,
+        line: usize,
+    },
+    /// Opening block header `<directive> [<arg>...] {`.
+    OpenBlock {
+        directive: &'a str,
+        directive_column: usize,
+        line: usize,
+    },
 }
 
 /// Single-byte classification step inside [`scan_bare_word`].
@@ -137,9 +164,9 @@ impl<'a> QuotedStringScanner<'a> {
         Ok(next_index)
     }
 
-    /// Validates the byte following closing `"` and emits the decoded string in one allocation
-    /// when no escapes occurred.
-    fn finish(self, quote_index: usize) -> Result<(String, usize), NomBaseError> {
+    /// Validates the byte following closing `"` and returns a zero-copy slice when no escapes
+    /// occurred, or the unescaped `String` buffer when escapes were present.
+    fn finish(self, quote_index: usize) -> Result<(Cow<'a, str>, usize), NomBaseError> {
         let after_quote = quote_index + 1;
         if self
             .line
@@ -162,9 +189,9 @@ impl<'a> QuotedStringScanner<'a> {
         let value = match self.decoded {
             Some(mut buffer) => {
                 buffer.push_str(tail);
-                buffer
+                Cow::Owned(buffer)
             }
-            None => tail.to_owned(),
+            None => Cow::Borrowed(tail),
         };
         Ok((value, after_quote))
     }
@@ -192,11 +219,14 @@ enum TailStep {
     OpenBlock,
 }
 
-/// Lexes a single physical line (without line terminator) into a [`ParsedLine`].
-pub(super) fn lex_physical_line(
-    line: &[u8],
+/// Lexes a single physical line (without line terminator) into a borrowed [`ParsedLine`],
+/// populating reusable `scratch` with its scanned argument tokens and spans.
+pub(super) fn lex_physical_line<'a>(
+    line: &'a [u8],
     line_number: usize,
-) -> Result<ParsedLine, NomBaseError> {
+    scratch: &mut LexerScratch<'a>,
+) -> Result<ParsedLine<'a>, NomBaseError> {
+    scratch.clear();
     let index = skip_horizontal_whitespace(line, 0);
     let Some(&first_byte) = line.get(index) else {
         return Ok(ParsedLine::Empty);
@@ -215,17 +245,15 @@ pub(super) fn lex_physical_line(
         ));
     }
 
-    let (arguments, is_open_block) = scan_statement_tail(line, after_directive, line_number)?;
+    let is_open_block = scan_statement_tail(line, after_directive, line_number, scratch)?;
     if is_open_block {
         Ok(ParsedLine::OpenBlock {
-            arguments,
             directive,
             directive_column: index + 1,
             line: line_number,
         })
     } else {
         Ok(ParsedLine::Field {
-            arguments,
             directive,
             directive_column: index + 1,
             line: line_number,
@@ -233,12 +261,63 @@ pub(super) fn lex_physical_line(
     }
 }
 
-/// Parses an unquoted strict 20-byte `NOM-TYPE-001` UTC timestamp argument.
+/// Validates an unquoted safe-ASCII `<block_id>` argument without allocating.
+pub(super) fn parse_block_id_argument<'a>(
+    token: &LexedArgument<'a>,
+    span: SourceSpan,
+) -> Result<&'a str, NomBaseError> {
+    let LexedArgument::BareWord(raw) = token else {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::InvalidIdentifier,
+            span.line,
+            span.column,
+        ));
+    };
+    if raw.len() > MAX_IDENTIFIER_LENGTH {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            span.line,
+            span.column,
+        ));
+    }
+    if !nom_id::is_valid_block_id(raw) {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::InvalidIdentifier,
+            span.line,
+            span.column,
+        ));
+    }
+    Ok(raw)
+}
+
+/// Validates an unquoted 10-character Base62 `<entity_id>` argument without allocating.
+pub(super) fn parse_entity_id_argument<'a>(
+    token: &LexedArgument<'a>,
+    span: SourceSpan,
+) -> Result<&'a str, NomBaseError> {
+    let LexedArgument::BareWord(raw) = token else {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::InvalidIdentifier,
+            span.line,
+            span.column,
+        ));
+    };
+    if !nom_id::is_valid_entity_id(raw) {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::InvalidIdentifier,
+            span.line,
+            span.column,
+        ));
+    }
+    Ok(raw)
+}
+
+/// Parses an unquoted strict 20-byte `NOM-TYPE-001` UTC timestamp argument without allocating.
 pub(super) fn parse_timestamp_argument(
-    token: &ArgumentToken,
+    token: &LexedArgument<'_>,
     span: SourceSpan,
 ) -> Result<NomUtcTimestamp, NomBaseError> {
-    let ArgumentToken::BareWord(raw) = token else {
+    let LexedArgument::BareWord(raw) = token else {
         return Err(NomBaseError::new(
             NomBaseErrorCode::InvalidTimestamp,
             span.line,
@@ -274,57 +353,6 @@ pub(super) fn slice_physical_line_bytes(bytes: &[u8], start: usize) -> (&[u8], u
         next_cursor,
         ended_with_newline,
     )
-}
-
-/// Consumes an unquoted safe-ASCII `<block_id>` argument without cloning its backing `String`.
-pub(super) fn take_block_id_argument(
-    token: ArgumentToken,
-    span: SourceSpan,
-) -> Result<String, NomBaseError> {
-    let ArgumentToken::BareWord(raw) = token else {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::InvalidIdentifier,
-            span.line,
-            span.column,
-        ));
-    };
-    if raw.len() > MAX_IDENTIFIER_LENGTH {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::LimitExceeded,
-            span.line,
-            span.column,
-        ));
-    }
-    if !nom_id::is_valid_block_id(&raw) {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::InvalidIdentifier,
-            span.line,
-            span.column,
-        ));
-    }
-    Ok(raw)
-}
-
-/// Consumes an unquoted 10-character Base62 `<entity_id>` argument without cloning its backing `String`.
-pub(super) fn take_entity_id_argument(
-    token: ArgumentToken,
-    span: SourceSpan,
-) -> Result<String, NomBaseError> {
-    let ArgumentToken::BareWord(raw) = token else {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::InvalidIdentifier,
-            span.line,
-            span.column,
-        ));
-    };
-    if !nom_id::is_valid_entity_id(&raw) {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::InvalidIdentifier,
-            span.line,
-            span.column,
-        ));
-    }
-    Ok(raw)
 }
 
 /// Borrows a previously ASCII-validated byte range inside `line` as `&str` without unsafe code.
@@ -371,7 +399,7 @@ fn classify_leading_line_token(
     first_byte: u8,
     index: usize,
     line_number: usize,
-) -> Result<Option<ParsedLine>, NomBaseError> {
+) -> Result<Option<ParsedLine<'_>>, NomBaseError> {
     match first_byte {
         b'#' => {
             validate_comment_tail(line, index, line_number)?;
@@ -464,13 +492,13 @@ fn decode_utf8_scalar(
 }
 
 /// Scans one `BareWord` argument, enforcing `MAX_ARGS_PER_STMT`, and appends it directly.
-fn push_bare_argument(
-    line: &[u8],
+fn push_bare_argument<'a>(
+    line: &'a [u8],
     index: usize,
     line_number: usize,
-    arguments: &mut ScannedArguments,
+    scratch: &mut LexerScratch<'a>,
 ) -> Result<TailStep, NomBaseError> {
-    if arguments.tokens.len() >= MAX_ARGS_PER_STMT {
+    if scratch.tokens.len() >= MAX_ARGS_PER_STMT {
         return Err(NomBaseError::new(
             NomBaseErrorCode::LimitExceeded,
             line_number,
@@ -478,17 +506,17 @@ fn push_bare_argument(
         ));
     }
     let (word, next_index) = scan_bare_word(line, index, line_number)?;
-    arguments.push(ArgumentToken::BareWord(word), line_number, index + 1);
+    scratch.push(LexedArgument::BareWord(word), line_number, index + 1);
     Ok(TailStep::Continue(next_index))
 }
 
 /// Scans one `QuotedString` argument, enforcing separation and `MAX_ARGS_PER_STMT`.
-fn push_quoted_argument(
-    line: &[u8],
+fn push_quoted_argument<'a>(
+    line: &'a [u8],
     index: usize,
     before_whitespace: usize,
     line_number: usize,
-    arguments: &mut ScannedArguments,
+    scratch: &mut LexerScratch<'a>,
 ) -> Result<TailStep, NomBaseError> {
     if index == before_whitespace {
         return Err(NomBaseError::new(
@@ -497,7 +525,7 @@ fn push_quoted_argument(
             index + 1,
         ));
     }
-    if arguments.tokens.len() >= MAX_ARGS_PER_STMT {
+    if scratch.tokens.len() >= MAX_ARGS_PER_STMT {
         return Err(NomBaseError::new(
             NomBaseErrorCode::LimitExceeded,
             line_number,
@@ -505,7 +533,7 @@ fn push_quoted_argument(
         ));
     }
     let (decoded, next_index) = scan_quoted_string(line, index, line_number)?;
-    arguments.push(ArgumentToken::QuotedString(decoded), line_number, index + 1);
+    scratch.push(LexedArgument::QuotedString(decoded), line_number, index + 1);
     Ok(TailStep::Continue(next_index))
 }
 
@@ -514,7 +542,7 @@ fn scan_bare_word(
     line: &[u8],
     start: usize,
     line_number: usize,
-) -> Result<(String, usize), NomBaseError> {
+) -> Result<(&str, usize), NomBaseError> {
     let mut index = start;
     while let Some(&byte) = line.get(index) {
         if matches!(
@@ -533,7 +561,7 @@ fn scan_bare_word(
         }
     }
     let word = ascii_slice(line, start, index, line_number)?;
-    Ok((word.to_owned(), index))
+    Ok((word, index))
 }
 
 /// Scans and validates the leading `<directive_name>` token of a statement line.
@@ -541,7 +569,7 @@ fn scan_directive_name(
     line: &[u8],
     start: usize,
     line_number: usize,
-) -> Result<(String, usize), NomBaseError> {
+) -> Result<(&str, usize), NomBaseError> {
     let mut index = start;
     while let Some(&byte) = line.get(index) {
         if matches!(byte, b' ' | b'\t' | b'#' | b'{') {
@@ -572,7 +600,7 @@ fn scan_directive_name(
             start + 1,
         ));
     }
-    Ok((word.to_owned(), index))
+    Ok((word, index))
 }
 
 /// Scans one double-quoted string `"..."`, decoding exact 5 escapes and enforcing `NOM-LEX-001`.
@@ -580,7 +608,7 @@ fn scan_quoted_string(
     line: &[u8],
     start: usize,
     line_number: usize,
-) -> Result<(String, usize), NomBaseError> {
+) -> Result<(Cow<'_, str>, usize), NomBaseError> {
     let mut scanner = QuotedStringScanner::new(line, start, line_number);
     let mut index = start + 1;
 
@@ -632,13 +660,13 @@ fn scan_quoted_string(
 }
 
 /// Scans argument tokens after `<directive_name>` up to optional `{`, `#`, or end of line.
-fn scan_statement_tail(
-    line: &[u8],
+fn scan_statement_tail<'a>(
+    line: &'a [u8],
     start: usize,
     line_number: usize,
-) -> Result<(ScannedArguments, bool), NomBaseError> {
+    scratch: &mut LexerScratch<'a>,
+) -> Result<bool, NomBaseError> {
     let mut index = start;
-    let mut arguments = ScannedArguments::new();
 
     while index < line.len() {
         let before_whitespace = index;
@@ -646,31 +674,24 @@ fn scan_statement_tail(
         let Some(&byte) = line.get(index) else {
             break;
         };
-        match scan_tail_token(
-            line,
-            byte,
-            index,
-            before_whitespace,
-            line_number,
-            &mut arguments,
-        )? {
+        match scan_tail_token(line, byte, index, before_whitespace, line_number, scratch)? {
             TailStep::Continue(next_index) => index = next_index,
-            TailStep::EndField => return Ok((arguments, false)),
-            TailStep::OpenBlock => return Ok((arguments, true)),
+            TailStep::EndField => return Ok(false),
+            TailStep::OpenBlock => return Ok(true),
         }
     }
 
-    Ok((arguments, false))
+    Ok(false)
 }
 
 /// Dispatches one statement-tail byte into an argument token, opening `{`, comment, or error.
-fn scan_tail_token(
-    line: &[u8],
+fn scan_tail_token<'a>(
+    line: &'a [u8],
     byte: u8,
     index: usize,
     before_whitespace: usize,
     line_number: usize,
-    arguments: &mut ScannedArguments,
+    scratch: &mut LexerScratch<'a>,
 ) -> Result<TailStep, NomBaseError> {
     match byte {
         b'#' => {
@@ -688,14 +709,14 @@ fn scan_tail_token(
             validate_trailing_whitespace_and_comment(line, index + 1, line_number)?;
             Ok(TailStep::OpenBlock)
         }
-        b'"' => push_quoted_argument(line, index, before_whitespace, line_number, arguments),
+        b'"' => push_quoted_argument(line, index, before_whitespace, line_number, scratch),
         b'}' => Err(NomBaseError::new(
             NomBaseErrorCode::UnexpectedToken,
             line_number,
             index + 1,
         )),
         printable if (0x21..=0x7E).contains(&printable) => {
-            push_bare_argument(line, index, line_number, arguments)
+            push_bare_argument(line, index, line_number, scratch)
         }
         _ => Err(NomBaseError::new(
             NomBaseErrorCode::UnexpectedToken,

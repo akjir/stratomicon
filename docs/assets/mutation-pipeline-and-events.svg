@@ -148,8 +148,8 @@
   <text x="765" y="220" class="title-sm">Best-Effort Index</text>
   <line x1="739" y1="234" x2="927" y2="234" stroke="#4c386e" />
   <text x="739" y="254" class="label-md">IndexService (SQLite v9):</text>
-  <text x="739" y="274" class="label-muted">• Syncs entities, blocks,</text>
-  <text x="739" y="289" class="label-muted">  fields, links, FTS5 tables</text>
+  <text x="739" y="274" class="label-muted">• Streaming block-diff sync</text>
+  <text x="739" y="289" class="label-muted">  (entities, links, FTS5)</text>
   <text x="739" y="307" class="label-muted">• Success clears path from</text>
   <text x="739" y="322" class="mono-purple">  index-recovery.json</text>
   <text x="739" y="340" class="label-muted">• On SQLite failure: NEVER</text>
@@ -177,7 +177,7 @@
   <text x="972" y="356" class="mono">  vault_epoch + sha256 rev</text>
   <text x="972" y="374" class="label-muted">• Emits IndexHealthChanged</text>
   <rect x="972" y="406" width="188" height="46" rx="5" class="sub-card" />
-  <text x="982" y="424" class="mono">Redacted LogStore audit</text>
+  <text x="982" y="424" class="mono">LogStore + PerfTraceSpan</text>
   <text x="982" y="440" class="mono-green">Zero UI missed writes</text>
 
   <!-- Arrow Stage 5 -> Reactive Fan-Out -->

@@ -49,7 +49,7 @@ const LOG_GATE_INCLUDE_PLUGINS_BIT: u8 = 0b0100_0000;
 const LOG_GATE_LEVEL_MASK: u8 = 0b0000_0111;
 
 /// Maximum buffered deferred log records retained from off-lock workers before dropping oldest.
-const MAX_DEFERRED_LOG_ENTRIES: usize = 256;
+const MAX_DEFERRED_LOG_ENTRIES: usize = 2_048;
 
 /// Maximum buffered `Trace` or `Debug` lines held in `BufWriter` before forcing a write flush.
 const MAX_UNFLUSHED_DEBUG_LINES: usize = 8;
@@ -73,6 +73,7 @@ struct DeferredLogRecord {
 /// (`ThumbnailRuntime`, read-only `PluginService` helpers) wired to [`LogStore`].
 #[derive(Clone)]
 pub(crate) struct DeferredLogQueue {
+    dropped_count: Arc<AtomicU64>,
     filter_gate: LogFilterGate,
     has_pending: Arc<AtomicBool>,
     pending: Arc<Mutex<VecDeque<DeferredLogRecord>>>,
@@ -83,6 +84,7 @@ impl DeferredLogQueue {
     #[must_use]
     pub(crate) fn new(filter_gate: LogFilterGate) -> Self {
         Self {
+            dropped_count: Arc::new(AtomicU64::new(0)),
             filter_gate,
             has_pending: Arc::new(AtomicBool::new(false)),
             pending: Arc::new(Mutex::new(VecDeque::new())),
@@ -95,9 +97,11 @@ impl DeferredLogQueue {
         self.filter_gate.allows_core(level)
     }
 
-    /// Drains all queued records into `store`, returning `true` when at least one entry was recorded.
+    /// Drains all queued records into `store`, emitting a coalesced warning when records were
+    /// dropped due to queue overflow, and returning `true` when at least one entry was recorded.
     pub(crate) fn drain_into(&self, store: &mut LogStore) -> bool {
-        if !self.has_pending.swap(false, Ordering::AcqRel) {
+        let dropped = self.dropped_count.swap(0, Ordering::AcqRel);
+        if !self.has_pending.swap(false, Ordering::AcqRel) && dropped == 0 {
             return false;
         }
         let drained: Vec<DeferredLogRecord> = {
@@ -105,6 +109,20 @@ impl DeferredLogQueue {
             guard.drain(..).collect()
         };
         let mut recorded_any = false;
+        if dropped > 0 {
+            let mut warn_fields = BTreeMap::new();
+            warn_fields.insert("capacity".to_owned(), MAX_DEFERRED_LOG_ENTRIES.to_string());
+            warn_fields.insert("dropped".to_owned(), dropped.to_string());
+            if store.record(
+                LogLevel::Warn,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "logging.deferred.dropped",
+                &warn_fields,
+                Some("Deferred diagnostic log queue overflowed; oldest records were dropped."),
+            ) {
+                recorded_any = true;
+            }
+        }
         for record in drained {
             if store.record(
                 record.level,
@@ -153,6 +171,7 @@ impl DeferredLogQueue {
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.len() >= MAX_DEFERRED_LOG_ENTRIES {
             let _ = guard.pop_front();
+            self.dropped_count.fetch_add(1, Ordering::Relaxed);
         }
         guard.push_back(record);
         self.has_pending.store(true, Ordering::Release);
@@ -238,9 +257,10 @@ pub struct LogStore {
     crash_count: usize,
     disk_write_errors: u64,
     enabled: bool,
-    entries: VecDeque<LogLineEntry>,
+    entries: VecDeque<Arc<LogLineEntry>>,
     error_count: usize,
     filter_gate: LogFilterGate,
+    has_unnotified_entries: bool,
     include_plugins: bool,
     last_reset_seq: u64,
     last_write_error: Option<String>,
@@ -284,6 +304,7 @@ impl LogStore {
             entries: VecDeque::new(),
             error_count: 0,
             filter_gate: LogFilterGate::new(false, true, LogLevel::Info),
+            has_unnotified_entries: false,
             include_plugins: true,
             last_reset_seq: 0,
             last_write_error: None,
@@ -343,6 +364,7 @@ impl LogStore {
                 self.record_disk_write_error(error);
             }
         }
+        self.has_unnotified_entries = false;
         self.mark_stream_reset();
         self.bump_revision();
         write_result?;
@@ -362,7 +384,7 @@ impl LogStore {
                 self.entries
                     .iter()
                     .filter(|entry| !entry.is_header && !is_header_line(&entry.text))
-                    .cloned()
+                    .map(|entry| (**entry).clone())
                     .collect()
             } else {
                 Vec::new()
@@ -632,7 +654,7 @@ impl LogStore {
             include_plugins: self.include_plugins,
             last_write_error: self.last_write_error.clone(),
             latest_seq: self.next_seq,
-            lines: self.entries.iter().cloned().collect(),
+            lines: self.entries.iter().map(|entry| (**entry).clone()).collect(),
             max_file_bytes: MAX_LOG_FILE_BYTES,
             max_lines: MAX_LOG_LINES,
             metadata: self.metadata.clone(),
@@ -660,12 +682,20 @@ impl LogStore {
             || !self.enabled;
 
         let (reset, from_seq, lines) = if needs_reset {
-            (true, 0, self.entries.iter().cloned().collect())
+            (
+                true,
+                0,
+                self.entries.iter().map(|entry| (**entry).clone()).collect(),
+            )
         } else if after_seq == self.next_seq {
             (false, after_seq, Vec::new())
         } else {
             let start = self.entries.partition_point(|entry| entry.seq <= after_seq);
-            let appended: Vec<LogLineEntry> = self.entries.range(start..).cloned().collect();
+            let appended: Vec<LogLineEntry> = self
+                .entries
+                .range(start..)
+                .map(|entry| (**entry).clone())
+                .collect();
             (false, after_seq, appended)
         };
 
@@ -701,10 +731,21 @@ impl LogStore {
         }
     }
 
+    /// Clears the pending event notification flag after `CoreEvent::LogsUpdated` is emitted.
+    pub(crate) const fn clear_unnotified_entries(&mut self) {
+        self.has_unnotified_entries = false;
+    }
+
     /// Flushes and releases the cached active file writer handle without disabling logging.
     pub(crate) fn flush_and_close_active_file(&mut self) {
         self.flush_active_file();
         self.active_file = None;
+    }
+
+    /// Returns true when entries were recorded since the last `CoreEvent::LogsUpdated` emission.
+    #[must_use]
+    pub(crate) const fn has_unnotified_entries(&self) -> bool {
+        self.has_unnotified_entries
     }
 
     /// Returns true when plugin log emission is currently enabled without allocating a [`LogSource`].
@@ -836,6 +877,7 @@ impl LogStore {
         }
         self.active_file_path = None;
         self.cleaned_disabled_directory = DisabledCleanupState::Cleaned(self.log_directory.clone());
+        self.has_unnotified_entries = false;
         self.mark_stream_reset();
         self.bump_revision();
     }
@@ -1037,7 +1079,7 @@ impl LogStore {
         self.crash_count = self.crash_count.saturating_add(delta.crashes);
         increment_plugin_source_count(&mut self.plugin_source_counts, &entry);
         self.line_bytes.push_back(line_length);
-        self.entries.push_back(entry);
+        self.entries.push_back(Arc::new(entry));
     }
 
     /// Records a sanitized disk persistence failure counter and diagnostic string without throwing.
@@ -1094,6 +1136,7 @@ impl LogStore {
                 self.record_disk_write_error(&error);
             }
         }
+        self.has_unnotified_entries = true;
         self.bump_revision();
     }
 
@@ -1186,6 +1229,7 @@ impl LogStore {
             .entries
             .drain(..)
             .filter(|entry| !entry.is_header && !is_header_line(&entry.text))
+            .map(Arc::unwrap_or_clone)
             .collect();
         self.line_bytes.clear();
         self.plugin_source_counts.clear();
@@ -1209,7 +1253,7 @@ impl LogStore {
         let Some(path) = self.active_file_path.as_deref() else {
             return Ok(());
         };
-        let entry_refs: Vec<&LogLineEntry> = self.entries.iter().collect();
+        let entry_refs: Vec<&LogLineEntry> = self.entries.iter().map(Arc::as_ref).collect();
         write_full_log_file(path, &entry_refs, self.buffer_bytes)?;
         self.last_write_error = None;
         Ok(())
@@ -2558,5 +2602,62 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_queue_retains_2048_entries_and_emits_coalesced_drop_warning_on_overflow() {
+        let mut store = LogStore::new();
+        store.configure_from_settings(true, LogLevel::Trace, true);
+        store.clear_unnotified_entries();
+
+        let queue = DeferredLogQueue::new(store.filter_gate());
+        assert!(queue.start_trace_span().is_active());
+
+        let total_sent = MAX_DEFERRED_LOG_ENTRIES + 7;
+        for index in 0..total_sent {
+            assert!(queue.record_lazy(
+                LogLevel::Trace,
+                LogSubsystem::Index,
+                "index.deferred.item",
+                None,
+                |fields| {
+                    fields.insert("idx".to_owned(), index.to_string());
+                },
+            ));
+        }
+
+        assert!(queue.drain_into(&mut store));
+        assert!(
+            store.has_unnotified_entries(),
+            "draining deferred entries must mark unnotified entries pending"
+        );
+        store.clear_unnotified_entries();
+        assert!(!store.has_unnotified_entries());
+
+        let snapshot = store.snapshot();
+        let drop_warnings: Vec<&LogLineEntry> = snapshot
+            .lines
+            .iter()
+            .filter(|entry| entry.event.as_deref() == Some("logging.deferred.dropped"))
+            .collect();
+        assert_eq!(
+            drop_warnings.len(),
+            1,
+            "deferred queue overflow must emit exactly one coalesced drop warning"
+        );
+        assert_eq!(
+            drop_warnings[0].fields.get("dropped").map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            drop_warnings[0].fields.get("capacity").map(String::as_str),
+            Some("2048")
+        );
+        let drained_items = snapshot
+            .lines
+            .iter()
+            .filter(|entry| entry.event.as_deref() == Some("index.deferred.item"))
+            .count();
+        assert_eq!(drained_items, MAX_DEFERRED_LOG_ENTRIES);
     }
 }

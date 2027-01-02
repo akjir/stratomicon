@@ -98,22 +98,112 @@ export function bindBlockAbortCleanup(host, state, signal, disposeHost) {
 }
 
 /**
- * Builds one checkbox control for boolean `.nom` block fields (`loop`, `muted`).
+ * Builds one `role="switch"` bubble toggle control for boolean `.nom` block fields (`loop`, `muted`)
+ * via `context.ui.components.createToggle` (with a matching `.skit-toggle` fallback), exposing
+ * `.checked` getter/setter and `"change"` event compatibility on the switch button.
  * @param {Document} documentObject DOM factory.
- * @param {string} labelText Checkbox label.
+ * @param {string} labelText Toggle label.
  * @param {boolean} checked Initial checked state.
- * @returns {{ checkbox: HTMLInputElement, label: HTMLLabelElement }}
+ * @param {Readonly<StratomiconUiApi> | null} [ui] Optional host UI kit.
+ * @param {AbortSignal | null} [signal] Optional lifecycle abort signal.
+ * @returns {{ button: HTMLButtonElement & { checked: boolean }, checkbox: HTMLButtonElement & { checked: boolean }, label: HTMLElement, root: HTMLElement }}
  */
-export function buildBlockCheckboxControl(documentObject, labelText, checked) {
-    const label = documentObject.createElement("label");
-    label.className = "settings-checkbox-toggle video-block-checkbox";
-    const checkbox = documentObject.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = checked;
-    const text = documentObject.createElement("span");
-    text.textContent = labelText;
-    label.append(checkbox, text);
-    return { checkbox, label };
+export function buildBlockCheckboxControl(
+    documentObject,
+    labelText,
+    checked,
+    ui = null,
+    signal = null
+) {
+    const dispatchToggleChange = (targetButton) => {
+        if (typeof targetButton?.dispatchEvent !== "function") {
+            return;
+        }
+        const changeEvent =
+            typeof globalThis.Event === "function"
+                ? new Event("change", { bubbles: true })
+                : /** @type {Event} */ (/** @type {unknown} */ ({ bubbles: true, type: "change" }));
+        targetButton.dispatchEvent(changeEvent);
+    };
+
+    /** @type {UiToggleHandle} */
+    let toggleHandle;
+    if (typeof ui?.components?.createToggle === "function") {
+        toggleHandle = ui.components.createToggle(documentObject, {
+            ariaLabel: labelText,
+            checked: Boolean(checked),
+            className: "video-block-checkbox",
+            label: labelText,
+            onChange: () => {
+                dispatchToggleChange(toggleHandle.button);
+            },
+            signal: signal ?? undefined,
+        });
+    } else {
+        let isOn = Boolean(checked);
+        const root = documentObject.createElement("div");
+        root.className = "skit-toggle-row video-block-checkbox";
+        const info = documentObject.createElement("div");
+        info.className = "skit-toggle-info";
+        const labelSpan = documentObject.createElement("span");
+        labelSpan.className = "skit-toggle-label";
+        labelSpan.textContent = labelText;
+        info.appendChild(labelSpan);
+
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.className = "skit-toggle";
+        button.setAttribute("role", "switch");
+        button.setAttribute("aria-label", labelText);
+        button.setAttribute("aria-checked", String(isOn));
+        const thumb = documentObject.createElement("span");
+        thumb.className = "skit-toggle-thumb";
+        button.appendChild(thumb);
+        button.addEventListener(
+            "click",
+            () => {
+                if (button.disabled) {
+                    return;
+                }
+                isOn = !isOn;
+                button.setAttribute("aria-checked", String(isOn));
+                dispatchToggleChange(button);
+            },
+            { signal: signal ?? undefined }
+        );
+        root.append(info, button);
+        toggleHandle = {
+            button,
+            isChecked: () => isOn,
+            root,
+            setChecked(next) {
+                isOn = Boolean(next);
+                button.setAttribute("aria-checked", String(isOn));
+            },
+            setDisabled(next) {
+                button.disabled = Boolean(next);
+            },
+        };
+    }
+
+    const switchButton = /** @type {HTMLButtonElement & { checked: boolean }} */ (
+        /** @type {unknown} */ (toggleHandle.button)
+    );
+    Object.defineProperty(switchButton, "checked", {
+        configurable: true,
+        get() {
+            return toggleHandle.isChecked();
+        },
+        set(nextValue) {
+            toggleHandle.setChecked(Boolean(nextValue));
+        },
+    });
+    return {
+        button: switchButton,
+        checkbox: switchButton,
+        label: toggleHandle.root,
+        root: toggleHandle.root,
+    };
 }
 
 /**

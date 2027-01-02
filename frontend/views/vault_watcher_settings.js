@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM `Live vault watcher` settings section rendered inside `Settings -> File handling`
+ * Safe-DOM `Live vault watcher` settings section rendered inside `Settings -> Vault & storage`
  * on desktop platforms where `PlatformCapabilities.vaultWatcherSupported` is `true` (Windows and
  * Linux). Hidden on Android and standalone HTTP browsers.
  */
@@ -11,7 +11,7 @@ import { createBadge, createCard, createToggle } from "../stratomicon-ui/compone
 
 /**
  * Creates a reusable safe-DOM `Live vault watcher` section controller for
- * `Settings -> File handling`.
+ * `Settings -> Vault & storage`.
  * @param {Document} documentObject DOM document factory.
  * @param {{
  *   onToggle?: (enabled: boolean) => void,

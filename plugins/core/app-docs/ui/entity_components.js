@@ -8,6 +8,7 @@
 
 import {
     bindRoleLinkActivation,
+    createAppDocsToggle,
     mountEntityBlockSlots,
     preventMouseDownFocusLoss,
     resolveEntityLookup,
@@ -163,7 +164,7 @@ export function renderTemplateEntityView(host, pluginContext) {
     ) {
         mountHeaderMetaSlot(documentObject, entity, nom, null, false);
         existingState.templateHeaderSlot.replaceChildren(
-            buildTemplateHeaderCard(documentObject, entity, nom)
+            buildTemplateHeaderCard(documentObject, entity, nom, pluginContext.ui ?? null)
         );
         if (blocks.length === 0) {
             syncEmptyBlocksHint(existingState.blocksHost, Boolean(nom.readOnly), "template");
@@ -175,7 +176,9 @@ export function renderTemplateEntityView(host, pluginContext) {
     mountHeaderMetaSlot(documentObject, entity, nom, fragment, false);
     const templateHeaderSlot = documentObject.createElement("div");
     templateHeaderSlot.className = "template-header-slot";
-    templateHeaderSlot.appendChild(buildTemplateHeaderCard(documentObject, entity, nom));
+    templateHeaderSlot.appendChild(
+        buildTemplateHeaderCard(documentObject, entity, nom, pluginContext.ui ?? null)
+    );
     fragment.appendChild(templateHeaderSlot);
 
     const extraSection = buildUnrecognizedFieldsSection(
@@ -509,9 +512,10 @@ function buildInlineTagsSection(documentObject, entity, nom) {
  * @param {Document} documentObject DOM document factory.
  * @param {NomEntity} entity Template entity AST.
  * @param {NomHandlerViewContext} nom Entity view context.
+ * @param {Readonly<StratomiconUiApi> | null} [ui] Optional host `STRAT-UI` kit.
  * @returns {HTMLDivElement}
  */
-function buildTemplateHeaderCard(documentObject, entity, nom) {
+function buildTemplateHeaderCard(documentObject, entity, nom, ui = null) {
     const card = documentObject.createElement("div");
     card.className = "template-meta-bar";
 
@@ -745,31 +749,30 @@ function buildTemplateHeaderCard(documentObject, entity, nom) {
         defaultsGrid.append(folderWrap, patternWrap);
         card.append(defaultsGrid, validationNote);
 
-        const fixedToggleLabel = documentObject.createElement("label");
-        fixedToggleLabel.className = "template-fixed-toggle";
-        const fixedCheckbox = documentObject.createElement("input");
-        fixedCheckbox.type = "checkbox";
-        fixedCheckbox.className = "template-fixed-all-checkbox";
-        fixedCheckbox.checked = isStructureLocked;
-        fixedCheckbox.setAttribute("aria-label", "Lock document structure");
-        fixedCheckbox.addEventListener("change", () => {
-            if (!nom.file) {
-                return;
-            }
-            const nextFile = cloneNomAst(nom.file);
-            if (!setEntityFixedAll(nextFile.entity, Boolean(fixedCheckbox.checked))) {
-                fixedCheckbox.checked = isStructureLocked;
-                return;
-            }
-            nom.onMutateFile?.(nextFile);
+        const fixedToggle = createAppDocsToggle(documentObject, ui, {
+            ariaLabel: "Lock document structure",
+            buttonClassName: "template-fixed-all-checkbox",
+            checked: isStructureLocked,
+            className: "template-fixed-toggle",
+            label: "Lock document structure (fixed=all)",
+            onChange: (checked) => {
+                if (!nom.file) {
+                    return;
+                }
+                const nextFile = cloneNomAst(nom.file);
+                if (!setEntityFixedAll(nextFile.entity, checked)) {
+                    fixedToggle.setChecked(isStructureLocked);
+                    return;
+                }
+                nom.onMutateFile?.(nextFile);
+            },
+            title:
+                "Prevent adding, moving, or removing blocks in documents created from this template (block content stays editable; Raw .nom can unlock)",
         });
-        const fixedToggleText = documentObject.createElement("span");
-        fixedToggleText.className = "muted-note";
-        fixedToggleText.textContent = "Lock document structure (fixed=all)";
-        fixedToggleLabel.title =
-            "Prevent adding, moving, or removing blocks in documents created from this template (block content stays editable; Raw .nom can unlock)";
-        fixedToggleLabel.append(fixedCheckbox, fixedToggleText);
-        card.appendChild(fixedToggleLabel);
+        if (fixedToggle.labelNode !== null) {
+            fixedToggle.labelNode.classList.add("muted-note");
+        }
+        card.appendChild(fixedToggle.root);
 
         card.appendChild(buildTemplatePlaceholderBar(documentObject, nom));
     } else {

@@ -129,7 +129,8 @@ impl<'a> QueryService<'a> {
         Ok(files)
     }
 
-    /// Lists a paginated, optionally folder-scoped slice of non-hidden regular vault files.
+    /// Lists a paginated, optionally folder-scoped slice of non-hidden regular vault files,
+    /// discovering disk entries first and querying `SQLite` only for `.nom` files on the returned page.
     ///
     /// # Errors
     ///
@@ -138,73 +139,13 @@ impl<'a> QueryService<'a> {
         &self,
         filter: &VaultFileFilter,
     ) -> Result<VaultFilePage, CoreError> {
-        let effective_limit = filter
-            .limit
-            .unwrap_or(DEFAULT_VAULT_FILES_PAGE_LIMIT)
-            .clamp(1, MAX_VAULT_FILES_PAGE_LIMIT);
-        let effective_offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
-        let recursive = filter.recursive.unwrap_or(true);
-        let validated_prefix = match filter
-            .folder_prefix
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(raw_prefix) => {
-                let parsed = RelativeFolderPath::parse(raw_prefix)?;
-                self.files.ensure_dir_not_excluded(parsed.as_str())?;
-                Some(parsed)
+        let query = validate_vault_file_page_query(self.files, filter)?;
+        paginate_vault_files_page(self.files, &query, |nom_paths| {
+            match self.index.list_entity_path_metadata_for_paths(nom_paths) {
+                Ok(entries) => Ok(entries),
+                Err(CoreError::IndexDegraded) => Ok(Vec::new()),
+                Err(error) => Err(error),
             }
-            None => None,
-        };
-
-        let metadata_result = match validated_prefix.as_ref() {
-            Some(prefix) => self
-                .index
-                .list_entity_path_metadata_in_folder(prefix.as_str()),
-            None => self.index.list_entity_path_metadata(),
-        };
-        let metadata = match metadata_result {
-            Ok(entries) => entries,
-            Err(CoreError::IndexDegraded) => Vec::new(),
-            Err(error) => return Err(error),
-        };
-
-        let empty_meta = HashMap::new();
-        let mut all_entries = self.files.discover_files_scoped(
-            validated_prefix.as_ref().map(RelativeFolderPath::as_str),
-            recursive,
-            &empty_meta,
-        )?;
-        let total_count = all_entries.len();
-        if effective_offset >= total_count {
-            return Ok(VaultFilePage {
-                has_more: false,
-                items: Vec::new(),
-                limit: effective_limit,
-                next_cursor: None,
-                next_offset: None,
-                offset: effective_offset,
-                total_count,
-            });
-        }
-        let end_offset = effective_offset
-            .saturating_add(effective_limit)
-            .min(total_count);
-        let mut items: Vec<VaultFileEntry> =
-            all_entries.drain(effective_offset..end_offset).collect();
-        attach_sorted_entity_path_metadata_to_files(&mut items, metadata);
-        let has_more = end_offset < total_count;
-        let next_offset = has_more.then_some(end_offset);
-        let next_cursor = next_offset.map(encode_offset_cursor);
-        Ok(VaultFilePage {
-            has_more,
-            items,
-            limit: effective_limit,
-            next_cursor,
-            next_offset,
-            offset: effective_offset,
-            total_count,
         })
     }
 
@@ -275,6 +216,107 @@ impl<'a> QueryService<'a> {
             vault_path: self.files.vault_path().as_str().to_owned(),
         })
     }
+}
+
+/// Validated pagination and folder-scope parameters shared between [`QueryService`] and
+/// [`super::read_service::CoreReadSession`] vault file listings.
+pub(super) struct ValidatedVaultFilePageQuery {
+    pub(super) folder_prefix: Option<RelativeFolderPath>,
+    pub(super) limit: usize,
+    pub(super) offset: usize,
+    pub(super) recursive: bool,
+}
+
+/// Validates and clamps folder-scoped vault file pagination parameters against `files` exclusions.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when cursor syntax, folder path syntax, or exclusion checks fail.
+pub(super) fn validate_vault_file_page_query(
+    files: &FileStore,
+    filter: &VaultFileFilter,
+) -> Result<ValidatedVaultFilePageQuery, CoreError> {
+    let limit = filter
+        .limit
+        .unwrap_or(DEFAULT_VAULT_FILES_PAGE_LIMIT)
+        .clamp(1, MAX_VAULT_FILES_PAGE_LIMIT);
+    let offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
+    let recursive = filter.recursive.unwrap_or(true);
+    let folder_prefix = match filter
+        .folder_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw_prefix) => {
+            let parsed = RelativeFolderPath::parse(raw_prefix)?;
+            files.ensure_dir_not_excluded(parsed.as_str())?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    Ok(ValidatedVaultFilePageQuery {
+        folder_prefix,
+        limit,
+        offset,
+        recursive,
+    })
+}
+
+/// Discovers scoped vault files, slices the requested page, and invokes `fetch_metadata` strictly
+/// for the `.nom` paths present on that page (skipping `SQLite` entirely when the page holds zero
+/// `.nom` files or `offset >= total_count`).
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when filesystem discovery or `fetch_metadata` fails.
+pub(super) fn paginate_vault_files_page(
+    files: &FileStore,
+    query: &ValidatedVaultFilePageQuery,
+    fetch_metadata: impl FnOnce(&[&str]) -> Result<Vec<EntityPathMetadata>, CoreError>,
+) -> Result<VaultFilePage, CoreError> {
+    let empty_meta = HashMap::new();
+    let mut all_entries = files.discover_files_scoped(
+        query.folder_prefix.as_ref().map(RelativeFolderPath::as_str),
+        query.recursive,
+        &empty_meta,
+    )?;
+    let total_count = all_entries.len();
+    if query.offset >= total_count {
+        return Ok(VaultFilePage {
+            has_more: false,
+            items: Vec::new(),
+            limit: query.limit,
+            next_cursor: None,
+            next_offset: None,
+            offset: query.offset,
+            total_count,
+        });
+    }
+    let end_offset = query.offset.saturating_add(query.limit).min(total_count);
+    let mut items: Vec<VaultFileEntry> = all_entries.drain(query.offset..end_offset).collect();
+    let nom_paths: Vec<&str> = items
+        .iter()
+        .filter(|entry| entry.is_nom)
+        .map(|entry| entry.relative_path.as_str())
+        .collect();
+    if !nom_paths.is_empty() {
+        let mut metadata = fetch_metadata(&nom_paths)?;
+        metadata.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
+        attach_sorted_entity_path_metadata_to_files(&mut items, metadata);
+    }
+    let has_more = end_offset < total_count;
+    let next_offset = has_more.then_some(end_offset);
+    let next_cursor = next_offset.map(encode_offset_cursor);
+    Ok(VaultFilePage {
+        has_more,
+        items,
+        limit: query.limit,
+        next_cursor,
+        next_offset,
+        offset: query.offset,
+        total_count,
+    })
 }
 
 /// Attaches indexed `.nom` entity IDs and directives onto already-discovered vault files.

@@ -578,32 +578,32 @@ test("heading building blocks render H1 to H6 borderlessly with numbering, inlin
         assert.equal(levelSelect.querySelectorAll("option").length, 6);
         assert.equal(levelSelect.value || "2", "2");
 
-        const checkboxes = editingCard.querySelectorAll('input[type="checkbox"]');
-        assert.equal(checkboxes.length, 2, "Heading editor must expose Numbered and Continuous checkboxes");
-        const [numberedCheckbox, continuousCheckbox] = checkboxes;
-        assert.equal(numberedCheckbox.disabled, false, "Numbered enabled for H2");
-        assert.equal(numberedCheckbox.checked, false);
-        assert.equal(continuousCheckbox.disabled, true, "Continuous disabled while unnumbered");
-        assert.equal(continuousCheckbox.checked, true);
+        const switches = editingCard.querySelectorAll('button[role="switch"].skit-toggle');
+        assert.equal(switches.length, 2, "Heading editor must expose Numbered and Continuous switches");
+        const [numberedSwitch, continuousSwitch] = switches;
+        assert.equal(numberedSwitch.disabled, false, "Numbered enabled for H2");
+        assert.equal(numberedSwitch.checked, false);
+        assert.equal(continuousSwitch.disabled, true, "Continuous disabled while unnumbered");
+        assert.equal(continuousSwitch.checked, true);
 
-        // Switching to H4 disables both checkboxes and exposes subtle note
+        // Switching to H4 disables both switches and exposes subtle note
         levelSelect.value = "4";
         levelSelect.dispatchEvent({ type: "change" });
-        assert.equal(numberedCheckbox.disabled, true, "Numbered must disable for H4");
-        assert.equal(continuousCheckbox.disabled, true, "Continuous must disable for H4");
+        assert.equal(numberedSwitch.disabled, true, "Numbered must disable for H4");
+        assert.equal(continuousSwitch.disabled, true, "Continuous must disable for H4");
         assert.ok(
             editingCard.textContent.includes("Numbering applies to H1 to H3."),
             "Heading editor must show subtle note for H4..H6"
         );
 
-        // Switching back to H3 enables Numbered; checking Numbered enables Continuous
+        // Switching back to H3 enables Numbered; toggling Numbered enables Continuous
         levelSelect.value = "3";
         levelSelect.dispatchEvent({ type: "change" });
-        assert.equal(numberedCheckbox.disabled, false);
-        assert.equal(continuousCheckbox.disabled, true);
-        numberedCheckbox.checked = true;
-        numberedCheckbox.dispatchEvent({ type: "change" });
-        assert.equal(continuousCheckbox.disabled, false);
+        assert.equal(numberedSwitch.disabled, false);
+        assert.equal(continuousSwitch.disabled, true);
+        numberedSwitch.checked = true;
+        numberedSwitch.dispatchEvent({ type: "change" });
+        assert.equal(continuousSwitch.disabled, false);
 
         const headingInput = editingCard.querySelector('input[type="text"]');
         assert.ok(headingInput, "Heading editor must expose heading text input");

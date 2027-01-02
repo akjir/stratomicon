@@ -6,8 +6,8 @@ import test from "node:test";
 
 import { queryShellElements } from "../../frontend/shell/dom.js";
 import { createCacheSettingsSection } from "../../frontend/views/cache_settings.js";
-import { createSettingsFileHandlingController } from "../../frontend/views/file_handling.js";
 import { createShellSettingsController } from "../../frontend/views/settings.js";
+import { createSettingsVaultStorageController } from "../../frontend/views/vault_storage_settings.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 
 function createDeferred() {
@@ -110,7 +110,7 @@ test("createCacheSettingsSection renders Sentence-case stats, clears persistent/
     assert.equal(errorEl.textContent, "Disk unavailable.");
 });
 
-test("refreshFileHandlers discards stale responses across overlapping refreshes, cache clear, and vault revision changes", async () => {
+test("refreshVaultStorage discards stale responses across overlapping refreshes, cache clear, and vault revision changes", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const container = doc.createElement("div");
     doc.body.appendChild(container);
@@ -170,16 +170,16 @@ test("refreshFileHandlers discards stale responses across overlapping refreshes,
         vaultWatchSupported: false,
     };
 
-    const controller = createSettingsFileHandlingController({
-        elements: { fileHandlingListContainer: container },
+    const controller = createSettingsVaultStorageController({
+        elements: { vaultStorageSettingsContainer: container },
         formatError: (error) => String(error),
         onNotify() {},
         state,
     });
 
-    // 1. Overlapping refreshFileHandlers: newer response wins; slower older response is ignored.
-    const olderRefresh = controller.refreshFileHandlers();
-    const newerRefresh = controller.refreshFileHandlers();
+    // 1. Overlapping refreshVaultStorage: newer response wins; slower older response is ignored.
+    const olderRefresh = controller.refreshVaultStorage();
+    const newerRefresh = controller.refreshVaultStorage();
     secondStatsDeferred.resolve(makeCacheStats(5, 50_000));
     await newerRefresh;
     assert.equal(state.cacheStats?.persistentEntries, 5);
@@ -189,7 +189,7 @@ test("refreshFileHandlers discards stale responses across overlapping refreshes,
     assert.equal(
         state.cacheStats?.persistentEntries,
         5,
-        "stale earlier refreshFileHandlers response must not overwrite fresher cacheStats"
+        "stale earlier refreshVaultStorage response must not overwrite fresher cacheStats"
     );
 
     // 2. Stale vault revision while handleClearApplicationCache is in flight resets buttons via re-render.
@@ -214,7 +214,7 @@ test("refreshFileHandlers discards stale responses across overlapping refreshes,
     );
 });
 
-test("createShellSettingsController resets cache state and refreshes stats on vault switch while on file_handling tab", async () => {
+test("createShellSettingsController resets cache state and refreshes stats on vault switch while on vault_storage tab", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const elements = queryShellElements(doc);
     let activeVaultStats = makeCacheStats(3, 30_000);
@@ -250,17 +250,19 @@ test("createShellSettingsController resets cache state and refreshes stats on va
     });
 
     settings.setRestoreWorkspaceState(true, true, "/vaults/a");
-    settings.openSettings("file_handling");
+    settings.openSettings("vault_storage");
     await flushMicrotasks();
 
+    const vaultStorageContainer = doc.getElementById("vault-storage-settings-container");
+    assert.equal(vaultStorageContainer !== null, true);
     const statsBefore =
-        elements.fileHandlingListContainer.querySelector("[data-persistent-cache-stats]")
+        vaultStorageContainer.querySelector("[data-persistent-cache-stats]")
             ?.textContent ?? "";
     assert.equal(statsBefore.includes("3 entries"), true);
     assert.equal(statsReads, 1);
 
     // Begin clearing on Vault A so clear buttons enter busy state.
-    const clearButton = elements.fileHandlingListContainer.querySelector(
+    const clearButton = vaultStorageContainer.querySelector(
         '[data-action="clear-persistent-cache"]'
     );
     assert.equal(clearButton !== null, true);
@@ -268,7 +270,7 @@ test("createShellSettingsController resets cache state and refreshes stats on va
     await flushMicrotasks();
     assert.equal(Boolean(clearButton.disabled), true);
 
-    // Switch to Vault B while still on File handling: busy state must clear and Vault B stats load.
+    // Switch to Vault B while still on Vault & storage: busy state must clear and Vault B stats load.
     activeVaultStats = makeCacheStats(7, 70_000);
     settings.setRestoreWorkspaceState(true, true, "/vaults/b");
     await flushMicrotasks();
@@ -279,12 +281,12 @@ test("createShellSettingsController resets cache state and refreshes stats on va
         "vault switch must clear busy cacheClearingScope immediately"
     );
     const statsAfter =
-        elements.fileHandlingListContainer.querySelector("[data-persistent-cache-stats]")
+        vaultStorageContainer.querySelector("[data-persistent-cache-stats]")
             ?.textContent ?? "";
     assert.equal(
         statsAfter.includes("7 entries"),
         true,
-        "vault switch while on file_handling tab must reload fresh vault cache stats"
+        "vault switch while on vault_storage tab must reload fresh vault cache stats"
     );
     assert.equal(statsReads >= 2, true);
 

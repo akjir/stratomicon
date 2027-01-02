@@ -41,11 +41,13 @@ impl<'a> EventLogSink<'a> {
             .emit_and_notify(self.vault_epoch, self.active_source, event);
     }
 
-    /// Emits [`CoreEvent::LogsUpdated`] when `recorded` is true using `O(1)` cached counters.
+    /// Emits [`CoreEvent::LogsUpdated`] when `recorded` is true or deferred/read-only entries are
+    /// pending notification, using `O(1)` cached counters.
     pub(crate) fn emit_log_update_if_recorded(&mut self, recorded: bool) {
-        if !recorded {
+        if !recorded && !self.logger.has_unnotified_entries() {
             return;
         }
+        self.logger.clear_unnotified_entries();
         let counts = self.logger.summary_counts();
         self.emit(CoreEvent::LogsUpdated {
             crash_count: counts.crash_count,
@@ -80,5 +82,13 @@ impl<'a> EventLogSink<'a> {
         let recorded = self.logger.record(level, source, event, &fields, message);
         self.emit_log_update_if_recorded(recorded);
         recorded
+    }
+}
+
+impl Drop for EventLogSink<'_> {
+    fn drop(&mut self) {
+        if self.logger.has_unnotified_entries() {
+            self.emit_log_update_if_recorded(false);
+        }
     }
 }

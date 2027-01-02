@@ -604,6 +604,44 @@
                 ]
             },
             {
+                "label": "Build: Linux desktop (dist/linux)",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/build-linux.sh"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Install: Linux desktop (~/.local)",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/install-linux.sh"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
                 "label": "Build: Android APK (debug)",
                 "type": "shell",
                 "command": "bash",

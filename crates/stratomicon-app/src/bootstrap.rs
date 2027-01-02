@@ -6,10 +6,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
-use std::fs::{self, Metadata};
+use std::fs;
 use std::io::{Error as IoError, ErrorKind};
-#[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -39,6 +37,7 @@ use crate::core_plugins::{
 use crate::credentials::build_desktop_host_secret_store;
 use crate::dto::CoreEventEnvelopeDto;
 use crate::error::IpcError;
+use crate::fs_open_flags::is_symlink_or_reparse_point;
 use crate::ipc::AppState;
 #[cfg(not(target_os = "android"))]
 use crate::window_state::{
@@ -75,10 +74,6 @@ const RELEASE_STORAGE_DIRECTORY_NAME: &str = "stratomicon";
 
 /// Synthetic resync reason emitted when the bounded Tauri IPC event bridge drops events on bursts.
 const STREAM_LAGGED_RESYNC_REASON: &str = "stream_lagged";
-
-/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
-#[cfg(windows)]
-const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Origin of the on-disk directory used to load and verify bundled Core plugins.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,13 +132,17 @@ impl EventBridgeQueue {
     }
 }
 
-/// Mutex-protected queue buffer, lag flag, monotonic cursor, and disconnect marker.
+/// Mutex-protected raw queue buffer, lag flag, monotonic cursor, and disconnect marker.
+///
+/// Stores raw [`CoreEventEnvelope`] values so producer callbacks running under `Mutex<CoreApi>`
+/// avoid DTO allocation and conversion; [`CoreEventEnvelopeDto`] conversion happens off-lock on
+/// the `"stratomicon-event-bridge"` thread.
 struct EventBridgeQueueInner {
     closed: bool,
     lagged: bool,
     latest_sequence: u64,
     latest_vault_epoch: u64,
-    pending: VecDeque<CoreEventEnvelopeDto>,
+    pending: VecDeque<CoreEventEnvelope>,
 }
 
 impl EventBridgeQueueInner {
@@ -171,10 +170,10 @@ impl EventBridgeReceiver {
     }
 
     /// Blocks until events, a lag flag, or sender closure arrives, atomically draining queued
-    /// events and capturing any synthetic `resync_required` envelope without losing wakeups.
+    /// raw envelopes and capturing any synthetic `resync_required` envelope without losing wakeups.
     fn recv_batch(
         &self,
-        batch: &mut VecDeque<CoreEventEnvelopeDto>,
+        batch: &mut VecDeque<CoreEventEnvelope>,
         last_sequence: &mut u64,
         last_vault_epoch: &mut u64,
     ) -> EventBridgeBatchStatus {
@@ -225,8 +224,8 @@ struct EventBridgeSender {
 }
 
 impl EventBridgeSender {
-    /// Enqueues one event DTO if below capacity and not lagged, otherwise records overflow lag,
-    /// waking the consumer atomically under the shared queue mutex.
+    /// Enqueues one raw [`CoreEventEnvelope`] if below capacity and not lagged, deferring
+    /// [`CoreEventEnvelopeDto`] conversion off the `Mutex<CoreApi>` critical section.
     fn enqueue(&self, envelope: &CoreEventEnvelope) {
         let Ok(mut guard) = self.queue.state.lock() else {
             return;
@@ -237,9 +236,7 @@ impl EventBridgeSender {
         guard.latest_sequence = guard.latest_sequence.max(envelope.seq);
         guard.latest_vault_epoch = guard.latest_vault_epoch.max(envelope.vault_epoch);
         if !guard.lagged && guard.pending.len() < self.queue.capacity {
-            guard
-                .pending
-                .push_back(CoreEventEnvelopeDto::from(envelope.clone()));
+            guard.pending.push_back(envelope.clone());
         } else {
             guard.lagged = true;
         }
@@ -497,11 +494,17 @@ where
 
 /// Discovers and loads bundled Core plugins strictly verified against the compiled SHA-256 whitelist.
 pub(crate) fn initialize_core_plugins(app_handle: &AppHandle) {
+    let state = app_handle.state::<AppState>();
     let Some(source) = resolve_core_plugins_source(app_handle) else {
-        commands::log_debug("plugin", "No bundled core plugins directory found.");
+        let _ = state.core().log_event_lazy(
+            LogLevel::Debug,
+            LogSubsystem::Plugin,
+            "plugin.core_dir.missing",
+            None,
+            |_| {},
+        );
         return;
     };
-    let state = app_handle.state::<AppState>();
     let whitelist = match build_core_plugin_whitelist() {
         Ok(list) => list,
         Err(error) => {
@@ -878,19 +881,6 @@ const fn is_corrupt_settings_content_error(error: &CoreBridgeError) -> bool {
     )
 }
 
-/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
-fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        metadata.file_type().is_symlink()
-            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
 /// Loads Core plugins from `source`, force-rematerializing once when a cached bundle was corrupted
 /// or is missing any allowlisted Core plugin directory or `plugin.nom` manifest.
 fn load_verified_core_plugins(
@@ -938,15 +928,16 @@ fn record_core_plugin_load_diagnostics(
 ) {
     match result {
         Ok(report) => {
-            if commands::is_debug_logging_enabled() {
-                commands::log_debug(
-                    "plugin",
-                    &format!(
-                        "Verified and loaded {} bundled core plugin(s).",
-                        report.loaded_ids.len()
-                    ),
-                );
-            }
+            let loaded_count = report.loaded_ids.len();
+            let _ = state.core().log_event_lazy(
+                LogLevel::Debug,
+                LogSubsystem::Plugin,
+                "plugin.core_loaded",
+                None,
+                |fields| {
+                    fields.insert("count".to_owned(), loaded_count.to_string());
+                },
+            );
             for rejected in &report.rejected {
                 let sanitized_id = sanitize_stderr_text(&rejected.plugin_id);
                 let sanitized_reason = sanitize_stderr_text(rejected.reason_code);
@@ -1162,8 +1153,8 @@ where
     while let EventBridgeBatchStatus::Ready { resync } =
         receiver.recv_batch(&mut batch, &mut last_sequence, &mut last_vault_epoch)
     {
-        for envelope in batch.drain(..) {
-            emit_envelope(envelope);
+        for raw_envelope in batch.drain(..) {
+            emit_envelope(CoreEventEnvelopeDto::from(raw_envelope));
         }
         if let Some(resync_envelope) = resync {
             emit_envelope(*resync_envelope);
@@ -1460,15 +1451,6 @@ mod tests {
         assert!(!should_sync_window_frame_for_event(
             &CoreEventDto::PluginsChanged
         ));
-    }
-
-    #[test]
-    fn debug_log_value_matches_case_insensitively() {
-        assert!(commands::is_debug_log_value(Some("debug")));
-        assert!(commands::is_debug_log_value(Some("  DEBUG  ")));
-        assert!(!commands::is_debug_log_value(Some("info")));
-        assert!(!commands::is_debug_log_value(Some("")));
-        assert!(!commands::is_debug_log_value(None));
     }
 
     #[test]

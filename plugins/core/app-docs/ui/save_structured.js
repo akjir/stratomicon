@@ -7,12 +7,18 @@
  */
 
 import {
+    SLOW_DOCS_OP_WARN_MS,
+    logDocsDiagnostic,
+    measureDurationMs,
+    nowPerformanceMs,
+    scheduleRuntimeTimer,
+} from "./app_docs_runtime.js";
+import {
     applyEntityDetailCatalogDelta,
     applyEntityMovedCatalogDelta,
     commitCatalogDeltaUi,
 } from "./catalog_store.js";
 import { getPanesForDocument } from "./document_pane_sync.js";
-import { scheduleRuntimeTimer } from "./app_docs_runtime.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import {
     buildRenamedRelativePath,
@@ -584,6 +590,7 @@ async function persistInlineAutoSave(
     const liveCommittedAutoSaveFile =
         resolveCommittedEntityFile(runtime, pane, targetEntityId, doc) ?? pane.activeDetail.file;
     const beforeAutoSaveFile = cloneNomFile(liveCommittedAutoSaveFile);
+    const saveStartMs = nowPerformanceMs(runtime);
     try {
         const patched = await tryExecuteStructuredPatch(
             transport,
@@ -596,6 +603,23 @@ async function persistInlineAutoSave(
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return false;
         }
+        const durationMs = measureDurationMs(runtime, saveStartMs);
+        logDocsDiagnostic(
+            runtime,
+            durationMs >= SLOW_DOCS_OP_WARN_MS ? "warn" : "trace",
+            "docs.save_structured",
+            null,
+            {
+                action: patched ? "autosave_patch" : "autosave",
+                blockCount: Array.isArray(saved.file?.entity?.blocks)
+                    ? saved.file.entity.blocks.length
+                    : 0,
+                duration_ms: durationMs,
+                entityId: targetEntityId,
+                paneId: pane.paneId,
+                status: "ok",
+            }
+        );
         const paneOwnsTarget =
             isPaneMounted(runtime, pane) &&
             pane.activeDetail?.file.entity.id === targetEntityId;
@@ -736,6 +760,7 @@ async function persistStructuredSnapshot(
     }
     const activeSaveSeq = attempt.saveSeq;
     const changeGroupId = saveOptions.changeGroupId ?? null;
+    const saveStartMs = nowPerformanceMs(runtime);
     try {
         const patched = await tryExecuteStructuredPatch(
             transport,
@@ -752,6 +777,23 @@ async function persistStructuredSnapshot(
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return false;
         }
+        const durationMs = measureDurationMs(runtime, saveStartMs);
+        logDocsDiagnostic(
+            runtime,
+            durationMs >= SLOW_DOCS_OP_WARN_MS ? "warn" : "trace",
+            "docs.save_structured",
+            null,
+            {
+                action: patched ? "patch" : "save",
+                blockCount: Array.isArray(saved.file?.entity?.blocks)
+                    ? saved.file.entity.blocks.length
+                    : 0,
+                duration_ms: durationMs,
+                entityId: targetEntityId,
+                paneId: pane.paneId,
+                status: "ok",
+            }
+        );
         const paneOwnsTarget =
             isPaneMounted(runtime, pane) &&
             pane.activeDetail?.file.entity.id === targetEntityId;

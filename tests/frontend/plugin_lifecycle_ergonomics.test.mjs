@@ -541,7 +541,37 @@ test("Pass 5 hardening: media URL scheme/MIME safety, vault watch overflow cap, 
     const vaultFallback = await pool.acquire({ kind: "vault", relativePath: "notes/x.bin" });
     assert.equal(vaultFallback?.isBlob, true);
     assert.equal(vaultFallback?.mimeType, "application/octet-stream");
-    assert.deepEqual(createdBlobs, ["application/octet-stream"]);
+    // Unverified image/svg+xml and text/xml are blocked unless validateDecodedBytes approves;
+    // maxBase64Bytes rejects oversized payloads and validateDecodedBytes rejects invalid headers.
+    const xmlNeutralized = await pool.acquire({
+        kind: "vault",
+        mimeType: "image/svg+xml",
+        relativePath: "notes/evil.svg",
+    });
+    assert.equal(xmlNeutralized?.mimeType, "application/octet-stream");
+    const capRejected = await pool.acquire({
+        kind: "vault",
+        maxBase64Bytes: 1,
+        relativePath: "notes/too-large.bin",
+    });
+    assert.equal(capRejected, null);
+    const magicRejected = await pool.acquire({
+        kind: "vault",
+        relativePath: "notes/not-pdf.pdf",
+        validateDecodedBytes: () => null,
+    });
+    assert.equal(magicRejected, null);
+    const verifiedSvg = await pool.acquire({
+        kind: "vault",
+        relativePath: "notes/verified.svg",
+        validateDecodedBytes: () => "image/svg+xml",
+    });
+    assert.equal(verifiedSvg?.mimeType, "image/svg+xml");
+    assert.deepEqual(createdBlobs, [
+        "application/octet-stream",
+        "application/octet-stream",
+        "image/svg+xml",
+    ]);
     pool.dispose();
     assert.equal(registeredCleanups.size, 0);
 

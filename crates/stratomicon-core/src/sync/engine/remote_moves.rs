@@ -16,7 +16,7 @@ use crate::sync::handler::ReconcileResult;
 use crate::sync::remote::{PutCondition, RemoteError, RemoteEtag};
 use crate::sync::store::PersistentBaselineEntry;
 
-use super::rollback::{RemoteIntegrityCheck, RemoteIntegrityOutcome};
+use super::rollback::{LocalBytesSource, RemoteIntegrityCheck, RemoteIntegrityOutcome};
 use super::types::{
     extract_move_cycle, rebuild_conflict_with_paths, AnchoredRemoteDeleteOp, CompletedRemoteMove,
     LazyLocalRead, PreparedRemoteCycleMove, RebuiltConflictPaths, ReconcileBytesParams,
@@ -328,32 +328,22 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         let Some(remote_download) = self.fetch_remote(remote_dest, false)? else {
             return Ok(());
         };
-        let remote_bytes = remote_download.object.bytes.clone();
-        let remote_etag = remote_download.object.meta.etag.clone();
-        let remote_parsed = remote_download.parsed_nom.clone();
+        let remote_bytes = remote_download.object.bytes.as_slice();
+        let remote_etag = &remote_download.object.meta.etag;
+        let remote_parsed = &remote_download.parsed_nom;
 
         // Layer 1 corruption + Layer B/C rollback gate before touching local or remote state.
-        let local_conflict_bytes = if remote_parsed.is_err()
-            || base_entry.has_prior_etag(&remote_etag)
-            || self.check_nom_timestamp_rollback(
-                base_entry,
-                remote_parsed.as_ref().ok().and_then(Option::as_ref),
-            )? {
-            self.load_local_bytes_for_conflict(base_path)?
-        } else {
-            None
-        };
         let integrity = self.check_remote_corruption_or_rollback(RemoteIntegrityCheck {
             base_bytes: None,
             base_entry: Some(base_entry),
             check_corruption: true,
             entity_id: Some(entity_id.to_owned()),
-            local_bytes: local_conflict_bytes.as_deref(),
+            local_bytes: LocalBytesSource::LazyPath(base_path),
             local_path: Some(base_path.to_owned()),
             relative_path: base_path,
-            remote_bytes: &remote_bytes,
-            remote_etag: &remote_etag,
-            remote_parsed: &remote_parsed,
+            remote_bytes,
+            remote_etag,
+            remote_parsed,
             remote_path: Some(remote_dest.to_owned()),
             rollback_detail_etag: "Remote object regressed to an older backup path and revision; newer local file preserved.",
             rollback_detail_timestamp: "Remote object regressed to an older backup path and revision; newer local file preserved.",
@@ -372,8 +362,8 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 entity_id,
                 remote_dest,
                 base_bytes.as_deref(),
-                &remote_bytes,
-                &remote_etag,
+                remote_bytes,
+                remote_etag,
             )?;
             return Ok(());
         }
@@ -401,7 +391,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         local_bytes: local_bytes.as_deref(),
                         local_path: Some(base_path.to_owned()),
                         relative_path: base_path,
-                        remote_bytes: Some(&remote_bytes),
+                        remote_bytes: Some(remote_bytes),
                         remote_etag: Some(remote_etag.as_str().to_owned()),
                         remote_path: Some(remote_dest.to_owned()),
                     });
@@ -409,7 +399,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         report,
                         base_bytes.as_deref(),
                         local_bytes.as_deref(),
-                        Some(&remote_bytes),
+                        Some(remote_bytes),
                     )?;
                     self.handled_paths.insert(base_path.to_owned());
                     self.handled_paths.insert(remote_dest.to_owned());
@@ -440,17 +430,17 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         entity_id,
                         remote_dest,
                         base_bytes.as_deref(),
-                        &remote_bytes,
-                        &remote_etag,
+                        remote_bytes,
+                        remote_etag,
                     )?;
                     return Ok(());
                 }
                 Err(error) => return Err(SyncError::Core(error)),
             };
-            if moved.raw_nom.as_bytes() != remote_bytes.as_slice() {
+            if moved.raw_nom.as_bytes() != remote_bytes {
                 let moved_rev = Revision::from_bytes(moved.raw_nom.as_bytes());
                 let write_outcome = self.core_access.with_core(|core| {
-                    Ok(core.apply_sync_write(remote_dest, &remote_bytes, Some(&moved_rev)))
+                    Ok(core.apply_sync_write(remote_dest, remote_bytes, Some(&moved_rev)))
                 })?;
                 match write_outcome {
                     Ok(_) => {}
@@ -470,9 +460,9 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             self.finish_remote_move_state(CompletedRemoteMove {
                 base_entry,
                 base_path,
-                committed_bytes: &remote_bytes,
+                committed_bytes: remote_bytes,
                 entity_id,
-                final_etag: remote_etag,
+                final_etag: remote_etag.clone(),
                 remote_dest,
                 source_reused_by_move,
                 was_merged: false,
@@ -493,13 +483,12 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         };
         let base_bytes = self.load_baseline_bytes(Some(base_entry))?;
         let max_attempts = self.engine.max_publish_attempts();
-        let mut current_remote_bytes = remote_bytes;
-        let mut current_remote_etag = remote_etag;
+        let mut current_remote_download = remote_download;
         let mut initial_attempt = 1usize;
 
         // Fast path: remote ETag matches baseline (either remote moved without changing bytes or
         // user resolved a previous move-merge conflict via KeepLocal/ApplyManualMerge/KeepBoth).
-        if current_remote_etag == base_entry.remote_etag {
+        if current_remote_download.object.meta.etag == base_entry.remote_etag {
             if !self.verify_live_local_revision(base_path, &local_revision)? {
                 self.summary.deferred_local_occ.push(base_path.to_owned());
                 self.handled_paths.insert(base_path.to_owned());
@@ -512,15 +501,15 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     entity_id,
                     remote_dest,
                     base_bytes.as_deref(),
-                    &current_remote_bytes,
-                    &current_remote_etag,
+                    &current_remote_download.object.bytes,
+                    &current_remote_download.object.meta.etag,
                 )?;
                 return Ok(());
             }
-            match self.remote.put_object(
+            match self.put_remote_object(
                 remote_dest,
                 &local_bytes,
-                PutCondition::IfMatch(current_remote_etag.clone()),
+                PutCondition::IfMatch(current_remote_download.object.meta.etag.clone()),
             ) {
                 Ok(new_etag) => {
                     let move_outcome = self.core_access.with_core(|core| {
@@ -583,20 +572,17 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 let Some(refreshed) = self.fetch_remote(remote_dest, true)? else {
                     break;
                 };
-                let refreshed_bytes = refreshed.object.bytes.clone();
-                let refreshed_etag = refreshed.object.meta.etag.clone();
-                let refreshed_parsed = refreshed.parsed_nom.clone();
                 let integrity = self.check_remote_corruption_or_rollback(RemoteIntegrityCheck {
                     base_bytes: base_bytes.as_deref(),
                     base_entry: Some(base_entry),
                     check_corruption: true,
                     entity_id: Some(entity_id.to_owned()),
-                    local_bytes: Some(&local_bytes),
+                    local_bytes: LocalBytesSource::Loaded(Some(&local_bytes)),
                     local_path: Some(base_path.to_owned()),
                     relative_path: base_path,
-                    remote_bytes: &refreshed_bytes,
-                    remote_etag: &refreshed_etag,
-                    remote_parsed: &refreshed_parsed,
+                    remote_bytes: &refreshed.object.bytes,
+                    remote_etag: &refreshed.object.meta.etag,
+                    remote_parsed: &refreshed.parsed_nom,
                     remote_path: Some(remote_dest.to_owned()),
                     rollback_detail_etag: "Remote object regressed to a superseded revision during move retry; local file preserved.",
                     rollback_detail_timestamp: "Remote object regressed to a superseded revision during move retry; local file preserved.",
@@ -604,9 +590,10 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 if integrity != RemoteIntegrityOutcome::Clean {
                     break;
                 }
-                current_remote_bytes = refreshed_bytes;
-                current_remote_etag = refreshed_etag;
+                current_remote_download = refreshed;
             }
+            let current_remote_bytes = current_remote_download.object.bytes.as_slice();
+            let current_remote_etag = &current_remote_download.object.meta.etag;
 
             let outcome = self.engine.reconcile_bytes(
                 self.core_access,
@@ -616,7 +603,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     entity_id: Some(entity_id),
                     local: &local_bytes,
                     relative_path: base_path,
-                    remote: &current_remote_bytes,
+                    remote: current_remote_bytes,
                 },
             )?;
             match outcome {
@@ -628,7 +615,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                             local_bytes: Some(&local_bytes),
                             local_path: Some(base_path.to_owned()),
                             relative_path: base_path,
-                            remote_bytes: Some(&current_remote_bytes),
+                            remote_bytes: Some(current_remote_bytes),
                             remote_etag: Some(current_remote_etag.as_str().to_owned()),
                             remote_path: Some(remote_dest.to_owned()),
                         },
@@ -637,7 +624,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         rebuilt,
                         base_bytes.as_deref(),
                         Some(&local_bytes),
-                        Some(&current_remote_bytes),
+                        Some(current_remote_bytes),
                     )?;
                     break;
                 }
@@ -652,15 +639,15 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                             entity_id,
                             remote_dest,
                             base_bytes.as_deref(),
-                            &current_remote_bytes,
-                            &current_remote_etag,
+                            current_remote_bytes,
+                            current_remote_etag,
                         )?;
                         return Ok(());
                     }
-                    let final_etag = if bytes == current_remote_bytes {
+                    let final_etag = if bytes.as_slice() == current_remote_bytes {
                         current_remote_etag.clone()
                     } else {
-                        match self.remote.put_object(
+                        match self.put_remote_object(
                             remote_dest,
                             &bytes,
                             PutCondition::IfMatch(current_remote_etag.clone()),
@@ -763,30 +750,20 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             let Some(remote_download) = self.fetch_remote(&op.remote_dest, false)? else {
                 return Ok(());
             };
-            let remote_bytes = remote_download.object.bytes.clone();
-            let remote_etag = remote_download.object.meta.etag.clone();
-            let remote_parsed = remote_download.parsed_nom.clone();
-            let local_conflict_bytes = if remote_parsed.is_err()
-                || op.base_entry.has_prior_etag(&remote_etag)
-                || self.check_nom_timestamp_rollback(
-                    &op.base_entry,
-                    remote_parsed.as_ref().ok().and_then(Option::as_ref),
-                )? {
-                self.load_local_bytes_for_conflict(&op.base_path)?
-            } else {
-                None
-            };
+            let remote_bytes = remote_download.object.bytes.as_slice();
+            let remote_etag = &remote_download.object.meta.etag;
+            let remote_parsed = &remote_download.parsed_nom;
             let integrity = self.check_remote_corruption_or_rollback(RemoteIntegrityCheck {
                 base_bytes: None,
                 base_entry: Some(&op.base_entry),
                 check_corruption: true,
                 entity_id: Some(op.entity_id.clone()),
-                local_bytes: local_conflict_bytes.as_deref(),
+                local_bytes: LocalBytesSource::LazyPath(&op.base_path),
                 local_path: Some(op.base_path.clone()),
                 relative_path: &op.base_path,
-                remote_bytes: &remote_bytes,
-                remote_etag: &remote_etag,
-                remote_parsed: &remote_parsed,
+                remote_bytes,
+                remote_etag,
+                remote_parsed,
                 remote_path: Some(op.remote_dest.clone()),
                 rollback_detail_etag: "Remote object regressed to a superseded revision during swap; local files preserved.",
                 rollback_detail_timestamp: "Remote object regressed to a superseded revision during swap; local files preserved.",
@@ -820,7 +797,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                 local_bytes: local_bytes.as_deref(),
                                 local_path: Some(op.base_path.clone()),
                                 relative_path: &op.base_path,
-                                remote_bytes: Some(&remote_bytes),
+                                remote_bytes: Some(remote_bytes),
                                 remote_etag: Some(remote_etag.as_str().to_owned()),
                                 remote_path: Some(op.remote_dest.clone()),
                             });
@@ -828,13 +805,13 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                 report,
                                 base_bytes.as_deref(),
                                 local_bytes.as_deref(),
-                                Some(&remote_bytes),
+                                Some(remote_bytes),
                             )?;
                             self.mark_remote_move_cycle_handled(cycle);
                             return Ok(());
                         }
                     }
-                    (remote_bytes, false, false)
+                    (remote_bytes.to_vec(), false, false)
                 } else {
                     let local_bytes = match self.load_local_bytes_verified(&op.base_path)? {
                         LazyLocalRead::Loaded(bytes) => bytes,
@@ -844,8 +821,8 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         }
                         LazyLocalRead::NotTracked => return Ok(()),
                     };
-                    if remote_etag == op.base_entry.remote_etag {
-                        let needs_put = local_bytes != remote_bytes;
+                    if *remote_etag == op.base_entry.remote_etag {
+                        let needs_put = local_bytes.as_slice() != remote_bytes;
                         (local_bytes, true, needs_put)
                     } else {
                         let base_bytes = self.load_baseline_bytes(Some(&op.base_entry))?;
@@ -857,7 +834,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                 entity_id: Some(&op.entity_id),
                                 local: &local_bytes,
                                 relative_path: &op.base_path,
-                                remote: &remote_bytes,
+                                remote: remote_bytes,
                             },
                         )?;
                         match outcome {
@@ -869,7 +846,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                         local_bytes: Some(&local_bytes),
                                         local_path: Some(op.base_path.clone()),
                                         relative_path: &op.base_path,
-                                        remote_bytes: Some(&remote_bytes),
+                                        remote_bytes: Some(remote_bytes),
                                         remote_etag: Some(remote_etag.as_str().to_owned()),
                                         remote_path: Some(op.remote_dest.clone()),
                                     },
@@ -878,13 +855,13 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                     rebuilt,
                                     base_bytes.as_deref(),
                                     Some(&local_bytes),
-                                    Some(&remote_bytes),
+                                    Some(remote_bytes),
                                 )?;
                                 self.mark_remote_move_cycle_handled(cycle);
                                 return Ok(());
                             }
                             ReconcileResult::Merged { bytes, .. } => {
-                                let needs_put = bytes != remote_bytes;
+                                let needs_put = bytes.as_slice() != remote_bytes;
                                 (bytes, true, needs_put)
                             }
                         }
@@ -903,7 +880,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 merged_locally,
                 needs_remote_put,
                 remote_dest: op.remote_dest.clone(),
-                remote_etag,
+                remote_etag: remote_etag.clone(),
             });
         }
 
@@ -1099,7 +1076,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         max_attempts: usize,
     ) -> Result<bool, SyncError> {
         for attempt in 1..=max_attempts {
-            match self.remote.put_object(
+            match self.put_remote_object(
                 &item.remote_dest,
                 &item.final_bytes,
                 PutCondition::IfMatch(item.remote_etag.clone()),
@@ -1115,9 +1092,9 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                             relative_path: item.remote_dest.clone(),
                         });
                     };
-                    let fresh_bytes = refreshed.object.bytes.clone();
-                    let fresh_etag = refreshed.object.meta.etag.clone();
-                    let fresh_parsed = refreshed.parsed_nom.clone();
+                    let fresh_bytes = refreshed.object.bytes.as_slice();
+                    let fresh_etag = &refreshed.object.meta.etag;
+                    let fresh_parsed = &refreshed.parsed_nom;
                     let base_bytes = self.load_baseline_bytes(Some(&item.base_entry))?;
                     let local_bytes = match self.load_local_bytes_verified(&item.base_path)? {
                         LazyLocalRead::Loaded(bytes) => bytes,
@@ -1132,12 +1109,12 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                         base_entry: Some(&item.base_entry),
                         check_corruption: true,
                         entity_id: Some(item.entity_id.clone()),
-                        local_bytes: Some(&local_bytes),
+                        local_bytes: LocalBytesSource::Loaded(Some(&local_bytes)),
                         local_path: Some(item.base_path.clone()),
                         relative_path: &item.base_path,
-                        remote_bytes: &fresh_bytes,
-                        remote_etag: &fresh_etag,
-                        remote_parsed: &fresh_parsed,
+                        remote_bytes: fresh_bytes,
+                        remote_etag: fresh_etag,
+                        remote_parsed: fresh_parsed,
                         remote_path: Some(item.remote_dest.clone()),
                         rollback_detail_etag: "Remote object regressed to a superseded revision during swap retry; local files preserved.",
                         rollback_detail_timestamp: "Remote object regressed to a superseded revision during swap retry; local files preserved.",
@@ -1164,7 +1141,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                             entity_id: Some(&item.entity_id),
                             local: &local_bytes,
                             relative_path: &item.base_path,
-                            remote: &fresh_bytes,
+                            remote: fresh_bytes,
                         },
                     )?;
                     match outcome {
@@ -1176,7 +1153,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                     local_bytes: Some(&local_bytes),
                                     local_path: Some(item.base_path.clone()),
                                     relative_path: &item.base_path,
-                                    remote_bytes: Some(&fresh_bytes),
+                                    remote_bytes: Some(fresh_bytes),
                                     remote_etag: Some(fresh_etag.as_str().to_owned()),
                                     remote_path: Some(item.remote_dest.clone()),
                                 },
@@ -1185,14 +1162,14 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                 rebuilt,
                                 base_bytes.as_deref(),
                                 Some(&local_bytes),
-                                Some(&fresh_bytes),
+                                Some(fresh_bytes),
                             )?;
                             return Ok(false);
                         }
                         ReconcileResult::Merged { bytes, .. } => {
                             item.final_bytes = bytes;
-                            item.remote_etag = fresh_etag;
-                            if item.final_bytes == fresh_bytes {
+                            item.remote_etag = fresh_etag.clone();
+                            if item.final_bytes.as_slice() == fresh_bytes {
                                 return Ok(true);
                             }
                         }

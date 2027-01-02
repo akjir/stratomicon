@@ -1282,8 +1282,9 @@ body.is-dragging-file {
     font: inherit;
     line-height: 1;
     opacity: 0;
+    transform: scale(0.85);
     pointer-events: none;
-    transition: width 110ms ease, margin-left 110ms ease, opacity 110ms ease, color 110ms ease;
+    transition: opacity 110ms ease, transform 110ms ease, color 110ms ease;
 }
 
 .alias-chip-remove {
@@ -1304,8 +1305,9 @@ body.is-dragging-file {
     font: inherit;
     line-height: 1;
     opacity: 0;
+    transform: scale(0.85);
     pointer-events: none;
-    transition: width 110ms ease, margin-left 110ms ease, opacity 110ms ease, color 110ms ease;
+    transition: opacity 110ms ease, transform 110ms ease, color 110ms ease;
 }
 
 .tag-chip:hover .tag-chip-remove,
@@ -1315,6 +1317,7 @@ body.is-dragging-file {
     width: 14px;
     margin-left: 4px;
     opacity: 1;
+    transform: scale(1);
     pointer-events: auto;
 }
 
@@ -3136,6 +3139,11 @@ body.is-dragging-block {
     user-select: text;
     -webkit-user-select: text;
     box-shadow: none;
+    contain: layout paint;
+}
+
+.block-card:not(.block-card-editing) > .block-card-body-slot {
+    contain: layout paint;
 }
 
 .block-card-readonly:hover {
@@ -4682,6 +4690,7 @@ body.is-dragging-block {
         width: auto;
         margin-left: 4px;
         opacity: 1;
+        transform: none;
         pointer-events: auto;
     }
 

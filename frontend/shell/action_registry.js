@@ -69,6 +69,7 @@ const MAX_KEYWORD_LENGTH = 48;
 const MAX_KEYWORDS_COUNT = 12;
 const MAX_MENU_ORDER = 10_000;
 const MAX_SHORT_LABEL_LENGTH = 32;
+const MAX_SHORTCUTS_COUNT = 4;
 const MAX_SHORTCUT_LENGTH = 32;
 const MAX_TITLE_LENGTH = 120;
 const MAX_WHEN_CONTEXT_ENTRIES = 8;
@@ -97,6 +98,20 @@ export function createShellActionRegistry(options = {}) {
 
     /** @type {Map<string, InternalActionEntry>} */
     const actions = new Map();
+    /** @type {Set<(version: number) => void>} */
+    const subscribers = new Set();
+    let version = 0;
+
+    const notifySubscribers = () => {
+        version += 1;
+        for (const listener of [...subscribers]) {
+            try {
+                listener(version);
+            } catch {
+                // Isolate action registry subscriber failures.
+            }
+        }
+    };
 
     const resolveExternalPermissions = (entry) => {
         if (entry.pluginId === null || entry.isCore || entry.isBuiltIn) {
@@ -189,6 +204,7 @@ export function createShellActionRegistry(options = {}) {
             normalizedPluginId,
             registerOptions?.declaredWindowSlotIds ?? null
         );
+        const shortcuts = normalizeActionShortcuts(spec.shortcut, spec.shortcuts);
         const allowDynamicCallbacks = !isExternal;
 
         /** @type {InternalActionEntry} */
@@ -224,13 +240,15 @@ export function createShellActionRegistry(options = {}) {
             routing,
             run: spec.run,
             shortLabel: sanitizeBoundedText(spec.shortLabel, MAX_SHORT_LABEL_LENGTH),
-            shortcut: sanitizeBoundedText(spec.shortcut, MAX_SHORTCUT_LENGTH),
+            shortcut: shortcuts[0] ?? "",
+            shortcuts,
             title,
             when: allowDynamicCallbacks && typeof spec.when === "function" ? spec.when : null,
             whenContext,
             windowTypeId,
         };
         actions.set(resolvedId, entry);
+        notifySubscribers();
 
         let disposed = false;
         return () => {
@@ -240,6 +258,7 @@ export function createShellActionRegistry(options = {}) {
             disposed = true;
             if (actions.get(resolvedId) === entry) {
                 actions.delete(resolvedId);
+                notifySubscribers();
             }
         };
     };
@@ -256,6 +275,9 @@ export function createShellActionRegistry(options = {}) {
                 actions.delete(actionId);
                 removedCount += 1;
             }
+        }
+        if (removedCount > 0) {
+            notifySubscribers();
         }
         return removedCount;
     };
@@ -476,15 +498,35 @@ export function createShellActionRegistry(options = {}) {
 
     const executeCommand = (commandId) => executeAction(commandId, null);
 
+    const subscribe = (listener) => {
+        if (typeof listener !== "function") {
+            return () => {};
+        }
+        subscribers.add(listener);
+        let unsubscribed = false;
+        return () => {
+            if (unsubscribed) {
+                return;
+            }
+            unsubscribed = true;
+            subscribers.delete(listener);
+        };
+    };
+
     return {
         executeAction,
         executeCommand,
         getCommands,
+        getVersion: () => version,
         listAllActions,
         registerAction,
         registerCommand: registerAction,
         resolveContextActions,
+        subscribe,
         unregisterPluginCommands,
+        get version() {
+            return version;
+        },
     };
 }
 
@@ -742,6 +784,29 @@ function normalizeActionRouting(rawRouting, isExternal) {
     return /** @type {"focused_window" | "spawn_or_focus"} */ (rawRouting);
 }
 
+function normalizeActionShortcuts(rawShortcut, rawShortcuts) {
+    /** @type {Array<string>} */
+    const normalized = [];
+    const seen = new Set();
+    const pushCandidate = (candidate) => {
+        if (normalized.length >= MAX_SHORTCUTS_COUNT) {
+            return;
+        }
+        const cleaned = sanitizeBoundedText(candidate, MAX_SHORTCUT_LENGTH);
+        if (cleaned.length > 0 && !seen.has(cleaned)) {
+            seen.add(cleaned);
+            normalized.push(cleaned);
+        }
+    };
+    pushCandidate(rawShortcut);
+    if (Array.isArray(rawShortcuts)) {
+        for (const candidate of rawShortcuts) {
+            pushCandidate(candidate);
+        }
+    }
+    return Object.freeze(normalized);
+}
+
 function normalizeActionWindowTypeId(rawWindowTypeId, pluginId, declaredWindowSlotIds) {
     if (rawWindowTypeId === undefined || rawWindowTypeId === null) {
         return null;
@@ -897,20 +962,48 @@ function sanitizeKeywords(rawKeywords) {
 }
 
 function toActionSnapshot(entry) {
+    const hasGlobalContext = entry.contexts.includes("global");
+    const hasNonGlobalContext = entry.contexts.some((contextKind) => contextKind !== "global");
+    /** @type {Array<string>} */
+    const placements = [];
+    if (hasGlobalContext && entry.whenContext === null) {
+        placements.push("command_palette");
+    }
+    if (hasNonGlobalContext) {
+        placements.push("context_menu");
+    }
+    if (entry.shortcuts.length > 0) {
+        placements.push("shortcut");
+    }
     return Object.freeze({
+        canExecuteGlobally:
+            hasGlobalContext && entry.when === null && entry.whenContext === null,
         category: entry.category,
         contexts: entry.contexts,
         danger: entry.danger,
         description: entry.description,
+        hasDynamicCondition: entry.when !== null || entry.whenContext !== null,
         icon: entry.icon,
         id: entry.id,
+        isBuiltIn: entry.isBuiltIn,
+        isCore: entry.isCore,
         keywords: entry.keywords,
         menuGroup: entry.menuGroup,
         menuOrder: entry.menuOrder,
+        origin: /** @type {"shell" | "core" | "external"} */ (
+            entry.isBuiltIn ? "shell" : entry.isCore ? "core" : "external"
+        ),
+        placements: Object.freeze(placements),
         pluginId: entry.pluginId,
+        routing: entry.routing,
         shortLabel: entry.shortLabel,
         shortcut: entry.shortcut,
+        shortcuts: entry.shortcuts,
+        sourceKind: /** @type {"command" | "context_action"} */ (
+            hasGlobalContext ? "command" : "context_action"
+        ),
         title: entry.title,
+        windowTypeId: entry.windowTypeId,
     });
 }
 

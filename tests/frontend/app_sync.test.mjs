@@ -1646,3 +1646,137 @@ test("sync_conflict_controller guards onResolve with per-dialog resolving lock a
         controller.dispose();
     }
 });
+
+test("app-sync exports trimMemory, enforces max-1 primary CTA, adopts createBadge for scope badges, sanitizes app-sync error logs, and emits trace spans", async () => {
+    const logEntries = [];
+    const harness = createAppSyncHarness({
+        conflicts: [
+            {
+                conflictId: "conf-1",
+                detail: "Concurrent edits on blk001.",
+                detectedAt: "2026-12-25T10:02:00Z",
+                entityId: "Entity0001",
+                kind: "block_content_conflict",
+                localPath: null,
+                localRevision: "sha256:local1234567890",
+                relativePath: "notes/plan.nom",
+                remotePath: null,
+                remoteRevision: "sha256:remote1234567890",
+            },
+        ],
+    });
+    const abortController = new AbortController();
+    const logApi = {
+        debug: async () => ({ recorded: false }),
+        error: async (event, fields = {}, message = null) => {
+            logEntries.push({ event, fields, level: "error", message });
+            return { recorded: true };
+        },
+        info: async (event, fields = {}, message = null) => {
+            logEntries.push({ event, fields, level: "info", message });
+            return { recorded: true };
+        },
+        trace: async (event, fields = {}, message = null) => {
+            logEntries.push({ event, fields, level: "trace", message });
+            return { recorded: true };
+        },
+        warn: async (event, fields = {}, message = null) => {
+            logEntries.push({ event, fields, level: "warn", message });
+            return { recorded: true };
+        },
+    };
+
+    const activated = await activateAppSync({
+        documentObject: harness.documentObject,
+        log: logApi,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+    const settingsContainer = harness.documentObject.createElement("div");
+    const unmountSettings = harness.getSettingsRegistration().mount(settingsContainer, {});
+
+    try {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        // 1. Settings -> Sync adopts createBadge for scope badges and keeps strictly 1 primary CTA.
+        const vaultLocalBadge = settingsContainer.querySelector(
+            '[data-settings-scope-badge="vault_local"]'
+        );
+        const vaultSharedBadge = settingsContainer.querySelector(
+            '[data-settings-scope-badge="vault_shared"]'
+        );
+        assert.equal(vaultLocalBadge?.classList.contains("skit-badge"), true);
+        assert.equal(vaultSharedBadge?.classList.contains("skit-badge"), true);
+        const settingsPrimaryButtons = settingsContainer.querySelectorAll(".skit-btn-primary");
+        assert.equal(
+            settingsPrimaryButtons.length,
+            1,
+            "Settings -> Sync must have at most 1 primary CTA"
+        );
+
+        // 2. Manual sync emits sync.run_manual trace span with duration_ms; failure logs sanitized code only.
+        settingsContainer.querySelector('[data-sync-action="trigger-sync"]').click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        assert.equal(
+            logEntries.some(
+                (entry) =>
+                    entry.level === "trace" &&
+                    entry.event === "sync.run_manual" &&
+                    typeof entry.fields.duration_ms === "number"
+            ),
+            true,
+            "manual sync must emit sync.run_manual trace span with duration_ms"
+        );
+
+        const origTriggerSync = harness.transport.triggerSync;
+        harness.transport.triggerSync = async () => {
+            const err = new Error("HTTP 401 Basic dXNlcjpzZWNyZXQ= https://secret.example.com");
+            /** @type {any} */ (err).code = "sync_auth_failed";
+            throw err;
+        };
+        settingsContainer.querySelector('[data-sync-action="trigger-sync"]').click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        harness.transport.triggerSync = origTriggerSync;
+        const manualErrLog = logEntries.find((entry) => entry.event === "sync.manual_trigger_failed");
+        assert.equal(manualErrLog?.fields?.code, "sync_auth_failed");
+        assert.equal(
+            JSON.stringify(manualErrLog?.fields ?? {}).includes("secret.example.com"),
+            false,
+            "app-sync error logs must not contain raw error messages or URLs"
+        );
+
+        // 3. Conflict Center detail view keeps strictly <= 1 primary CTA and emits sync.conflict_resolve trace span.
+        harness.shell.emit("app-sync:open-conflicts", { conflictId: "conf-1" });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        const detailDialog = harness.getCurrentDialog();
+        assert.equal(detailDialog !== null, true);
+        const detailPrimaryButtons = detailDialog.bodyHost.querySelectorAll(".skit-btn-primary");
+        assert.equal(
+            detailPrimaryButtons.length,
+            1,
+            "Sync conflict detail dialog must have at most 1 primary CTA"
+        );
+        detailDialog.bodyHost.querySelector('[data-conflict-action="sync-keep_local"]').click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        assert.equal(
+            logEntries.some(
+                (entry) =>
+                    entry.level === "trace" &&
+                    entry.event === "sync.conflict_resolve" &&
+                    typeof entry.fields.duration_ms === "number"
+            ),
+            true,
+            "conflict resolution must emit sync.conflict_resolve trace span with duration_ms"
+        );
+
+        // 4. trimMemory is exported and clears idle conflict cache cleanly when no dialog is open.
+        assert.equal(typeof activated.trimMemory, "function");
+        activated.trimMemory();
+    } finally {
+        unmountSettings();
+        activated.dispose();
+        abortController.abort();
+    }
+});

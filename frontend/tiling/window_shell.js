@@ -30,8 +30,8 @@ const PRESENTATION_EXIT_LABELS = Object.freeze({
 
 /**
  * Creates one mounted Window Shell DOM frame and frozen plugin capability handle.
- * @param {{ callbacks: { onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: ((windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onFocus: (windowId: string, focusMeta?: { target?: EventTarget | null, trigger: string }) => void, onFocusTrace?: ((detail: { action: "blur_active" | "focus_tile", prevActiveElement?: HTMLElement | null, source?: "last-descendant" | "overlay-drawer" | "root", targetElement?: HTMLElement | null, windowId: string }) => void) | null, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onSetPresentationMode?: ((windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
- * @returns {MountedWindowShell & { captureCloseState: () => unknown, focusTile: () => void }}
+ * @param {{ callbacks: { onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: ((windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onFocus: (windowId: string, focusMeta?: { target?: EventTarget | null, trigger: string }) => void, onFocusTrace?: ((detail: { action: "blur_active" | "focus_tile", prevActiveElement?: HTMLElement | null, source?: "last-descendant" | "overlay-drawer" | "root", targetElement?: HTMLElement | null, windowId: string }) => void) | null, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onProgrammaticFocusChange?: ((active: boolean) => void) | null, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onSetPresentationMode?: ((windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
+ * @returns {MountedWindowShell & { blurIfFocusedInside: () => void, captureCloseState: () => unknown, focusTile: () => void }}
  */
 export function createWindowShell(options) {
     const { callbacks, documentObject, record } = options;
@@ -86,6 +86,7 @@ export function createWindowShell(options) {
     let lastFocusedDescendant = null;
     /** @type {(() => unknown) | null} */
     let pluginCleanup = null;
+    let suppressingProgrammaticFocusDepth = 0;
 
     const root = documentObject.createElement("section");
     root.className = "tile-window";
@@ -156,6 +157,21 @@ export function createWindowShell(options) {
     const surface = documentObject.createElement("div");
     surface.className = "tile-window-surface";
 
+    const runWithProgrammaticFocusGuard = (operation) => {
+        suppressingProgrammaticFocusDepth += 1;
+        if (suppressingProgrammaticFocusDepth === 1) {
+            callbacks?.onProgrammaticFocusChange?.(true);
+        }
+        try {
+            operation();
+        } finally {
+            suppressingProgrammaticFocusDepth -= 1;
+            if (suppressingProgrammaticFocusDepth === 0) {
+                callbacks?.onProgrammaticFocusChange?.(false);
+            }
+        }
+    };
+
     const blurActiveElementIfInsideRoot = () => {
         const activeElement = /** @type {HTMLElement | null} */ (
             documentObject.activeElement ?? null
@@ -167,7 +183,9 @@ export function createWindowShell(options) {
                     targetElement: activeElement,
                     windowId,
                 });
-                activeElement.blur();
+                runWithProgrammaticFocusGuard(() => {
+                    activeElement.blur();
+                });
             }
         }
     };
@@ -179,50 +197,64 @@ export function createWindowShell(options) {
         const activeElement = /** @type {HTMLElement | null} */ (
             documentObject.activeElement ?? null
         );
-        if (activeElement && root.contains(activeElement)) {
-            return;
-        }
-        if (drawersController.focusActiveOverlayDrawer()) {
-            callbacks?.onFocusTrace?.({
-                action: "focus_tile",
-                prevActiveElement: activeElement,
-                source: "overlay-drawer",
-                targetElement: /** @type {HTMLElement | null} */ (
-                    documentObject.activeElement ?? null
-                ),
-                windowId,
-            });
-            return;
-        }
-        const candidate = lastFocusedDescendant;
         if (
-            candidate &&
-            candidate !== root &&
-            root.contains(candidate) &&
-            !/** @type {{ disabled?: boolean }} */ (candidate).disabled &&
-            !hasHiddenOrInertAncestor(candidate, root) &&
-            typeof candidate.focus === "function"
+            activeElement &&
+            root.contains(activeElement) &&
+            !hasHiddenOrInertAncestor(activeElement, root) &&
+            !isElementCssHidden(activeElement, root, documentObject)
         ) {
-            callbacks?.onFocusTrace?.({
-                action: "focus_tile",
-                prevActiveElement: activeElement,
-                source: "last-descendant",
-                targetElement: candidate,
-                windowId,
-            });
-            candidate.focus({ preventScroll: true });
             return;
         }
-        if (typeof root.focus === "function") {
-            callbacks?.onFocusTrace?.({
-                action: "focus_tile",
-                prevActiveElement: activeElement,
-                source: "root",
-                targetElement: root,
-                windowId,
-            });
-            root.focus({ preventScroll: true });
-        }
+        runWithProgrammaticFocusGuard(() => {
+            if (drawersController.focusActiveOverlayDrawer()) {
+                callbacks?.onFocusTrace?.({
+                    action: "focus_tile",
+                    prevActiveElement: activeElement,
+                    source: "overlay-drawer",
+                    targetElement: /** @type {HTMLElement | null} */ (
+                        documentObject.activeElement ?? null
+                    ),
+                    windowId,
+                });
+                return;
+            }
+            const candidate = lastFocusedDescendant;
+            if (
+                candidate &&
+                candidate !== root &&
+                !isIframeElement(candidate) &&
+                root.contains(candidate) &&
+                !/** @type {{ disabled?: boolean }} */ (candidate).disabled &&
+                !hasHiddenOrInertAncestor(candidate, root) &&
+                !isElementCssHidden(candidate, root, documentObject) &&
+                typeof candidate.focus === "function"
+            ) {
+                callbacks?.onFocusTrace?.({
+                    action: "focus_tile",
+                    prevActiveElement: activeElement,
+                    source: "last-descendant",
+                    targetElement: candidate,
+                    windowId,
+                });
+                candidate.focus({ preventScroll: true });
+                if (documentObject.activeElement === candidate) {
+                    return;
+                }
+                lastFocusedDescendant = null;
+            } else if (candidate !== null) {
+                lastFocusedDescendant = null;
+            }
+            if (typeof root.focus === "function") {
+                callbacks?.onFocusTrace?.({
+                    action: "focus_tile",
+                    prevActiveElement: activeElement,
+                    source: "root",
+                    targetElement: root,
+                    windowId,
+                });
+                root.focus({ preventScroll: true });
+            }
+        });
     };
 
     const headerController = createWindowHeader({
@@ -290,8 +322,11 @@ export function createWindowShell(options) {
             const target = /** @type {HTMLElement | null} */ (
                 event?.target ?? documentObject.activeElement ?? null
             );
-            if (target && target !== root && root.contains(target)) {
+            if (target && target !== root && root.contains(target) && !isIframeElement(target)) {
                 lastFocusedDescendant = target;
+            }
+            if (suppressingProgrammaticFocusDepth > 0) {
+                return;
             }
             callbacks.onFocus(windowId, { target, trigger: "focusin" });
         },
@@ -633,6 +668,7 @@ export function createWindowShell(options) {
                 drawersController.syncDrawerLayoutMode();
             }
         },
+        blurIfFocusedInside: blurActiveElementIfInsideRoot,
         async canClose() {
             if (isDisposed || abortController.signal.aborted) {
                 return false;
@@ -893,6 +929,39 @@ export function createWindowShell(options) {
         windowId,
         windowShellApi,
     };
+}
+
+function isElementCssHidden(element, stopAt, documentObject) {
+    const view = documentObject?.defaultView;
+    const getComputedStyleFn = view?.getComputedStyle;
+    if (typeof getComputedStyleFn !== "function") {
+        return false;
+    }
+    let current = /** @type {any} */ (element);
+    while (current !== null && current !== undefined) {
+        try {
+            const style = getComputedStyleFn.call(view, current);
+            if (
+                style &&
+                (style.display === "none" ||
+                    style.visibility === "hidden" ||
+                    style.visibility === "collapse")
+            ) {
+                return true;
+            }
+        } catch {
+            return false;
+        }
+        if (current === stopAt) {
+            break;
+        }
+        current = current.parentNode ?? null;
+    }
+    return false;
+}
+
+function isIframeElement(element) {
+    return typeof element?.tagName === "string" && element.tagName.toUpperCase() === "IFRAME";
 }
 
 function normalizeCleanup(handle) {

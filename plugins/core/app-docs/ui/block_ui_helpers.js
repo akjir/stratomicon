@@ -90,6 +90,170 @@ export function bindRoleLinkActivation(linkElement, onActivate, globalObject = n
 }
 
 /**
+ * Builds a `STRAT-UI` bubble switch (`role="switch"`, `.skit-toggle`) via `ui.components.createToggle`
+ * with an identical semantic fallback when `ui` is unavailable.
+ * Exposes a `.checked` boolean property shim on `button` and dispatches a bubbling `"change"` event
+ * on click so interactive clicks, keyboard activation, and programmatic `.checked` + `"change"`
+ * test harnesses stay consistent.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host `STRAT-UI` kit.
+ * @param {{
+ *   ariaLabel: string,
+ *   buttonClassName?: string,
+ *   checked?: boolean,
+ *   className?: string,
+ *   disabled?: boolean,
+ *   id?: string,
+ *   label?: string,
+ *   onChange?: (checked: boolean) => void,
+ *   preventFocusLoss?: boolean,
+ *   title?: string,
+ * }} config Toggle switch options.
+ * @returns {{
+ *   button: HTMLButtonElement & { checked: boolean },
+ *   isChecked: () => boolean,
+ *   labelNode: HTMLElement | null,
+ *   root: HTMLElement,
+ *   setChecked: (checked: boolean) => void,
+ *   setDisabled: (disabled: boolean) => void,
+ * }}
+ */
+export function createAppDocsToggle(documentObject, ui, config) {
+    const emitChange = (buttonElement) => {
+        const EventCtor = documentObject.defaultView?.Event ?? globalThis.Event;
+        const changeEvent =
+            typeof EventCtor === "function"
+                ? new EventCtor("change", { bubbles: true })
+                : /** @type {Event} */ (/** @type {unknown} */ ({ bubbles: true, type: "change" }));
+        buttonElement.dispatchEvent(changeEvent);
+    };
+
+    /** @type {UiToggleHandle} */
+    let handle;
+    if (typeof ui?.components?.createToggle === "function") {
+        handle = ui.components.createToggle(documentObject, {
+            ariaLabel: config.ariaLabel,
+            checked: Boolean(config.checked),
+            className: config.className,
+            disabled: Boolean(config.disabled),
+            label: config.label,
+            onChange: () => {
+                emitChange(handle.button);
+            },
+        });
+    } else {
+        let checked = Boolean(config.checked);
+        const root = documentObject.createElement("div");
+        root.className = config.className
+            ? `skit-toggle-row ${config.className}`
+            : "skit-toggle-row";
+        if (typeof config.label === "string" && config.label.length > 0) {
+            const info = documentObject.createElement("div");
+            info.className = "skit-toggle-info";
+            const labelSpan = documentObject.createElement("span");
+            labelSpan.className = "skit-toggle-label";
+            labelSpan.textContent = config.label;
+            info.appendChild(labelSpan);
+            root.appendChild(info);
+        }
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.className = "skit-toggle";
+        button.setAttribute("role", "switch");
+        button.setAttribute("aria-label", config.ariaLabel);
+        button.setAttribute("aria-checked", String(checked));
+        const thumb = documentObject.createElement("span");
+        thumb.className = "skit-toggle-thumb";
+        button.appendChild(thumb);
+        const setChecked = (nextChecked) => {
+            checked = Boolean(nextChecked);
+            button.setAttribute("aria-checked", String(checked));
+        };
+        const setDisabled = (nextDisabled) => {
+            const isDisabled = Boolean(nextDisabled);
+            button.disabled = isDisabled;
+            if (isDisabled) {
+                button.setAttribute("aria-disabled", "true");
+            } else {
+                button.removeAttribute("aria-disabled");
+            }
+        };
+        setDisabled(Boolean(config.disabled));
+        button.addEventListener("click", () => {
+            if (button.disabled) {
+                return;
+            }
+            setChecked(!checked);
+            emitChange(button);
+        });
+        root.appendChild(button);
+        handle = {
+            button,
+            isChecked: () => checked,
+            root,
+            setChecked,
+            setDisabled,
+        };
+    }
+
+    const button = /** @type {HTMLButtonElement & { checked: boolean }} */ (handle.button);
+    if (typeof config.id === "string" && config.id.length > 0) {
+        button.id = config.id;
+    }
+    if (typeof config.buttonClassName === "string" && config.buttonClassName.length > 0) {
+        for (const token of config.buttonClassName.split(/\s+/)) {
+            if (token.length > 0) {
+                button.classList?.add(token);
+            }
+        }
+    }
+    if (typeof config.title === "string" && config.title.length > 0) {
+        handle.root.title = config.title;
+        button.title = config.title;
+    }
+    Object.defineProperty(button, "checked", {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return handle.isChecked();
+        },
+        set(nextValue) {
+            handle.setChecked(Boolean(nextValue));
+        },
+    });
+    if (config.preventFocusLoss) {
+        preventMouseDownFocusLoss(button);
+    }
+    if (typeof config.onChange === "function") {
+        button.addEventListener("change", () => config.onChange?.(Boolean(button.checked)));
+    }
+    const labelNode = /** @type {HTMLElement | null} */ (
+        handle.root.querySelector?.(".skit-toggle-label") ?? null
+    );
+    if (labelNode !== null) {
+        if (config.preventFocusLoss) {
+            preventMouseDownFocusLoss(labelNode);
+        }
+        labelNode.addEventListener("click", () => {
+            if (button.disabled) {
+                return;
+            }
+            handle.setChecked(!handle.isChecked());
+            emitChange(button);
+        });
+    }
+
+    return {
+        button,
+        isChecked: handle.isChecked,
+        labelNode,
+        root: handle.root,
+        setChecked: handle.setChecked,
+        setDisabled: handle.setDisabled,
+    };
+}
+
+/**
  * Mounts every Top-Level Block sequentially into `blocksHost` via `nom.mountBlock`.
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLElement} blocksHost Stack host container.

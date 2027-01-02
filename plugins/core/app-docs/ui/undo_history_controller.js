@@ -14,6 +14,7 @@ import {
 
 const MAX_TRACKED_ENTITIES = 20;
 const MAX_UNDO_ENTRIES_PER_ENTITY = 50;
+const TRIMMED_MAX_UNDO_ENTRIES_PER_ENTITY = 10;
 
 /**
  * @typedef {{
@@ -227,22 +228,42 @@ export function createUndoHistoryController(runtime, controllers) {
         }
 
         const postSavePane = runtime.getPane(targetPaneId);
-        const postSaveFile =
+        const postSaveRawFile =
             postSavePane?.activeDetail?.file?.entity?.id === entityId
-                ? cloneNomFile(postSavePane.activeDetail.file)
-                : cloneNomFile(nextFile);
-        const syncedEntry =
-            direction === "undo"
-                ? {
-                      ...entry,
-                      afterFile: preSaveOnDiskFile,
-                      beforeFile: postSaveFile,
-                  }
-                : {
-                      ...entry,
-                      afterFile: postSaveFile,
-                      beforeFile: preSaveOnDiskFile,
-                  };
+                ? postSavePane.activeDetail.file
+                : nextFile;
+        const adjacentSource = sourceStack[sourceStack.length - 1] ?? null;
+        const adjacentTarget = targetStack[targetStack.length - 1] ?? null;
+        let syncedEntry;
+        if (direction === "undo") {
+            const sharedBefore =
+                adjacentSource !== null && nomFilesEqual(adjacentSource.afterFile, postSaveRawFile)
+                    ? adjacentSource.afterFile
+                    : cloneNomFile(postSaveRawFile);
+            const sharedAfter =
+                adjacentTarget !== null && nomFilesEqual(adjacentTarget.beforeFile, preSaveOnDiskFile)
+                    ? adjacentTarget.beforeFile
+                    : preSaveOnDiskFile;
+            syncedEntry = {
+                ...entry,
+                afterFile: sharedAfter,
+                beforeFile: sharedBefore,
+            };
+        } else {
+            const sharedBefore =
+                adjacentTarget !== null && nomFilesEqual(adjacentTarget.afterFile, preSaveOnDiskFile)
+                    ? adjacentTarget.afterFile
+                    : preSaveOnDiskFile;
+            const sharedAfter =
+                adjacentSource !== null && nomFilesEqual(adjacentSource.beforeFile, postSaveRawFile)
+                    ? adjacentSource.beforeFile
+                    : cloneNomFile(postSaveRawFile);
+            syncedEntry = {
+                ...entry,
+                afterFile: sharedAfter,
+                beforeFile: sharedBefore,
+            };
+        }
         targetStack.push(syncedEntry);
         while (targetStack.length > MAX_UNDO_ENTRIES_PER_ENTITY) {
             targetStack.shift();
@@ -294,9 +315,14 @@ export function createUndoHistoryController(runtime, controllers) {
                 return;
             }
             touchEntityLru(entry.entityId, bucket);
+            const previousEntry = bucket.undoStack[bucket.undoStack.length - 1] ?? null;
+            const sharedBeforeFile =
+                previousEntry !== null && nomFilesEqual(previousEntry.afterFile, entry.beforeFile)
+                    ? previousEntry.afterFile
+                    : cloneNomFile(entry.beforeFile);
             bucket.undoStack.push({
                 afterFile: cloneNomFile(entry.afterFile),
-                beforeFile: cloneNomFile(entry.beforeFile),
+                beforeFile: sharedBeforeFile,
                 changeGroupId: entry.changeGroupId ?? null,
                 entityId: entry.entityId,
                 label: String(entry.label ?? "document change").trim() || "document change",
@@ -307,6 +333,41 @@ export function createUndoHistoryController(runtime, controllers) {
             bucket.redoStack.length = 0;
         },
         redo: (paneId) => runStep("redo", paneId),
+        trimMemory(keepEntityIds = null) {
+            ensureGenerationFresh();
+            /** @type {Set<string>} */
+            const retainedIds = new Set();
+            if (keepEntityIds !== null && keepEntityIds !== undefined) {
+                for (const candidateId of keepEntityIds) {
+                    if (typeof candidateId === "string" && candidateId.length > 0) {
+                        retainedIds.add(candidateId);
+                    }
+                }
+            } else {
+                for (const pane of runtime.getVisiblePanes?.() ?? []) {
+                    const visibleEntityId = pane?.activeDetail?.file?.entity?.id ?? null;
+                    if (typeof visibleEntityId === "string" && visibleEntityId.length > 0) {
+                        retainedIds.add(visibleEntityId);
+                    }
+                }
+            }
+            for (const [entityId, bucket] of [...stacksByEntity.entries()]) {
+                if (!retainedIds.has(entityId)) {
+                    stacksByEntity.delete(entityId);
+                    continue;
+                }
+                bucket.redoStack.length = 0;
+                if (bucket.undoStack.length > TRIMMED_MAX_UNDO_ENTRIES_PER_ENTITY) {
+                    bucket.undoStack.splice(
+                        0,
+                        bucket.undoStack.length - TRIMMED_MAX_UNDO_ENTRIES_PER_ENTITY
+                    );
+                }
+                if (bucket.undoStack.length === 0) {
+                    stacksByEntity.delete(entityId);
+                }
+            }
+        },
         undo: (paneId) => runStep("undo", paneId),
     };
 }

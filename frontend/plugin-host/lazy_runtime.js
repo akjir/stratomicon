@@ -8,6 +8,9 @@
  * `disposePluginRuntime()` and `trimPluginMemory()`.
  */
 
+import { evictPluginAssetCaches, trimPluginAssetCaches } from "./iframe_assets.js";
+import { trimAllPluginMediaUrlPools } from "./sandbox.js";
+
 /**
  * @typedef {{
  *   disposePluginRuntime?: () => void,
@@ -80,6 +83,7 @@ export function disposeLazyPluginRuntime(pluginId) {
     if (typeof pluginId !== "string" || pluginId.length === 0) {
         return false;
     }
+    evictPluginAssetCaches(pluginId);
     const mountEntry = ACTIVE_PLUGIN_MOUNTS.get(pluginId);
     const hadActiveMounts = Boolean(mountEntry && mountEntry.mounts.size > 0);
     if (mountEntry) {
@@ -281,6 +285,8 @@ export function serializePluginHostPermissionsKey(plugin) {
  * Invokes `trimPluginMemory()` on every tracked lazy plugin module to reclaim idle caches and realms.
  */
 export function trimLazyPluginRuntimes() {
+    trimPluginAssetCaches();
+    trimAllPluginMediaUrlPools();
     for (const entry of [...LAZY_PLUGIN_RUNTIMES.values()]) {
         for (const moduleObject of [...entry.modules]) {
             invokeModuleHook(moduleObject, "trimPluginMemory");

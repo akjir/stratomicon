@@ -45,6 +45,8 @@ export function createFastSwitcher(options) {
     let selectedIndex = 0;
     let previousSelectedIndex = -1;
     let resizeBound = false;
+    /** @type {number | null} */
+    let resizeFrameId = null;
     /** @type {HTMLElement | null} */
     let activeAnchorElement = null;
     /** @type {Array<Record<string, any>>} */
@@ -204,14 +206,36 @@ export function createFastSwitcher(options) {
         dialog.style.maxHeight = `${Math.round(clampedMaxHeight)}px`;
     };
 
+    const cancelPendingResizeFrame = () => {
+        if (resizeFrameId !== null) {
+            if (typeof globalObject?.cancelAnimationFrame === "function") {
+                globalObject.cancelAnimationFrame(resizeFrameId);
+            }
+            resizeFrameId = null;
+        }
+    };
+
     const handleWindowResize = () => {
         if (!isOpen || !activeAnchorElement) {
             return;
         }
-        applyAnchorPosition(activeAnchorElement);
+        if (typeof globalObject?.requestAnimationFrame !== "function") {
+            applyAnchorPosition(activeAnchorElement);
+            return;
+        }
+        if (resizeFrameId !== null) {
+            return;
+        }
+        resizeFrameId = globalObject.requestAnimationFrame(() => {
+            resizeFrameId = null;
+            if (isOpen && activeAnchorElement) {
+                applyAnchorPosition(activeAnchorElement);
+            }
+        });
     };
 
     const clearAnchorState = () => {
+        cancelPendingResizeFrame();
         activeAnchorElement = null;
         if (resizeBound) {
             globalObject?.removeEventListener?.("resize", handleWindowResize);
@@ -579,10 +603,22 @@ export function createFastSwitcher(options) {
 
     const unsubscribeStore =
         typeof store?.subscribe === "function"
-            ? store.subscribe(() => {
-                  if (isOpen) {
-                      renderList();
+            ? store.subscribe((change) => {
+                  if (!isOpen) {
+                      return;
                   }
+                  const reason = change?.reason ?? "";
+                  const effectiveScope = searchInput.value.trim().startsWith(">")
+                      ? "commands"
+                      : scope;
+                  if (
+                      reason === "chrome" ||
+                      ((reason === "focus" || reason === "window-meta") &&
+                          (effectiveScope === "commands" || effectiveScope === "launch"))
+                  ) {
+                      return;
+                  }
+                  renderList();
               })
             : () => {};
 

@@ -16,7 +16,7 @@ use stratomicon_protocol::{
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson};
+use super::middleware::BoundedJson;
 
 /// Request wrapper for `POST /api/entities/blocks/append`.
 #[derive(Deserialize)]
@@ -91,7 +91,6 @@ async fn handle_append_block(
     BoundedJson(payload): BoundedJson<AppendBlockBody>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().append_block(payload.request)?)).await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/blocks/append.");
     Ok(Json(result).into_response())
 }
 
@@ -101,7 +100,6 @@ async fn handle_delete_block(
     BoundedJson(payload): BoundedJson<DeleteBlockBody>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().delete_block(payload.request)?)).await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/blocks/delete.");
     Ok(Json(result).into_response())
 }
 
@@ -112,7 +110,6 @@ async fn handle_insert_block_after(
 ) -> Result<Response, ServerError> {
     let result =
         run_blocking(move || Ok(state.core().insert_block_after(payload.request)?)).await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/blocks/insert-after.");
     Ok(Json(result).into_response())
 }
 
@@ -122,7 +119,6 @@ async fn handle_move_block(
     BoundedJson(payload): BoundedJson<MoveBlockBody>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().move_block(payload.request)?)).await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/blocks/move.");
     Ok(Json(result).into_response())
 }
 
@@ -133,7 +129,6 @@ async fn handle_remove_entity_field(
 ) -> Result<Response, ServerError> {
     let result =
         run_blocking(move || Ok(state.core().remove_entity_field(payload.request)?)).await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/fields/remove.");
     Ok(Json(result).into_response())
 }
 
@@ -143,7 +138,6 @@ async fn handle_set_entity_field(
     BoundedJson(payload): BoundedJson<SetEntityFieldBody>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().set_entity_field(payload.request)?)).await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/fields/set.");
     Ok(Json(result).into_response())
 }
 
@@ -153,6 +147,5 @@ async fn handle_update_block(
     BoundedJson(payload): BoundedJson<UpdateBlockBody>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().update_block(payload.request)?)).await?;
-    middleware::log_debug("nom", "Handled POST /api/entities/blocks/update.");
     Ok(Json(result).into_response())
 }

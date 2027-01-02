@@ -13,14 +13,18 @@
 
 use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::OnceLock;
+#[cfg(target_os = "android")]
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+#[cfg(not(target_os = "android"))]
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use stratomicon_core::{
     if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreError, LogLevel,
-    LogSubsystem, ThumbnailArtifact, MAX_HTTP_RANGE_CHUNK_BYTES, MAX_VAULT_BINARY_BYTES,
+    LogSubsystem, PerfTraceSpan, ThumbnailArtifact, MAX_HTTP_RANGE_CHUNK_BYTES,
+    MAX_VAULT_BINARY_BYTES,
 };
-use stratomicon_library::http;
+use stratomicon_library::http::{self, ACTIVE_DOCUMENT_SANDBOX_CSP};
 use stratomicon_library::{
     encode_base64, has_unsafe_relative_path_pattern, is_valid_http_field_value, is_valid_plugin_id,
     is_valid_strong_etag, percent_decode_utf8, sha256_bytes, trim_http_ows, PercentDecodeError,
@@ -28,6 +32,8 @@ use stratomicon_library::{
 use stratomicon_protocol::{ConditionalBinaryResponse, ConditionalThumbnailResponse};
 use tauri::http::header::{IF_NONE_MATCH, IF_RANGE, ORIGIN, RANGE};
 use tauri::http::{HeaderMap, Method as HttpMethod, Response as HttpResponse};
+#[cfg(not(target_os = "android"))]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::IpcError;
 use crate::http_conditional::{
@@ -42,9 +48,13 @@ use crate::thumbnails_system::SystemThumbnailProtocolResponse;
 /// Custom protocol scheme registered by the Tauri v2 shell for plugin assets and vault previews.
 pub const PLUGIN_PROTOCOL_SCHEME: &str = "stratomicon-plugin";
 
-/// Strict sandbox CSP applied to untrusted active document MIME types (`text/html`, `image/svg+xml`,
-/// `application/xhtml+xml`) to block script execution and network exfiltration.
-const ACTIVE_DOCUMENT_SANDBOX_CSP: &str = "sandbox; default-src 'none'";
+/// Maximum concurrent non-`/sandbox`, non-`OPTIONS` `stratomicon-plugin://` media/file tasks so
+/// gallery loads cannot starve Tauri IPC handlers on the bounded desktop blocking pool.
+pub(crate) const MAX_CONCURRENT_PROTOCOL_MEDIA_REQUESTS: usize = 8;
+
+/// Maximum estimated in-flight response byte budget (`64 MiB`) across concurrent
+/// `stratomicon-plugin://` media/file requests so burst gallery loads stay memory-bounded.
+pub(crate) const MAX_PROTOCOL_INFLIGHT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Allowed request headers exposed for `stratomicon-plugin://` CORS preflight checks.
 const CORS_ALLOW_HEADERS: &str = "Range, If-None-Match, If-Range";
@@ -69,6 +79,18 @@ const MAX_IF_RANGE_HEADER_BYTES: usize = 1024;
 
 /// Maximum UTF-8 byte length accepted for a single HTTP `Range` header value.
 const MAX_RANGE_HEADER_BYTES: usize = 1024;
+
+/// Accounting quantum (`64 KiB`) used to represent the `stratomicon-plugin://` in-flight byte budget.
+const PROTOCOL_BUDGET_QUANTUM_BYTES: usize = 64 * 1024;
+
+/// Estimated in-flight byte reservation (`32 MiB`) for full non-ranged `/vault/*` or `/system-file/*` `GET`s.
+const PROTOCOL_FULL_MEDIA_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Estimated in-flight byte reservation (`2 MiB`) for ranged reads, `/plugins/*`, and `/thumb/vault/*`.
+const PROTOCOL_RANGE_AND_THUMB_BUDGET_BYTES: usize = 2 * 1024 * 1024;
+
+/// Estimated in-flight byte reservation (`16 MiB`) for `/thumb/system/*` (which may preserve animated sources).
+const PROTOCOL_SYSTEM_THUMB_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
 /// Allowed HTTP methods exposed in `Allow` headers on `/sandbox` `405` responses.
 const SANDBOX_HOST_ALLOW_METHODS: &str = "GET, HEAD";
@@ -167,6 +189,167 @@ enum IfRangeHeader<'a> {
     Invalid,
     /// Request carried one well-formed strong entity-tag (`"..."`) eligible for strong comparison.
     StrongTag(&'a str),
+}
+
+/// RAII guard holding one concurrency slot and estimated in-flight byte budget for a
+/// `stratomicon-plugin://` request until the response is handed back to the `WebView`.
+#[cfg(not(target_os = "android"))]
+pub(crate) struct ProtocolMediaPermit {
+    _byte_budget: Option<OwnedSemaphorePermit>,
+    _concurrency: OwnedSemaphorePermit,
+}
+
+/// Bounded concurrency and in-flight byte-budget limiter isolating heavy `stratomicon-plugin://`
+/// media/file I/O from Tauri IPC worker threads and capping peak gallery RSS.
+#[cfg(not(target_os = "android"))]
+pub(crate) struct ProtocolMediaLimiter {
+    byte_budget: Arc<Semaphore>,
+    concurrency: Arc<Semaphore>,
+    max_quanta: u32,
+}
+
+#[cfg(not(target_os = "android"))]
+impl ProtocolMediaLimiter {
+    /// Creates a limiter bounded by [`MAX_CONCURRENT_PROTOCOL_MEDIA_REQUESTS`] and
+    /// [`MAX_PROTOCOL_INFLIGHT_BYTES`].
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::with_limits(
+            MAX_CONCURRENT_PROTOCOL_MEDIA_REQUESTS,
+            MAX_PROTOCOL_INFLIGHT_BYTES,
+        )
+    }
+
+    /// Creates a limiter with explicit concurrency and byte-budget caps.
+    #[must_use]
+    pub(crate) fn with_limits(max_concurrent: usize, max_inflight_bytes: usize) -> Self {
+        let concurrency_slots = max_concurrent.max(1);
+        let quanta = max_inflight_bytes
+            .div_ceil(PROTOCOL_BUDGET_QUANTUM_BYTES)
+            .max(1);
+        let max_quanta = u32::try_from(quanta).unwrap_or(u32::MAX);
+        Self {
+            byte_budget: Arc::new(Semaphore::new(quanta)),
+            concurrency: Arc::new(Semaphore::new(concurrency_slots)),
+            max_quanta,
+        }
+    }
+
+    /// Asynchronously acquires byte-budget and concurrency permits in strict lock order
+    /// (`byte_budget` -> `concurrency`) before dispatching to `spawn_blocking`.
+    pub(crate) async fn acquire(&self, budget_bytes: usize) -> Option<ProtocolMediaPermit> {
+        let requested_quanta = budget_bytes_to_quanta(budget_bytes, self.max_quanta);
+        let byte_permit = if requested_quanta > 0 {
+            Some(
+                Arc::clone(&self.byte_budget)
+                    .acquire_many_owned(requested_quanta)
+                    .await
+                    .ok()?,
+            )
+        } else {
+            None
+        };
+        let concurrency_permit = Arc::clone(&self.concurrency).acquire_owned().await.ok()?;
+        Some(ProtocolMediaPermit {
+            _byte_budget: byte_permit,
+            _concurrency: concurrency_permit,
+        })
+    }
+
+    /// Returns the currently available byte-budget quanta (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn available_budget_quanta(&self) -> usize {
+        self.byte_budget.available_permits()
+    }
+
+    /// Returns the currently available concurrency slots (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn available_concurrency(&self) -> usize {
+        self.concurrency.available_permits()
+    }
+}
+
+/// Internal Android budget counters guarded by [`ProtocolMediaLimiter`].
+#[cfg(target_os = "android")]
+struct AndroidProtocolLimiterState {
+    available_concurrency: usize,
+    available_quanta: usize,
+}
+
+/// RAII guard releasing Android `stratomicon-plugin://` concurrency and byte-budget reservations.
+#[cfg(target_os = "android")]
+pub(crate) struct ProtocolMediaPermit {
+    limiter: Arc<ProtocolMediaLimiter>,
+    quanta: usize,
+}
+
+#[cfg(target_os = "android")]
+impl Drop for ProtocolMediaPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.limiter.state.lock() {
+            guard.available_concurrency = guard.available_concurrency.saturating_add(1);
+            guard.available_quanta = guard
+                .available_quanta
+                .saturating_add(self.quanta)
+                .min(self.limiter.max_quanta);
+            self.limiter.condvar.notify_all();
+        }
+    }
+}
+
+/// Bounded concurrency and in-flight byte-budget limiter for Android `stratomicon-plugin://` I/O.
+#[cfg(target_os = "android")]
+pub(crate) struct ProtocolMediaLimiter {
+    condvar: Condvar,
+    max_quanta: usize,
+    state: Mutex<AndroidProtocolLimiterState>,
+}
+
+#[cfg(target_os = "android")]
+impl ProtocolMediaLimiter {
+    /// Creates a limiter bounded by [`MAX_CONCURRENT_PROTOCOL_MEDIA_REQUESTS`] and
+    /// [`MAX_PROTOCOL_INFLIGHT_BYTES`].
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        let max_quanta = MAX_PROTOCOL_INFLIGHT_BYTES
+            .div_ceil(PROTOCOL_BUDGET_QUANTUM_BYTES)
+            .max(1);
+        Self {
+            condvar: Condvar::new(),
+            max_quanta,
+            state: Mutex::new(AndroidProtocolLimiterState {
+                available_concurrency: MAX_CONCURRENT_PROTOCOL_MEDIA_REQUESTS,
+                available_quanta: max_quanta,
+            }),
+        }
+    }
+
+    /// Blocks until both concurrency and byte-budget capacity are available.
+    pub(crate) fn acquire_blocking(
+        self: &Arc<Self>,
+        budget_bytes: usize,
+    ) -> Option<ProtocolMediaPermit> {
+        let requested_quanta = if budget_bytes == 0 {
+            0
+        } else {
+            budget_bytes
+                .div_ceil(PROTOCOL_BUDGET_QUANTUM_BYTES)
+                .clamp(1, self.max_quanta)
+        };
+        let mut guard = self.state.lock().ok()?;
+        while guard.available_concurrency == 0 || guard.available_quanta < requested_quanta {
+            guard = self.condvar.wait(guard).ok()?;
+        }
+        guard.available_concurrency -= 1;
+        guard.available_quanta -= requested_quanta;
+        drop(guard);
+        Some(ProtocolMediaPermit {
+            limiter: Arc::clone(self),
+            quanta: requested_quanta,
+        })
+    }
 }
 
 /// Controls whether executable JavaScript MIME types are downgraded on untrusted protocol routes.
@@ -288,10 +471,38 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
     }
 }
 
+/// Estimates the peak in-flight response byte reservation for one `stratomicon-plugin://` request
+/// so [`ProtocolMediaLimiter`] bounds concurrent memory without opening files on the caller thread.
+#[must_use]
+pub(crate) fn estimate_protocol_request_budget_bytes(
+    method: &HttpMethod,
+    uri_path: &str,
+    headers: &HeaderMap,
+) -> usize {
+    if *method != HttpMethod::GET {
+        return 0;
+    }
+    match parse_protocol_route(uri_path) {
+        Ok(PluginProtocolRoute::VaultFile { .. } | PluginProtocolRoute::SystemFile { .. }) => {
+            if extract_single_range_header(headers).is_some() {
+                PROTOCOL_RANGE_AND_THUMB_BUDGET_BYTES
+            } else {
+                PROTOCOL_FULL_MEDIA_BUDGET_BYTES
+            }
+        }
+        Ok(PluginProtocolRoute::SystemThumbnail { .. }) => PROTOCOL_SYSTEM_THUMB_BUDGET_BYTES,
+        Ok(
+            PluginProtocolRoute::PluginAsset { .. } | PluginProtocolRoute::VaultThumbnail { .. },
+        ) => PROTOCOL_RANGE_AND_THUMB_BUDGET_BYTES,
+        Ok(PluginProtocolRoute::SandboxHost) | Err(_) => 0,
+    }
+}
+
 /// Builds a sanitized HTTP response for a `stratomicon-plugin://` request from raw HTTP headers,
 /// enforcing validated CORS, `OPTIONS` preflight, `Cache-Control`, `Last-Modified`, multi-line
 /// `If-None-Match` (`304 Not Modified`), RFC 9110 Section 13.1.5 `If-Range` strong/HTTP-date
-/// comparison, single bounded HTTP byte-range (`206`/`416`), and sanitized failure diagnostics.
+/// comparison, single bounded HTTP byte-range (`206`/`416`), `Trace` latency telemetry, and
+/// sanitized failure diagnostics.
 #[must_use]
 pub(crate) fn build_plugin_protocol_http_response_from_headers(
     state: &AppState,
@@ -299,8 +510,42 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     uri_path: &str,
     headers: &HeaderMap,
 ) -> HttpResponse<Vec<u8>> {
+    let trace_span = PerfTraceSpan::start_if(state.core().should_log_core(LogLevel::Trace));
     let parsed_route = parse_protocol_route(uri_path);
     let route_kind = route_kind_label(&parsed_route);
+    let response =
+        build_plugin_protocol_http_response_inner(state, method, parsed_route, route_kind, headers);
+    if trace_span.is_active() {
+        let status = response.status().as_u16();
+        let bytes = response.body().len();
+        trace_span.finish_with(|duration_us, duration_ms| {
+            let _ = state.core().log_event_lazy(
+                LogLevel::Trace,
+                LogSubsystem::Transport,
+                "protocol.request",
+                None,
+                |fields| {
+                    fields.insert("bytes".to_owned(), bytes.to_string());
+                    fields.insert("duration_ms".to_owned(), duration_ms);
+                    fields.insert("duration_us".to_owned(), duration_us.to_string());
+                    fields.insert("method".to_owned(), method.as_str().to_owned());
+                    fields.insert("route_kind".to_owned(), route_kind.to_owned());
+                    fields.insert("status".to_owned(), status.to_string());
+                },
+            );
+        });
+    }
+    response
+}
+
+/// Inner dispatcher for `stratomicon-plugin://` requests wrapped by `protocol.request` trace timing.
+fn build_plugin_protocol_http_response_inner(
+    state: &AppState,
+    method: &HttpMethod,
+    parsed_route: Result<PluginProtocolRoute, &'static str>,
+    route_kind: &'static str,
+    headers: &HeaderMap,
+) -> HttpResponse<Vec<u8>> {
     if matches!(parsed_route, Ok(PluginProtocolRoute::SandboxHost)) {
         let response = build_sandbox_host_route_response(method);
         let status = response.status().as_u16();
@@ -654,6 +899,11 @@ fn build_conditional_http_response(
             }
             if http::is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
+                if mime_policy == ProtocolMimePolicy::UntrustedFile
+                    && is_attachment_active_document_mime(effective_mime)
+                {
+                    builder = builder.header("Content-Disposition", "attachment");
+                }
             }
             if let Some(origin) = allowed_origin {
                 builder = builder.header("Access-Control-Allow-Origin", origin);
@@ -687,6 +937,11 @@ fn build_conditional_http_response(
             }
             if http::is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
+                if mime_policy == ProtocolMimePolicy::UntrustedFile
+                    && is_attachment_active_document_mime(effective_mime)
+                {
+                    builder = builder.header("Content-Disposition", "attachment");
+                }
             }
             if let Some(origin) = allowed_origin {
                 builder = builder.header("Access-Control-Allow-Origin", origin);
@@ -720,6 +975,11 @@ fn build_conditional_http_response(
             }
             if http::is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
+                if mime_policy == ProtocolMimePolicy::UntrustedFile
+                    && is_attachment_active_document_mime(effective_mime)
+                {
+                    builder = builder.header("Content-Disposition", "attachment");
+                }
             }
             if let Some(origin) = allowed_origin {
                 builder = builder.header("Access-Control-Allow-Origin", origin);
@@ -753,6 +1013,11 @@ fn build_conditional_http_response(
             }
             if http::is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
+                if mime_policy == ProtocolMimePolicy::UntrustedFile
+                    && is_attachment_active_document_mime(effective_mime)
+                {
+                    builder = builder.header("Content-Disposition", "attachment");
+                }
             }
             if let Some(origin) = allowed_origin {
                 builder = builder.header("Access-Control-Allow-Origin", origin);
@@ -762,6 +1027,32 @@ fn build_conditional_http_response(
                 .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
         }
     }
+}
+
+/// Converts a requested byte reservation into clamped accounting quanta for [`ProtocolMediaLimiter`].
+#[cfg(not(target_os = "android"))]
+fn budget_bytes_to_quanta(budget_bytes: usize, max_quanta: u32) -> u32 {
+    if budget_bytes == 0 {
+        return 0;
+    }
+    let quanta = budget_bytes.div_ceil(PROTOCOL_BUDGET_QUANTUM_BYTES).max(1);
+    u32::try_from(quanta).unwrap_or(max_quanta).min(max_quanta)
+}
+
+/// Returns true when an untrusted active document MIME type should carry
+/// `Content-Disposition: attachment` defense-in-depth, keeping `image/svg+xml` inline so
+/// sandboxed `<img>` SVG previews continue rendering.
+fn is_attachment_active_document_mime(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().map_or("", str::trim);
+    if essence.eq_ignore_ascii_case("image/svg+xml") {
+        return false;
+    }
+    http::is_active_document_mime(content_type)
+}
+
+/// Builds a sanitized plain-text error response for invalid or rejected protocol requests.
+pub(crate) fn build_protocol_service_unavailable_response() -> HttpResponse<Vec<u8>> {
+    build_error_http_response(503, b"Protocol service unavailable.".to_vec(), None)
 }
 
 /// Builds a sanitized plain-text error response for invalid or rejected protocol requests.

@@ -10,7 +10,7 @@
 import { mountDeclarativeView } from "../declarative/controller.js";
 import { defaultIconForViewType } from "../declarative/query.js";
 import { isPluginActive } from "../plugin-host/helpers.js";
-import { logShellDiagnostic } from "./diagnostics.js";
+import { logShellDiagnostic, shouldEmitShellDiagnostic } from "./diagnostics.js";
 import { formatShellError, runCleanup } from "./dom.js";
 import { createWindowTypeRegistrar } from "./plugin_registrars.js";
 
@@ -111,6 +111,7 @@ export function createShellDeclarativeViewsManager(context) {
                                 getVaultEpoch: () => state.activeVaultEpoch ?? 0,
                                 globalObject,
                                 initialState: initialStateOverride,
+                                isTraceEnabled: () => shouldEmitShellDiagnostic(state, "trace"),
                                 onDiagnostic: (level, eventName, fields, message) => {
                                     logShellDiagnostic(state, level, "ui", eventName, fields, message);
                                 },

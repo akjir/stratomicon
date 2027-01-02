@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM `Image tag storage` settings section rendered inside `Settings -> File handling`
+ * Safe-DOM `Image tag storage` settings section rendered inside `Settings -> Vault & storage`
  * controlling the vault-synced `core.image_tag_storage` preference (`"sidecar"` default vs
  * `"embedded"` with automatic sidecar fallback for unsupported formats).
  */
@@ -22,7 +22,7 @@ const IMAGE_TAG_STORAGE_MODES = Object.freeze([
 
 /**
  * Creates a reusable safe-DOM `Image tag storage` section controller for
- * `Settings -> File handling`.
+ * `Settings -> Vault & storage`.
  * @param {Document} documentObject DOM document factory.
  * @param {{
  *   onSelectMode?: (mode: "sidecar" | "embedded") => void,

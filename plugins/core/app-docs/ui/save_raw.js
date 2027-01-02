@@ -6,7 +6,13 @@
  * and active-target staleness guards for `app-base`.
  */
 
-import { evictRemoteEntityBlocksCache } from "./app_docs_runtime.js";
+import {
+    SLOW_DOCS_OP_WARN_MS,
+    evictRemoteEntityBlocksCache,
+    logDocsDiagnostic,
+    measureDurationMs,
+    nowPerformanceMs,
+} from "./app_docs_runtime.js";
 import {
     applyEntityDetailCatalogDelta,
     applyInvalidNomCatalogDelta,
@@ -29,6 +35,7 @@ import {
     isPaneMounted,
     isRawDirty,
     recordEntityRevision,
+    resolveCommittedEntityFile,
     runSerializedSave,
     setNotice,
     settleDocumentSaveError,
@@ -268,7 +275,8 @@ function applyValidRawSave(
     doc = null,
     activeSaveSeq = 0,
     capturedGeneration = runtime.state.vaultGeneration,
-    paneOwnsTarget = true
+    paneOwnsTarget = true,
+    beforeRawFile = null
 ) {
     const { state } = runtime;
     const textarea = paneOwnsTarget ? (pane.viewport?.rawNomEditor ?? null) : null;
@@ -281,7 +289,6 @@ function applyValidRawSave(
             textarea.value !== submittedSource &&
             textarea.value !== saved.rawNom);
 
-    const beforeRawFile = pane.activeDetail?.file ? cloneNomFile(pane.activeDetail.file) : null;
     recordEntityRevision(state, saved);
     if (doc !== null && activeSaveSeq > 0 && doc.status !== DOCUMENT_STATES.CLOSED) {
         runtime.documentStore?.rekey(doc, {
@@ -369,7 +376,7 @@ function applyValidRawSave(
     }
 
     syncSiblingPaneAfterEntitySave(runtime, controllers, pane, saved);
-    if (beforeRawFile !== null) {
+    if (beforeRawFile !== null && beforeRawFile.entity?.id === saved.file.entity.id) {
         controllers.undo?.recordMutation({
             afterFile: saved.file,
             beforeFile: beforeRawFile,
@@ -431,6 +438,15 @@ async function persistRawEntitySnapshot(
     }
 
     const doc = pane.document ?? runtime.documentStore?.findByPath(targetRelativePath) ?? null;
+    const liveCommittedRawFile =
+        targetEntityId !== null
+            ? (resolveCommittedEntityFile(runtime, pane, targetEntityId, doc) ??
+              (pane.activeDetail?.file?.entity?.id === targetEntityId
+                  ? pane.activeDetail.file
+                  : null))
+            : null;
+    const beforeRawFile =
+        liveCommittedRawFile !== null ? cloneNomFile(liveCommittedRawFile) : null;
     const expectedRevision =
         doc?.revision ?? pane.activeDetail?.revision ?? pane.activeInvalidNom?.revision ?? "";
     const attempt = beginDocumentSave(doc, {
@@ -444,6 +460,8 @@ async function persistRawEntitySnapshot(
         return false;
     }
     const activeSaveSeq = attempt.saveSeq;
+    const saveStartMs = nowPerformanceMs(runtime);
+    const submittedByteLength = computeUtf8ByteLength(submittedSource);
     if (useSaveRawNomFile) {
         try {
             const outcome = await transport.saveRawNomFile(
@@ -454,6 +472,25 @@ async function persistRawEntitySnapshot(
             if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
                 return false;
             }
+            const durationMs = measureDurationMs(runtime, saveStartMs);
+            const resolvedEntityId =
+                outcome.status === "invalid"
+                    ? (targetEntityId ?? "")
+                    : (outcome.detail?.file?.entity?.id ?? targetEntityId ?? "");
+            logDocsDiagnostic(
+                runtime,
+                durationMs >= SLOW_DOCS_OP_WARN_MS ? "warn" : "trace",
+                "docs.save_raw",
+                null,
+                {
+                    action: "save_raw_file",
+                    duration_ms: durationMs,
+                    entityId: resolvedEntityId,
+                    paneId: pane.paneId,
+                    sizeBytes: submittedByteLength,
+                    status: outcome.status === "invalid" ? "invalid" : "ok",
+                }
+            );
             const paneOwnsTarget =
                 isPaneMounted(runtime, pane) &&
                 getActiveNomRelativePath(pane) === targetRelativePath;
@@ -481,7 +518,8 @@ async function persistRawEntitySnapshot(
                 doc,
                 activeSaveSeq,
                 capturedGeneration,
-                paneOwnsTarget
+                paneOwnsTarget,
+                beforeRawFile
             );
         } catch (error) {
             const paneOwnsTarget =
@@ -514,6 +552,21 @@ async function persistRawEntitySnapshot(
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return false;
         }
+        const durationMs = measureDurationMs(runtime, saveStartMs);
+        logDocsDiagnostic(
+            runtime,
+            durationMs >= SLOW_DOCS_OP_WARN_MS ? "warn" : "trace",
+            "docs.save_raw",
+            null,
+            {
+                action: "save_raw_nom",
+                duration_ms: durationMs,
+                entityId: saved?.file?.entity?.id ?? targetEntityId ?? "",
+                paneId: pane.paneId,
+                sizeBytes: submittedByteLength,
+                status: "ok",
+            }
+        );
         const paneOwnsTarget =
             isPaneMounted(runtime, pane) &&
             pane.activeDetail?.file.entity.id === targetEntityId;
@@ -527,7 +580,8 @@ async function persistRawEntitySnapshot(
             doc,
             activeSaveSeq,
             capturedGeneration,
-            paneOwnsTarget
+            paneOwnsTarget,
+            beforeRawFile
         );
     } catch (error) {
         const paneOwnsTarget =

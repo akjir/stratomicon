@@ -52,6 +52,7 @@ export function cloneAndFreezePluginSettingsValue(value, depth = 0) {
  *   isDisposed?: (() => boolean) | null,
  *   lifecycleSignal?: AbortSignal | null,
  *   makeError: (code: string, message: string) => Error,
+ *   onError?: ((topic: string, error: unknown) => void) | null,
  *   onShellEvent?: ((topic: string, handler: (envelope?: any) => void) => () => void) | null,
  *   options?: PluginSettingsWatchOptions | null,
  *   plugin: Record<string, any>,
@@ -68,12 +69,23 @@ export function createPluginSettingsWatcher(deps) {
         isDisposed: externalIsDisposed = null,
         lifecycleSignal = null,
         makeError,
+        onError = null,
         onShellEvent = null,
         options = null,
         plugin,
         registerCleanup = null,
         unregisterCleanup = null,
     } = deps;
+    const reportError = (topic, error) => {
+        if (typeof onError !== "function") {
+            return;
+        }
+        try {
+            onError(topic, error);
+        } catch {
+            // Isolate diagnostic reporter failures from settings watcher stability.
+        }
+    };
     if (typeof callback !== "function") {
         return () => {};
     }
@@ -165,7 +177,10 @@ export function createPluginSettingsWatcher(deps) {
         let fetched;
         try {
             fetched = await getEntries(watchedScope, readView);
-        } catch {
+        } catch (error) {
+            if (!isDisposed()) {
+                reportError(`settings_watch.fetch_failed:${watchedScope.kind}:${watchedScope.name}`, error);
+            }
             return;
         }
         if (isDisposed() || fetchGeneration !== generation) {
@@ -189,8 +204,8 @@ export function createPluginSettingsWatcher(deps) {
         });
         try {
             listener(frozenEntries, meta);
-        } catch {
-            // Isolate watcher callback errors from sibling settings listeners.
+        } catch (error) {
+            reportError(`settings_watch.callback_failed:${watchedScope.kind}:${watchedScope.name}`, error);
         }
     };
 
@@ -310,8 +325,8 @@ export function createPluginSettingsWatcher(deps) {
         for (const cleanup of [...cleanups]) {
             try {
                 cleanup();
-            } catch {
-                // Isolate unsubscribe errors during settings watch cleanup.
+            } catch (error) {
+                reportError(`settings_watch.unsubscribe_failed:${watchedScope.kind}:${watchedScope.name}`, error);
             }
         }
         cleanups.length = 0;

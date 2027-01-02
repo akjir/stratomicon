@@ -319,8 +319,12 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             let base_bytes = self.load_baseline_bytes(Some(&base_entry))?;
             let local_bytes = self.load_local_bytes_for_conflict(&local_dest)?;
             let remote_download = self.fetch_remote(&remote_dest, false)?;
-            let remote_bytes = remote_download.map(|dl| dl.object.bytes.clone());
-            let remote_etag = remote_download.map(|dl| dl.object.meta.etag.as_str().to_owned());
+            let remote_bytes = remote_download
+                .as_ref()
+                .map(|dl| dl.object.bytes.as_slice());
+            let remote_etag = remote_download
+                .as_ref()
+                .map(|dl| dl.object.meta.etag.as_str().to_owned());
             let detected_at = self.now_utc()?;
             let report = SyncConflictReport::build(SyncConflictBuilder {
                 base_bytes: base_bytes.as_deref(),
@@ -334,7 +338,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 local_bytes: local_bytes.as_deref(),
                 local_path: Some(local_dest.clone()),
                 relative_path: &base_path,
-                remote_bytes: remote_bytes.as_deref(),
+                remote_bytes,
                 remote_etag,
                 remote_path: Some(remote_dest.clone()),
             });
@@ -342,7 +346,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 report,
                 base_bytes.as_deref(),
                 local_bytes.as_deref(),
-                remote_bytes.as_deref(),
+                remote_bytes,
             )?;
             self.remove_remote_cache_entry(remote_dest.as_str());
             blocked_paths.insert(base_path.clone());

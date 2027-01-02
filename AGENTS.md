@@ -7,10 +7,11 @@
 
 | Task | Command |
 | :--- | :--- |
-| Orient / slice / contracts / importers | `python3 -B scripts/agent-orient.py --changed` (`--paths`, `--slice <command\|nom-block\|plugin\|settings\|svg>`, `--contracts [q]`, `--who-imports <js>`) |
+| Orient / slice / contracts / symbols | `python3 -B scripts/agent-orient.py --changed` (`--brief`, `--paths`, `--slice <command\|nom-block\|plugin\|settings\|svg>`, `--contracts [q]`, `--symbols <file>`, `--tests <paths...>`, `--who-imports <js>`) |
 | Preview scoped verification commands | `./scripts/verify.sh --changed --print-commands` (or `--paths <p...> --print-commands`) |
 | Scoped inner-loop verification | `./scripts/verify.sh --changed --fail-fast --memory-cap 14G` (`--paths`, `--mode merge`) |
 | Full pre-push / CI gate | `./scripts/verify.sh --push --memory-cap 16G` (CI/release: `./scripts/verify.sh --full`) |
+| Scale & RSS memory benchmarks | `./scripts/run-scale-benchmarks.sh --rss` (`--profile ci\|standard\|full`, `--timeout <secs>`) |
 | Diff audit / JSON / rule explanation | `python3 -B scripts/check-rules.py --audit-diff <range>` (`--json`, `--explain <CODE>`) |
 
 ## 1. Core Principles & Workflow
@@ -60,8 +61,8 @@ Activate [`.agents/skills/rust-standards/SKILL.md`](.agents/skills/rust-standard
 Activate [`.agents/skills/javascript-standards/SKILL.md`](.agents/skills/javascript-standards/SKILL.md) for all `.js`/`.mjs` work.
 
 - **Shell & DAG:** 3-region Tile App Shell (`strat-ui-framework-spec.md`: flat BSP projection, zero Core hardcodes, `WindowShell` drawers, single vs multi-window, 1 view + Back/Forward per tile). DAG: `stratomicon-ui/`, `transport/` -> `shared/` -> `declarative/`, `tiling/`, `plugin-host/`, `views/` -> `shell/` -> `app.js`.
-- **UI Kit & Design (`STRAT-UI-017`..`019`):** Use frozen `context.ui` (7 namespaces, 25 builders, 30 `UI_TOKENS`) and Tier 2 CSS tokens (zero hardcoded colors; Framed Card via `onRegisterCardChrome("framed")`). Adopt `.skit-*`, `28px` toolbars vs `34px` forms (max 1 primary CTA), persistent drawer `<input>` handles, and Forced-Colors a11y.
-- **Performance & Lifecycle:** Use `observeTileVisibility`, `trimMemory()`, `contain: layout paint`, rAF `ResizeObserver`, zero `backdrop-filter`/layout transitions, and lazy video facades. Separate `.nom` syntax from display text; dispose listeners/SSE/timers; guard post-`await` writes against disposed views, stale `vault_epoch`, and unloads.
+- **UI Kit & Design (`STRAT-UI-017`..`019`):** Use frozen `context.ui` (7 namespaces, 25 builders, 30 `UI_TOKENS`) and Tier 2 CSS tokens (zero hardcoded colors; Framed Card via `onRegisterCardChrome("framed")`). Adopt `.skit-*`, universal pill/bubble toggles (`createToggle`/`.skit-toggle` for all boolean controls outside `.nom` task checklists), `28px` toolbars vs `34px` forms (max 1 primary CTA), persistent drawer `<input>` handles, and Forced-Colors a11y.
+- **Performance, Media & Lifecycle:** Use `observeTileVisibility`, `trimMemory()`, `contain: layout paint`, rAF `ResizeObserver`, zero `backdrop-filter`/layout transitions, lazy video facades, and hardened `app-media`/`PluginMediaUrlPool` media security (strict local URL/MIME/magic-byte allowlists, bounded Base64/blob pools, SVG active-content blocking). Separate `.nom` syntax from display text; dispose listeners/SSE/timers; guard post-`await` writes against disposed views, stale `vault_epoch`, and unloads.
 - **Types (Zero Build Step):** Vanilla HTML/CSS/ES-module JS; sync `types/frontend/*.d.ts`, `jsconfig.json`, `jsconfig.strict.json` and run direct `tsc --noEmit` (never `npx tsc`).
 
 ## 5. `.nom`, Sync & Platform Security
@@ -76,7 +77,7 @@ Activate [`.agents/skills/javascript-standards/SKILL.md`](.agents/skills/javascr
 - **Parallel Subagents (`P-SUBAGENT-ISOLATION`):** Disjoint `Write Set`s per write subagent; verify assigned targets, clean up finished subagents, run full gates at wave barrier. Never run concurrent sessions on one working tree; isolate via `scripts/wt.sh` sibling `wt/<slug>` worktrees.
 - **Anti-Hang (`P-ANTI-HANG`):** Never allow unbounded waits. Every test/build/E2E command needs OS `timeout` + `NotificationTimeoutSeconds`; direct `node --test` needs `--test-force-exit --test-timeout=...`; frontend tests use `t.after(...)` / `createSafeTestTimers` / `createSandboxTestHarness({ testContext })`; parents set `schedule` watchdogs.
 - **Convergence (`P-CONVERGENCE`):** After 2 consecutive passes hitting defects in one subsystem, stop patching, state unified root invariants, and refactor centrally. Run at most one capped diff check, fix once, verify, and conclude. On watchdog hit, `send_message` scanners to emit verified findings within `<= 60s` before killing.
-- **Diagnostic Logging (`strat-logging-spec.md`):** Log errors, denials, fallbacks, and lifecycle via `stratomicon-core` (`CORE`/`NOM`/`INDEX`/`SYNC`/`MCP`/`PLUGIN`/`TRANSPORT`/`UI`/`PLUGIN:<id>`), `logShellDiagnostic`, or `context.log`. Gate `debug` via `LogFilterGate`, rate-limit spam, redact secrets/paths/content, `7`-day/`5`-file retention.
+- **Diagnostic Logging (`strat-logging-spec.md`):** Log errors, denials, fallbacks, and lifecycle via `stratomicon-core` (`CORE`/`NOM`/`INDEX`/`SYNC`/`MCP`/`PLUGIN`/`TRANSPORT`/`UI`/`PLUGIN:<id>`), `logShellDiagnostic`, or `context.log`. Gate `debug`/`trace` via `LogFilterGate` (use zero-alloc `PerfTraceSpan` for `trace` performance timing spans), rate-limit spam, redact secrets/paths/content, `7`-day/`5`-file retention.
 - **Gates:** Scope checks run via `scripts/impact-scope.py` (quiet failure-only; `--verbose` opt-in). Run `./scripts/verify.sh --changed` (`--mode merge` for `/wt-merge`/`/commit`), `check-rules.py --audit-diff <range>`, `./scripts/verify.sh --push`, `./scripts/verify.sh --full`, and `scripts/wt.sh gc`.
 
 ## 7. Open Design Boundaries

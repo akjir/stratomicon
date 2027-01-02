@@ -4,10 +4,12 @@
 //! Pure, I/O-free data model, bijective value types, scopes, storage buckets, and resource bounds
 //! for Stratomicon's unified domain-scoped Key-Value Settings Store.
 
+use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
@@ -210,7 +212,7 @@ impl McpEnabledGate {
     /// Returns `true` when `server.mcp_enabled` is currently enabled.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(AtomicOrdering::Relaxed)
     }
 
     /// Creates a new gate initialized with `enabled`.
@@ -221,7 +223,7 @@ impl McpEnabledGate {
 
     /// Publishes an updated `server.mcp_enabled` state for lock-free readers.
     pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.0.store(enabled, Ordering::Relaxed);
+        self.0.store(enabled, AtomicOrdering::Relaxed);
     }
 }
 
@@ -335,13 +337,11 @@ impl SettingsDocument {
         }
     }
 
-    /// Looks up a Global Store domain map without allocating a [`SettingsScope`].
+    /// Looks up a Global Store domain map in `O(log N)` time without allocating a [`SettingsScope`].
     #[must_use]
     pub fn get_global_scope(&self, domain: &str) -> Option<&BTreeMap<String, SettingsValue>> {
-        self.scopes.iter().find_map(|(scope, map)| match scope {
-            SettingsScope::Global(name) if name == domain => Some(map),
-            SettingsScope::Global(_) | SettingsScope::Plugin(_) => None,
-        })
+        let lookup = GlobalScopeLookup(domain);
+        self.scopes.get(&lookup as &(dyn ScopeLookupKey + '_))
     }
 
     /// Reads a string value from a Global Store domain without allocating a [`SettingsScope`].
@@ -678,6 +678,56 @@ impl SettingsScope {
         } else {
             Err(CoreError::ConfigInvalidScope)
         }
+    }
+}
+
+/// Zero-allocation borrowed lookup key targeting [`SettingsScope::Global`] inside a [`BTreeMap`].
+struct GlobalScopeLookup<'a>(&'a str);
+
+/// Private lookup key trait preserving exact [`SettingsScope`] `Ord`/`Eq` ordering for `O(log N)`
+/// borrowed `BTreeMap::get` lookups without allocating a `String`.
+trait ScopeLookupKey {
+    fn scope_parts(&self) -> (u8, &str);
+}
+
+impl ScopeLookupKey for GlobalScopeLookup<'_> {
+    fn scope_parts(&self) -> (u8, &str) {
+        (0, self.0)
+    }
+}
+
+impl ScopeLookupKey for SettingsScope {
+    fn scope_parts(&self) -> (u8, &str) {
+        match self {
+            Self::Global(name) => (0, name.as_str()),
+            Self::Plugin(id) => (1, id.as_str()),
+        }
+    }
+}
+
+impl<'a> Borrow<dyn ScopeLookupKey + 'a> for SettingsScope {
+    fn borrow(&self) -> &(dyn ScopeLookupKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn ScopeLookupKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.scope_parts() == other.scope_parts()
+    }
+}
+
+impl Eq for dyn ScopeLookupKey + '_ {}
+
+impl PartialOrd for dyn ScopeLookupKey + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn ScopeLookupKey + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.scope_parts().cmp(&other.scope_parts())
     }
 }
 
@@ -1204,4 +1254,42 @@ pub(crate) fn validate_scope_key(scope: &SettingsScope, key: &str) -> Result<(),
         return Err(CoreError::ConfigInvalidKey);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_global_scope_performs_exact_lookup_without_confusing_plugin_scopes() {
+        let mut scopes = BTreeMap::new();
+        let mut core_entries = BTreeMap::new();
+        core_entries.insert(
+            "mode".to_owned(),
+            SettingsValue::String("strict".to_owned()),
+        );
+        let mut editor_entries = BTreeMap::new();
+        editor_entries.insert("tab_width".to_owned(), SettingsValue::Int(4));
+        let mut plugin_entries = BTreeMap::new();
+        plugin_entries.insert(
+            "mode".to_owned(),
+            SettingsValue::String("plugin-shadow".to_owned()),
+        );
+        scopes.insert(SettingsScope::Global("core".to_owned()), core_entries);
+        scopes.insert(SettingsScope::Global("editor".to_owned()), editor_entries);
+        scopes.insert(SettingsScope::Plugin("core".to_owned()), plugin_entries);
+        scopes.insert(
+            SettingsScope::Plugin("only-plugin".to_owned()),
+            BTreeMap::new(),
+        );
+
+        let document = SettingsDocument::from_scopes(scopes);
+        assert_eq!(document.get_global_str("core", "mode"), Some("strict"));
+        assert_eq!(document.get_global_i64("editor", "tab_width"), Some(4));
+        assert!(
+            document.get_global_scope("only-plugin").is_none(),
+            "plugin scope must never match get_global_scope"
+        );
+        assert!(document.get_global_scope("missing").is_none());
+    }
 }

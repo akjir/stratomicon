@@ -15,7 +15,7 @@ use stratomicon_protocol::{
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson, BoundedOptionalJson, EmptyJsonObject};
+use super::middleware::{BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request wrapper for `POST /api/history/snapshot`.
 #[derive(Deserialize)]
@@ -69,7 +69,6 @@ async fn handle_get_history_snapshot(
 ) -> Result<Response, ServerError> {
     let snapshot =
         run_blocking(move || Ok(state.core().get_history_snapshot(&payload.entry_id)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/history/snapshot.");
     Ok(Json(snapshot).into_response())
 }
 
@@ -80,7 +79,6 @@ async fn handle_list_document_history(
 ) -> Result<Response, ServerError> {
     let request = payload.request.unwrap_or_default();
     let list = run_blocking(move || Ok(state.core().list_document_history(request)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/history/list.");
     Ok(Json(list).into_response())
 }
 
@@ -91,7 +89,6 @@ async fn handle_purge_document_history(
 ) -> Result<Response, ServerError> {
     let result =
         run_blocking(move || Ok(state.core().purge_document_history(payload.request)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/history/purge-document.");
     Ok(Json(result).into_response())
 }
 
@@ -101,7 +98,6 @@ async fn handle_purge_vault_history(
     BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().purge_vault_history()?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/history/purge-vault.");
     Ok(Json(result).into_response())
 }
 
@@ -112,6 +108,5 @@ async fn handle_restore_document_version(
 ) -> Result<Response, ServerError> {
     let result =
         run_blocking(move || Ok(state.core().restore_document_version(payload.request)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/history/restore.");
     Ok(Json(result).into_response())
 }

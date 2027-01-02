@@ -6,6 +6,7 @@
  * metrics, and toolbar visual synchronization for `app-base`.
  */
 
+import { scheduleRuntimeTimer } from "./app_docs_runtime.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile } from "./editor_model.js";
 import {
@@ -326,10 +327,14 @@ export function scheduleRawValidation(runtime, controllers, paneId) {
         return;
     }
     const requestSeq = pane.rawValidationSeq;
-    pane.rawValidationTimerId = setTimeout(() => {
-        pane.rawValidationTimerId = null;
-        void runLiveRawValidation(runtime, pane, requestSeq);
-    }, RAW_VALIDATION_DEBOUNCE_MS);
+    pane.rawValidationTimerId = scheduleRuntimeTimer(
+        runtime,
+        () => {
+            pane.rawValidationTimerId = null;
+            void runLiveRawValidation(runtime, pane, requestSeq);
+        },
+        RAW_VALIDATION_DEBOUNCE_MS
+    );
     void controllers;
 }
 
@@ -445,7 +450,26 @@ function syncRawWrapResizeObserver(runtime, pane, wordWrap) {
     if (!textarea) {
         return;
     }
-    const handleResize = () => {
+    const { globalObject } = runtime;
+    const requestAnimationFrameFn =
+        typeof globalObject?.requestAnimationFrame === "function"
+            ? globalObject.requestAnimationFrame.bind(globalObject)
+            : null;
+    const cancelAnimationFrameFn =
+        typeof globalObject?.cancelAnimationFrame === "function"
+            ? globalObject.cancelAnimationFrame.bind(globalObject)
+            : null;
+    /** @type {number | null} */
+    let pendingRafId = null;
+
+    const cancelPendingRaf = () => {
+        if (pendingRafId !== null) {
+            cancelAnimationFrameFn?.(pendingRafId);
+            pendingRafId = null;
+        }
+    };
+
+    const runResizeSync = () => {
         if (
             runtime.disposed ||
             pane.viewport === null ||
@@ -460,24 +484,40 @@ function syncRawWrapResizeObserver(runtime, pane, wordWrap) {
         }
         syncRawEditorVisuals(runtime, {}, pane.paneId);
     };
-    const { globalObject } = runtime;
+
+    const scheduleResizeSync = () => {
+        if (requestAnimationFrameFn === null) {
+            runResizeSync();
+            return;
+        }
+        if (pendingRafId !== null) {
+            return;
+        }
+        pendingRafId = requestAnimationFrameFn(() => {
+            pendingRafId = null;
+            runResizeSync();
+        });
+    };
+
     const ResizeObserverConstructor =
         typeof globalObject?.ResizeObserver === "function" ? globalObject.ResizeObserver : null;
     if (ResizeObserverConstructor !== null) {
-        const observer = new ResizeObserverConstructor(handleResize);
+        const observer = new ResizeObserverConstructor(scheduleResizeSync);
         observer.observe(textarea);
         pane.rawWrapResizeObserver = {
             disconnect() {
+                cancelPendingRaf();
                 observer.disconnect();
             },
         };
         return;
     }
     if (typeof globalObject?.addEventListener === "function") {
-        globalObject.addEventListener("resize", handleResize);
+        globalObject.addEventListener("resize", scheduleResizeSync);
         pane.rawWrapResizeObserver = {
             disconnect() {
-                globalObject.removeEventListener?.("resize", handleResize);
+                cancelPendingRaf();
+                globalObject.removeEventListener?.("resize", scheduleResizeSync);
             },
         };
     }

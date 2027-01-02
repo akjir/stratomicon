@@ -1,6 +1,6 @@
 # Stratomicon Diagnostic Logging Specification
 
-**Version:** 0.17.0
+**Version:** 0.18.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -11,7 +11,7 @@ Defines Stratomicon's unified core and plugin diagnostic logging pipeline, secre
 | Aspect | Value |
 | :--- | :--- |
 | Format version | `@meta format=1` (single-line plain text, UTF-8, LF) |
-| Primary module | `crates/stratomicon-core/src/logging/{mod,types,sanitize,format,parse,store,files}.rs` |
+| Primary module | `crates/stratomicon-core/src/logging/{mod,types,sanitize,format,parse,store,files,trace}.rs` |
 | Viewer plugin | `plugins/core/app-log/` (`window_mode single`, `placement bottom`, mandatory Core) |
 | Config scopes | `global:logging` (`device` `settings.json`); `plugin:app-log` (`device` viewer prefs) |
 | Retention & caps | `5_000` lines / `2 MiB` buffer; `7` days / `5` files per `(platform, vault_slug)` |
@@ -37,7 +37,7 @@ Logging policy lives in `global:logging` inside `device` `settings.json` ([STRAT
 | `plugin:app-log.wrap_lines` | `bool` | `false` | Toggles line wrapping in the `app-log` console. |
 | `plugin:app-log.confirm_clear` | `bool` | `false` | Prompts before executing `Clear log`. |
 
-- **Zero-allocation fast path:** Lock-free `LogFilterGate` (`AtomicU8` packing enabled bit, severity bits, and `include_plugins` bit) short-circuits disabled, below-level, or filtered plugin calls with zero heap allocations.
+- **Zero-allocation fast path & `PerfTraceSpan`:** Lock-free `LogFilterGate` (`AtomicU8` packing enabled bit, severity bits, and `include_plugins` bit) short-circuits disabled, below-level, or filtered plugin calls with zero heap allocations. `PerfTraceSpan` (`trace.rs`) starts a monotonic `Instant` only when `LogFilterGate::allows_core(LogLevel::Trace)` is true (zero allocations and zero clock syscalls when `Trace` is disabled), formatting exact `duration_us` and fixed-precision `duration_ms` (`"0.00"`) via `format_duration_ms`. On the frontend, `startShellPerfSpan` (`frontend/shell/diagnostics.js`) returns a frozen `NOOP_PERF_SPAN` when `trace` capture is inactive and records `duration_ms` only when enabled.
 
 ## 3. Canonical Log Format and Session Metadata
 
@@ -105,6 +105,7 @@ Every event name, field key, field value, and message passes through single-pass
 
 - **Buffer ceiling:** `MAX_LOG_LINES = 5_000`, `MAX_LOG_FILE_BYTES = 2 MiB`; overflow prunes oldest `20%` non-`CRASH` lines (evicting oldest `CRASH` only as hard anti-DoS cap).
 - **Incremental queries:** `snapshot_since` binary-searches (`partition_point`) monotonic `seq` in `O(log N + delta)` with incremental `plugin_source_counts`.
+- **Deferred off-lock & read-only queue (`DeferredLogQueue`):** Off-lock workers and read-only helpers (`ThumbnailRuntime`, `IndexService`, `FileStore`, `PluginService`, `HistoryStore`) enqueue structured core logs through `DeferredLogQueue` (`MAX_DEFERRED_LOG_ENTRIES = 2_048`) gated by `LogFilterGate`. On overflow, oldest records drop FIFO and drain emits one coalesced `[WARN ] [CORE] logging.deferred.dropped` entry (`capacity`, `dropped`). Draining into `LogStore` (on any subsequent `LogService` access, snapshot, or mutable sink) sets `has_unnotified_entries` so `EventLogSink` emits a coalesced `CoreEvent::LogsUpdated` wakeup.
 - **Snapshot telemetry:** Exposes `buffer_bytes`, `max_file_bytes`, `max_lines`, `pruned_count`, `crash_count`, `latest_seq`, `dropped_rate_limited_count`, `rate_limited_plugins`, `disk_write_errors`, `last_write_error`, `metadata.{runtime_mode,session_id}`. `LogsUpdated` sends `{ revision, total_entries, warning_count, error_count, crash_count }`.
 - **Daily files:** Outside vault (`<LOCAL_APP_DATA>/logs/`), named `stratomicon_<YYYY-MM-DD>_<platform>_<vault_slug>.log` (6-char SHA-256 suffix; `app` when closed). `Trace` and `Debug` batch up to `8` lines; `Info`+ / batches / rollovers / clears / `Drop` flush immediately. Full rewrites use `write_bytes_atomically`.
 - **Retention & deletion:** Auto-prunes files older than `MAX_RETAINED_LOG_DAYS = 7` days and keeps at most `MAX_RETAINED_LOG_FILES = 5` files per `(platform, vault_slug)`. `Clear log` deletes the active stream's files immediately; disabling `global:logging.enabled` deletes all platform log files across vaults.
@@ -113,10 +114,10 @@ Every event name, field key, field value, and message passes through single-pass
 
 | Layer | Representative Event Prefixes & Coverage |
 | :--- | :--- |
-| `core` & `protocol` | `mutation.*`, `index.{stage4_update_failed,rebuild*,repair*,sync_deferred}`, `entity.*`, `vault_file.*`, `reconcile.*`, `vault.*`, `settings.*`, `plugins.*`, `plugin.{permission.denied,command.*,secrets.*}`, `history.*`, `thumbnail.*`, `sync.*`, `transport.bridge.slow_lock`. |
-| `server` | `server.http.{host_denied,origin_denied,auth_denied,server_error}`, `server.media_stream.{read_failed,truncated_eof}`, `server.sse.{limit_exceeded,lagged}`, `mcp.{request.rejected,tool.*}`. |
-| `app` | `protocol.request.failed` (no tokens/OS paths), `media_stream.{started,request_failed,read_failed,truncated_eof}`, `ipc.task_panicked`, `system_fs.permission_denied`, `server.{started,stopped}`, `app.shutdown`, startup checks (`plugin.core_whitelist.rejected`, `plugin.dev.load_failed`, `settings.init_failed`). |
-| Frontend & plugins | `transport.{sse,tauri}.*` (`TRANSPORT`), `logShellDiagnostic` (`12/s` + backoff, `UI`), `logShellDiagnosticLazy` (`64/s` isolated `trace` cap, zero-RPC/zero-alloc when inactive: `shell.window.focus_changed`, `shell.window.dom_focus`, `shell.trace.rate_limited`), `plugin_sandbox.security_denied`, and all Core plugins via `context.log` (`PLUGIN:<id>`, including `app-media` container/codec/image debug telemetry and audio-codec failure diagnostics without paths, filenames, URLs, or container user metadata tags). |
+| `core` & `protocol` | `mutation.*`, `index.{stage4_update_failed,rebuild*,repair*,sync_deferred}`, `entity.*`, `vault_file.*`, `reconcile.*`, `vault.*`, `settings.*`, `plugins.*`, `plugin.{permission.denied,command.*,secrets.*}`, `history.*`, `thumbnail.*`, `sync.*`, `logging.deferred.dropped`, `runtime.memory.trimmed`, `transport.bridge.slow_lock`, plus zero-alloc `PerfTraceSpan` (`duration_ms`/`duration_us`) spans across core services and `CoreBridge`. |
+| `server` | `server.http.{host_denied,origin_denied,auth_denied,server_error,request}`, `server.media_stream.{read_failed,truncated_eof}`, `server.sse.{limit_exceeded,lagged}`, `mcp.{request,request.rejected,tool.*}` (`PerfTraceSpan` `duration_ms`/`duration_us` when `Trace` is enabled). |
+| `app` | `protocol.request{,.failed}` (no tokens/OS paths), `media_stream.{started,request,request_failed,read_failed,truncated_eof}`, `ipc.task_panicked`, `system_fs.permission_denied`, `server.{started,stopped}`, `app.shutdown`, `vault_watcher` + IPC `PerfTraceSpan` timing spans, startup checks (`plugin.core_whitelist.rejected`, `plugin.dev.load_failed`, `settings.init_failed`). |
+| Frontend & plugins | `transport.{sse,tauri}.*` (`TRANSPORT`), `logShellDiagnostic` (`12/s` + backoff, `UI`), `logShellDiagnosticLazy` (`64/s` isolated `trace` cap, zero-RPC/zero-alloc when inactive: `shell.window.focus_changed`, `shell.window.dom_focus`, `shell.trace.rate_limited`), `startShellPerfSpan` (`duration_ms` trace spans), `shell.window.focus_oscillation_damped`, `plugin_sandbox.security_denied`, and all Core plugins via `context.log` (`PLUGIN:<id>`, including `duration_ms` trace timings and `app-media` container/codec/image debug telemetry without paths, filenames, URLs, or container user metadata tags). |
 
 ## 7. Core `app-log` Viewer Plugin (Single-Window)
 
@@ -126,7 +127,7 @@ Every event name, field key, field value, and message passes through single-pass
 | :--- | :--- |
 | Settings & Top Bar pill | `slot-diagnostics-settings` edits `global:logging` + `plugin:app-log` and reveals folder; `slot-log-alerts` shows error/crash count (hidden when disabled/zero), hydrates on mount, focuses `app-log` filtered to `error`. |
 | Commands & window | Commands `app-log:{open,insert-marker,copy-report}`. Single window `slot-log-viewer` (`placement bottom`, `mobileLabel "Logs"`, `order 90`) switches `Logs` \| `Bridge inspector`; exports `{ dispose, trimMemory }`; closes when `logging.enabled` becomes `false`. |
-| `Logs` console & toolbar | Virtualized (`>= 80` lines, `24px` stride), auto-follow, wrap toggle, syntax cells, `diagnostic.marker` highlights, keys (`Ctrl+F`, `ArrowUp`/`Down`, `End`, `F`, `M`). Toolbar: live/paused/archive pill, capture level select (`Trace`/`Debug`/`Info`), `Mark`, retained archive select, Prev/Next error, Refresh, Copy, Export (`.log`/`.json`/report/Markdown), Open folder, Clear. |
+| `Logs` console & toolbar | Virtualized (`>= 80` lines, `24px` stride), auto-follow, syntax cells, `diagnostic.marker` highlights, tabular duration pills (`<50ms` normal, `50-199ms` warn, `>=200ms` danger), and live metadata slow/max perf stats (`Slow >=50ms: <count> \| Max: <duration>`). Virtualized multi-line selection (`Click`, `Shift+Click`, `Ctrl/Cmd+Click`, `Ctrl/Cmd+A`, `Shift+ArrowUp/Down`, `Esc` clear) with floating selection bar (`Copy text`, `Copy JSONL`, `Select all visible`, `Clear`) plus keyboard shortcuts (`Ctrl/Cmd+C` plain text, `Ctrl/Cmd+Shift+C` JSONL, `Ctrl+F`, `ArrowUp`/`Down`, `End`, `P`/`F`/`Space` pause/resume with saturation-safe `Paused (+N)` unseen counter tracking monotonic `latestSeq` deltas, `M` marker). Quick filter pills (`All`, `Warn+`, `Error+`, `Perf`, `Slow >=50ms` via `min_ms:50`), toolbar `Wrap` toggle, live/paused/archive pill, capture level select (`Trace`/`Debug`/`Info`), `Mark`, retained archive select, Prev/Next error, Refresh, `Copy selected` / `Copy visible`, `Export` (`.log`/`.json`/Export visible `.jsonl`/report/Markdown), Open folder, Clear. |
 | `Bridge inspector` | `log_bridge_inspector_view.js`: per-plugin cards (`DEV` badge, iframes, `req/s` vs `120/s`, `context.state` vs `64 KiB`, `blob:` handles via `host:diagnostics-probe`, targets, denials) + filterable live `plugin-bridge/1` RPC/denial stream (`Refresh`, `Clear`). |
 | Drawers | **Left (`Filter`):** capture-gated min level (`Trace`/`Debug` shown in live mode only when captured, plus `Info`/`Warn`/`Error`/`Crash`; archives expose levels present in the file), time window, structured search (`event:`, `source:`, `level:`, `field:k=v`, `min_ms:`, `-exclude`, `Aa`), source pills. **Bottom (`Event detail`):** metadata chips, copyable KV grid, raw `<pre>`, quick filters. **Right (`Diagnostics`):** buffer/prune/write-error stats, Bridge summary, clickable source/event breakdowns, SQLite health (`Rebuild`), `CoreBridge` lock latency (`Reset`). |
 

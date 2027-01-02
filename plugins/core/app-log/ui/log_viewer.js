@@ -14,19 +14,22 @@ import {
 } from "./log_diagnostics_drawer.js";
 import {
     CORE_SUBSYSTEMS,
+    SLOW_DURATION_THRESHOLD_MS,
     buildDiagnosticReport,
     buildFilterPillsSignature,
     captureLogFilterState,
-    collectFilteredLines,
+    collectFilteredLinesWithStats,
     createInitialFilterState,
-    findErrorIndices,
     formatByteSize,
     formatDiagnosticReportMarkdown,
+    formatDurationMs,
     formatLogError,
     formatLogLinesAsJson,
+    formatLogLinesAsJsonl,
     formatLogLinesForExport,
     formatLogStatsCounter,
     parseLogEntry,
+    parseSearchQuery,
     registerKnownPluginIds,
     resolveEffectiveCaptureFloorLevel,
     resolveLevelRank,
@@ -47,10 +50,11 @@ import {
     renderConsoleLines,
     scrollConsoleToBottom,
     scrollRowIndexIntoView,
-    syncSelectedLogRowInPlace,
+    syncSelectedLogRowsInPlace,
 } from "./log_virtual_console.js";
 
 const BLOB_REVOKE_DELAY_MS = 1000;
+const DANGER_DURATION_MS = 200;
 const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 const SEARCH_DEBOUNCE_LINE_THRESHOLD = 200;
 const SEARCH_DEBOUNCE_MS = 100;
@@ -72,9 +76,12 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   bridgeProbeError: string | null,
  *   bridgeRequestGeneration: number,
  *   caseSensitive: boolean,
+ *   cursorLineKey: string | null,
  *   detailElements: LogDetailElements | null,
+ *   diagnosticsContainer: HTMLElement | null,
  *   diagnosticsElements: LogDiagnosticsElements | null,
  *   dirtyWhileHidden: boolean,
+ *   errorIndices: Array<number>,
  *   filterElements: LogFilterElements | null,
  *   filteredLines: Array<LogLineEntry>,
  *   hasCustomPluginSelection: boolean,
@@ -94,24 +101,32 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   lastFilesSignature: string,
  *   lastHeaderBadgeText: string | null,
  *   lastHeaderBadgeTone: "error" | "warn" | null,
+ *   lastLiveSeq: number,
  *   lastLiveTotalEntries: number,
  *   lastPillsSignature: string,
  *   lastRenderedDetailKey: string | null,
+ *   lastRuntimeWrapLines: boolean | null,
  *   lastSubtitleText: string | null,
  *   lastVirtualRange: { endIndex: number, startIndex: number, totalCount: number } | null,
  *   minimumLevel: string,
+ *   pendingRevokeTimers: Map<unknown, () => void>,
+ *   perfOnly: boolean,
  *   pillAbortController: AbortController | null,
  *   searchDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   searchText: string,
  *   selectedEntry: LogLineEntry | null,
  *   selectedLineKey: string | null,
+ *   selectedLineKeys: Set<string>,
  *   selectedPlugins: Set<string>,
  *   selectedSubsystems: Set<string>,
+ *   selectionState: UiSelectionState,
  *   surfaceElements: LogSurfaceElements | null,
  *   timeWindow: "15m" | "1m" | "5m" | "all" | "since_marker",
  *   timestampMode: "local" | "relative" | "utc",
  *   unseenWhilePausedCount: number,
  *   viewportMounted: boolean,
+ *   visibleEntriesByKey: Map<string, LogLineEntry>,
+ *   visibleLineKeys: Array<string>,
  *   windowShell: Readonly<WindowShellApi> | null,
  *   wrapLines: boolean,
  * }} LogViewerState
@@ -147,6 +162,7 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   onStateChanged?: () => void,
  *   onUnmounted: () => void,
  *   onUpdateCaptureLevel?: (level: string) => Promise<void> | void,
+ *   onUpdateWrapLines?: (wrapLines: boolean) => Promise<void> | void,
  *   onVisibilityChanged?: (
  *     visible: boolean,
  *     visibilityOptions?: { managedTrim?: boolean }
@@ -156,6 +172,8 @@ const SEARCH_DEBOUNCE_MS = 100;
  * }} options Controller dependencies.
  */
 export function createLogViewerController(options) {
+    const selectionApi = resolveSelectionApi(options.ui);
+    const initialSelectionState = selectionApi.createSelectionState();
     /** @type {LogViewerState} */
     const viewerState = {
         ...createInitialFilterState(),
@@ -165,9 +183,12 @@ export function createLogViewerController(options) {
         bridgePluginFilter: "",
         bridgeProbeError: null,
         bridgeRequestGeneration: 0,
+        cursorLineKey: null,
         detailElements: null,
+        diagnosticsContainer: null,
         diagnosticsElements: null,
         dirtyWhileHidden: false,
+        errorIndices: [],
         filterElements: null,
         isTileHidden: false,
         lastCaptureFloorLevel: "info",
@@ -175,17 +196,25 @@ export function createLogViewerController(options) {
         lastFilesSignature: "",
         lastHeaderBadgeText: null,
         lastHeaderBadgeTone: null,
+        lastLiveSeq: 0,
         lastLiveTotalEntries: 0,
         lastRenderedDetailKey: null,
+        lastRuntimeWrapLines: null,
         lastSubtitleText: null,
+        pendingRevokeTimers: new Map(),
+        perfOnly: false,
         pillAbortController: null,
         searchDebounceTimerId: null,
         selectedEntry: null,
         selectedLineKey: null,
+        selectedLineKeys: initialSelectionState.selectedIds,
+        selectionState: initialSelectionState,
         surfaceElements: null,
         timestampMode: "utc",
         unseenWhilePausedCount: 0,
         viewportMounted: false,
+        visibleEntriesByKey: new Map(),
+        visibleLineKeys: [],
         windowShell: null,
         wrapLines: false,
     };
@@ -224,7 +253,208 @@ export function createLogViewerController(options) {
             return;
         }
         viewerState.timestampMode = preferences.timestampMode ?? "utc";
-        viewerState.wrapLines = Boolean(preferences.wrapLines);
+        const runtimeWrap = Boolean(preferences.wrapLines);
+        if (viewerState.lastRuntimeWrapLines === null || runtimeWrap !== viewerState.lastRuntimeWrapLines) {
+            viewerState.lastRuntimeWrapLines = runtimeWrap;
+            viewerState.wrapLines = runtimeWrap;
+        }
+    };
+
+    const getSelectedLogLines = () => {
+        const orderedIds = selectionApi.getSelectedIds(
+            viewerState.selectionState,
+            viewerState.visibleLineKeys
+        );
+        /** @type {Array<LogLineEntry>} */
+        const selected = [];
+        for (const key of orderedIds) {
+            const entry = viewerState.visibleEntriesByKey.get(key);
+            if (entry) {
+                selected.push(entry);
+            }
+        }
+        return selected;
+    };
+
+    const syncSelectionReferences = (explicitEntry = null) => {
+        const cursorKey = viewerState.selectionState.cursorId;
+        viewerState.selectedLineKeys = viewerState.selectionState.selectedIds;
+        viewerState.cursorLineKey = cursorKey;
+        viewerState.selectedLineKey = cursorKey;
+        if (cursorKey !== null) {
+            viewerState.selectedEntry =
+                viewerState.visibleEntriesByKey.get(cursorKey) ??
+                (explicitEntry && computeLogLineKey(explicitEntry) === cursorKey
+                    ? explicitEntry
+                    : null);
+        } else {
+            viewerState.selectedEntry = null;
+        }
+    };
+
+    const syncSelectionChrome = () => {
+        const surface = viewerState.surfaceElements;
+        if (!surface) {
+            return;
+        }
+        const selectedCount = viewerState.selectionState.selectedIds.size;
+        const visibleCount = viewerState.filteredLines.length;
+        const isBridgeMode = viewerState.activeViewMode === "bridge";
+        surface.selectionBar.hidden = isBridgeMode || selectedCount === 0;
+        surface.selectionCountLabel.textContent =
+            selectedCount === 1 ? "1 line selected" : `${selectedCount} lines selected`;
+        surface.copyButtonLabel.textContent =
+            selectedCount > 0 ? `Copy selected (${selectedCount})` : `Copy visible (${visibleCount})`;
+        surface.copyButton.disabled = selectedCount === 0 && visibleCount === 0;
+        surface.wrapButton.setAttribute("aria-pressed", String(viewerState.wrapLines));
+        surface.wrapButton.className = viewerState.wrapLines
+            ? "btn btn-xs log-wrap-toggle log-wrap-toggle-active"
+            : "btn btn-xs log-wrap-toggle";
+    };
+
+    const syncQuickFilterButtons = (captureFloorLevel = viewerState.lastCaptureFloorLevel) => {
+        const surface = viewerState.surfaceElements;
+        if (!surface) {
+            return;
+        }
+        const hasSlowFilter = hasSlowMinMsQuery(viewerState.searchText);
+        const floorRank = resolveLevelRank(captureFloorLevel);
+        const minRank = resolveLevelRank(viewerState.minimumLevel);
+        const activeId = hasSlowFilter
+            ? "slow"
+            : viewerState.perfOnly
+              ? "perf"
+              : viewerState.minimumLevel === "error" || viewerState.minimumLevel === "crash"
+                ? "error"
+                : viewerState.minimumLevel === "warn"
+                  ? "warn"
+                  : minRank <= floorRank
+                    ? "all"
+                    : null;
+        for (const [id, button] of surface.quickFilterButtons.entries()) {
+            const active = id === activeId;
+            button.setAttribute("aria-pressed", String(active));
+            button.className = active
+                ? "btn btn-xs log-quick-filter-btn log-quick-filter-active"
+                : "btn btn-xs log-quick-filter-btn";
+        }
+    };
+
+    const applyQuickFilter = (mode) => {
+        clearSearchDebounce();
+        const captureFloorLevel = resolveActiveCaptureFloor(
+            options.getSnapshot(),
+            options.getSelectedFileName?.() ?? null
+        );
+        const strippedSearch = stripSlowMinMsToken(viewerState.searchText);
+        if (mode === "all") {
+            viewerState.perfOnly = false;
+            viewerState.minimumLevel = captureFloorLevel;
+            viewerState.searchText = strippedSearch;
+        } else if (mode === "warn") {
+            viewerState.perfOnly = false;
+            viewerState.minimumLevel = "warn";
+            viewerState.searchText = strippedSearch;
+        } else if (mode === "error") {
+            viewerState.perfOnly = false;
+            viewerState.minimumLevel = "error";
+            viewerState.searchText = strippedSearch;
+        } else if (mode === "perf") {
+            const nextPerfOnly = !viewerState.perfOnly;
+            viewerState.perfOnly = nextPerfOnly;
+            if (nextPerfOnly) {
+                viewerState.minimumLevel = captureFloorLevel;
+                viewerState.searchText = strippedSearch;
+            }
+        } else if (mode === "slow") {
+            if (hasSlowMinMsQuery(viewerState.searchText)) {
+                viewerState.searchText = strippedSearch;
+            } else {
+                viewerState.perfOnly = false;
+                viewerState.minimumLevel = captureFloorLevel;
+                viewerState.searchText =
+                    strippedSearch.length > 0 ? `${strippedSearch} min_ms:50` : "min_ms:50";
+            }
+        }
+        render();
+        notifyStateChanged();
+    };
+
+    const copySelectedLinesAsText = () => {
+        const selectedLines = getSelectedLogLines();
+        if (selectedLines.length === 0) {
+            return;
+        }
+        const label =
+            selectedLines.length === 1
+                ? "Copied 1 selected diagnostic log line to clipboard."
+                : `Copied ${selectedLines.length} selected diagnostic log lines to clipboard.`;
+        void copyTextToClipboard(
+            options.globalObject,
+            options.shell,
+            viewerState,
+            formatLogLinesForExport(selectedLines),
+            label
+        );
+    };
+
+    const copySelectedLinesAsJsonl = () => {
+        const selectedLines = getSelectedLogLines();
+        if (selectedLines.length === 0) {
+            return;
+        }
+        const label =
+            selectedLines.length === 1
+                ? "Copied 1 selected diagnostic log line as JSONL."
+                : `Copied ${selectedLines.length} selected diagnostic log lines as JSONL.`;
+        void copyTextToClipboard(
+            options.globalObject,
+            options.shell,
+            viewerState,
+            formatLogLinesAsJsonl(selectedLines),
+            label
+        );
+    };
+
+    const copySelectedOrVisibleLines = () => {
+        flushSearchDebounce();
+        const selectedLines = getSelectedLogLines();
+        if (selectedLines.length > 0) {
+            copySelectedLinesAsText();
+            return;
+        }
+        void copyTextToClipboard(
+            options.globalObject,
+            options.shell,
+            viewerState,
+            formatLogLinesForExport(viewerState.filteredLines),
+            `Copied ${viewerState.filteredLines.length} visible diagnostic log lines to clipboard.`
+        );
+    };
+
+    const selectAllVisibleLines = () => {
+        if (viewerState.visibleLineKeys.length === 0) {
+            return;
+        }
+        selectionApi.selectAll(viewerState.selectionState, viewerState.visibleLineKeys);
+        syncSelectionReferences();
+        if (viewerState.surfaceElements) {
+            syncSelectedLogRowsInPlace(
+                viewerState.surfaceElements.consoleBody,
+                viewerState.selectionState.selectedIds,
+                viewerState.selectionState.cursorId
+            );
+        }
+        syncSelectionChrome();
+        syncDetailDrawer();
+    };
+
+    const toggleWrapLines = () => {
+        const nextWrap = !viewerState.wrapLines;
+        viewerState.wrapLines = nextWrap;
+        viewerState.lastVirtualRange = null;
+        render();
+        void options.onUpdateWrapLines?.(nextWrap);
     };
 
     const syncDetailDrawer = () => {
@@ -282,17 +512,57 @@ export function createLogViewerController(options) {
     };
 
     const clearSelection = () => {
+        selectionApi.clearSelection(viewerState.selectionState);
         viewerState.selectedEntry = null;
+        viewerState.cursorLineKey = null;
         viewerState.selectedLineKey = null;
         viewerState.lastRenderedDetailKey = null;
+        if (viewerState.surfaceElements) {
+            syncSelectedLogRowsInPlace(
+                viewerState.surfaceElements.consoleBody,
+                viewerState.selectionState.selectedIds,
+                null
+            );
+        }
+        syncSelectionChrome();
         syncDetailDrawer();
     };
 
-    const selectLogEntry = (entry, openBottomDrawer) => {
-        viewerState.selectedEntry = entry;
-        viewerState.selectedLineKey = computeLogLineKey(entry);
+    const selectLogEntry = (entry, openBottomDrawer, modifiers = null) => {
+        const key = computeLogLineKey(entry);
+        if (key !== null) {
+            if (modifiers?.shiftKey) {
+                selectionApi.selectRange(
+                    viewerState.selectionState,
+                    viewerState.visibleLineKeys,
+                    key,
+                    Boolean(modifiers?.ctrlKey || modifiers?.metaKey)
+                );
+            } else if (modifiers?.ctrlKey || modifiers?.metaKey) {
+                selectionApi.toggleItem(viewerState.selectionState, key);
+                if (viewerState.selectionState.selectedIds.size === 0) {
+                    selectionApi.clearSelection(viewerState.selectionState);
+                } else if (!viewerState.selectionState.selectedIds.has(key)) {
+                    const remaining = viewerState.visibleLineKeys.find((id) =>
+                        viewerState.selectionState.selectedIds.has(id)
+                    );
+                    viewerState.selectionState.cursorId = remaining ?? null;
+                }
+            } else {
+                selectionApi.selectSingle(viewerState.selectionState, key);
+            }
+        }
+        syncSelectionReferences(entry);
+        if (viewerState.surfaceElements) {
+            syncSelectedLogRowsInPlace(
+                viewerState.surfaceElements.consoleBody,
+                viewerState.selectionState.selectedIds,
+                viewerState.selectionState.cursorId
+            );
+        }
+        syncSelectionChrome();
         syncDetailDrawer();
-        if (openBottomDrawer) {
+        if (openBottomDrawer && viewerState.selectedEntry !== null) {
             viewerState.windowShell?.setDrawerOpen("bottom", true);
         }
     };
@@ -416,8 +686,11 @@ export function createLogViewerController(options) {
             surface.followPillButton,
             surface.captureLevelSelect,
             surface.fileSelect,
+            surface.quickFilterGroup,
             surface.prevErrorButton,
             surface.nextErrorButton,
+            surface.wrapButton,
+            surface.copyButton,
             surface.markerButton,
             surface.exportButton,
             surface.scrollBottomButton,
@@ -426,6 +699,8 @@ export function createLogViewerController(options) {
         for (const control of logOnlyControls) {
             control.hidden = isBridgeMode;
         }
+        surface.selectionBar.hidden =
+            isBridgeMode || viewerState.selectionState.selectedIds.size === 0;
         if (isBridgeMode) {
             renderBridgeInspectorView(options.documentObject, surface.bridgeInspector, {
                 filterMode: viewerState.bridgeFilterMode,
@@ -496,7 +771,7 @@ export function createLogViewerController(options) {
 
     const syncDiagnosticsDrawer = () => {
         const diag = viewerState.diagnosticsElements;
-        if (!diag) {
+        if (!diag || viewerState.diagnosticsContainer?.hidden === true) {
             return;
         }
         const snapshot = options.getSnapshot();
@@ -588,7 +863,7 @@ export function createLogViewerController(options) {
         if (!surface) {
             return;
         }
-        const errorIndices = findErrorIndices(viewerState.filteredLines);
+        const errorIndices = viewerState.errorIndices;
         if (errorIndices.length === 0) {
             options.shell.notify("No error or crash entries in current view.", "info");
             return;
@@ -623,6 +898,17 @@ export function createLogViewerController(options) {
             options.globalObject
         );
         syncFollowPill(options.getSelectedFileName?.() ?? null);
+    };
+
+    const applyFilterByLevel = (level) => {
+        if (!level) {
+            return;
+        }
+        clearSearchDebounce();
+        viewerState.perfOnly = false;
+        viewerState.minimumLevel = level;
+        render();
+        notifyStateChanged();
     };
 
     const applyFilterBySource = (sourceLabel, exclude) => {
@@ -709,12 +995,32 @@ export function createLogViewerController(options) {
         const loggingConfig = options.getLoggingConfiguration?.();
 
         if (!selectedFileName) {
+            const latestSeq =
+                typeof snapshot?.latestSeq === "number" && Number.isFinite(snapshot.latestSeq)
+                    ? snapshot.latestSeq
+                    : 0;
             const totalEntries = snapshot?.totalEntries ?? 0;
-            if (!viewerState.autoFollow && totalEntries > viewerState.lastLiveTotalEntries) {
-                viewerState.unseenWhilePausedCount +=
-                    totalEntries - viewerState.lastLiveTotalEntries;
-            } else if (totalEntries < viewerState.lastLiveTotalEntries || viewerState.autoFollow) {
-                viewerState.unseenWhilePausedCount = 0;
+            if (latestSeq > 0) {
+                if (viewerState.autoFollow || latestSeq < viewerState.lastLiveSeq) {
+                    viewerState.unseenWhilePausedCount = 0;
+                } else if (viewerState.lastLiveSeq > 0 && latestSeq > viewerState.lastLiveSeq) {
+                    viewerState.unseenWhilePausedCount += Math.max(
+                        0,
+                        latestSeq - viewerState.lastLiveSeq
+                    );
+                }
+                viewerState.lastLiveSeq = latestSeq;
+            } else {
+                if (!viewerState.autoFollow && totalEntries > viewerState.lastLiveTotalEntries) {
+                    viewerState.unseenWhilePausedCount +=
+                        totalEntries - viewerState.lastLiveTotalEntries;
+                } else if (
+                    totalEntries < viewerState.lastLiveTotalEntries ||
+                    viewerState.autoFollow
+                ) {
+                    viewerState.unseenWhilePausedCount = 0;
+                }
+                viewerState.lastLiveSeq = 0;
             }
             viewerState.lastLiveTotalEntries = totalEntries;
         }
@@ -735,10 +1041,44 @@ export function createLogViewerController(options) {
             viewerState.minimumLevel = captureFloorLevel;
         }
 
-        const filteredLines = collectFilteredLines(viewerState, snapshot, Date.now(), {
+        if (Array.isArray(snapshot?.pluginSources) && snapshot.pluginSources.length > 0) {
+            registerKnownPluginIds(viewerState, snapshot.pluginSources);
+        }
+
+        const passResult = collectFilteredLinesWithStats(viewerState, snapshot, Date.now(), {
             captureFloorLevel,
         });
-        const errorIndices = findErrorIndices(filteredLines);
+        const { errorIndices, filteredLines, maxDurationMs, perfCount, slowCount } = passResult;
+        viewerState.filteredLines = filteredLines;
+        viewerState.errorIndices = errorIndices;
+
+        /** @type {Array<string>} */
+        const visibleLineKeys = [];
+        /** @type {Map<string, LogLineEntry>} */
+        const visibleEntriesByKey = new Map();
+        for (const entry of filteredLines) {
+            const key = computeLogLineKey(entry);
+            if (key !== null) {
+                visibleLineKeys.push(key);
+                visibleEntriesByKey.set(key, entry);
+            }
+        }
+        viewerState.visibleLineKeys = visibleLineKeys;
+        viewerState.visibleEntriesByKey = visibleEntriesByKey;
+
+        selectionApi.reconcileSelection(viewerState.selectionState, visibleLineKeys);
+        if (viewerState.selectionState.selectedIds.size === 0) {
+            selectionApi.clearSelection(viewerState.selectionState);
+        } else if (
+            viewerState.selectionState.cursorId === null ||
+            !viewerState.selectionState.selectedIds.has(viewerState.selectionState.cursorId)
+        ) {
+            const firstSelected = visibleLineKeys.find((id) =>
+                viewerState.selectionState.selectedIds.has(id)
+            );
+            viewerState.selectionState.cursorId = firstSelected ?? null;
+        }
+        syncSelectionReferences();
 
         const baseSummary = snapshot?.headerSummary ?? "Diagnostic logging is initializing.";
         const isTruncatedArchive = Boolean(snapshot?.truncated);
@@ -749,6 +1089,19 @@ export function createLogViewerController(options) {
             ? "log-metadata-summary log-metadata-truncated"
             : "log-metadata-summary";
         surface.metadataSummary.title = snapshot?.activeFilePath ?? snapshot?.activeFileName ?? "";
+        if (perfCount > 0 && maxDurationMs !== null) {
+            surface.metadataPerfStats.hidden = false;
+            surface.metadataPerfStats.textContent = `Slow >=${SLOW_DURATION_THRESHOLD_MS}ms: ${slowCount} | Max: ${formatDurationMs(maxDurationMs)}`;
+            surface.metadataPerfStats.className =
+                maxDurationMs >= DANGER_DURATION_MS
+                    ? "log-metadata-perf log-metadata-perf-danger"
+                    : slowCount > 0
+                      ? "log-metadata-perf log-metadata-perf-warn"
+                      : "log-metadata-perf";
+        } else {
+            surface.metadataPerfStats.hidden = true;
+            surface.metadataPerfStats.textContent = "";
+        }
         surface.statsCounter.textContent = formatLogStatsCounter(snapshot, filteredLines.length);
         surface.captureLevelSelect.value = resolveEffectiveCaptureFloorLevel(
             loggingConfig?.level,
@@ -761,6 +1114,8 @@ export function createLogViewerController(options) {
         surface.nextErrorButton.disabled = errorIndices.length === 0;
         syncFollowPill(selectedFileName);
         syncFileSelector(selectedFileName);
+        syncQuickFilterButtons(captureFloorLevel);
+        syncSelectionChrome();
         syncWindowHeaderChrome(snapshot, selectedFileName);
         syncFilterDrawer(captureFloorLevel);
         renderConsoleLines(
@@ -786,9 +1141,13 @@ export function createLogViewerController(options) {
         viewerState.caseSensitive = false;
         viewerState.hasCustomPluginSelection = false;
         viewerState.lastCaptureFloorLevel = captureFloorLevel;
+        viewerState.lastLiveSeq = 0;
         viewerState.minimumLevel = captureFloorLevel;
+        viewerState.perfOnly = false;
         viewerState.searchText = "";
+        selectionApi.clearSelection(viewerState.selectionState);
         viewerState.selectedEntry = null;
+        viewerState.cursorLineKey = null;
         viewerState.selectedLineKey = null;
         viewerState.selectedSubsystems = new Set(CORE_SUBSYSTEMS);
         viewerState.selectedPlugins = new Set(viewerState.knownPluginIds);
@@ -868,7 +1227,12 @@ export function createLogViewerController(options) {
         viewerState.lastVirtualRange = null;
 
         bindViewerToolbarListeners({
+            applyQuickFilter,
             clearBridgeDiagnostics,
+            clearSelection,
+            copySelectedLinesAsJsonl,
+            copySelectedLinesAsText,
+            copySelectedOrVisibleLines,
             disposers,
             elements: surface,
             flushSearchDebounce,
@@ -876,8 +1240,10 @@ export function createLogViewerController(options) {
             notifyStateChanged,
             options,
             refreshBridgeDiagnostics,
+            selectAllVisibleLines,
             syncBridgeInspectorView,
             syncFollowPill,
+            toggleWrapLines,
             viewerState,
         });
 
@@ -960,8 +1326,14 @@ export function createLogViewerController(options) {
             if (!resolved) {
                 return;
             }
-            selectLogEntry(resolved.entry, true);
-            syncSelectedLogRowInPlace(surface.consoleBody, resolved.row);
+            const mouseEvent = /** @type {MouseEvent} */ (event);
+            const modifiers = {
+                ctrlKey: Boolean(mouseEvent.ctrlKey),
+                metaKey: Boolean(mouseEvent.metaKey),
+                shiftKey: Boolean(mouseEvent.shiftKey),
+            };
+            const isMultiModifier = modifiers.ctrlKey || modifiers.metaKey || modifiers.shiftKey;
+            selectLogEntry(resolved.entry, !isMultiModifier, modifiers);
         });
 
         registerDomListener(disposers, surface.consoleBody, "contextmenu", (event) => {
@@ -975,14 +1347,16 @@ export function createLogViewerController(options) {
             if (!resolved) {
                 return;
             }
-            const { entry, row } = resolved;
+            const { entry } = resolved;
             event.preventDefault?.();
             const parsed = parseLogEntry(entry);
             const mouseEvent = /** @type {MouseEvent} */ (event);
+            const selectedCount = viewerState.selectionState.selectedIds.size;
             const inspectEvent = () => {
                 selectLogEntry(entry, true);
-                syncSelectedLogRowInPlace(surface.consoleBody, row);
             };
+            const copySelected = selectedCount > 1 ? () => copySelectedLinesAsText() : null;
+            const copySelectedJsonl = selectedCount > 1 ? () => copySelectedLinesAsJsonl() : null;
             const copyLine = () => {
                 void copyTextToClipboard(
                     options.globalObject,
@@ -1001,6 +1375,8 @@ export function createLogViewerController(options) {
                     "Copied selected diagnostic log event as JSON."
                 );
             };
+            const levelLabel = parsed.level ? capitalizeToken(parsed.level) : null;
+            const filterLevel = parsed.level ? () => applyFilterByLevel(parsed.level) : null;
             const onlyShowSource = parsed.sourceLabel
                 ? () => applyFilterBySource(parsed.sourceLabel, false)
                 : null;
@@ -1009,7 +1385,27 @@ export function createLogViewerController(options) {
                 : null;
             const filterEvent = parsed.event ? () => applyFilterByEvent(parsed.event) : null;
             /** @type {Array<ContextMenuItem>} */
-            const menuItems = [
+            const menuItems = [];
+            if (selectedCount > 1) {
+                menuItems.push(
+                    {
+                        actionId: "app-log:copy-selected",
+                        icon: "copy",
+                        label: `Copy selected (${selectedCount} lines)`,
+                        onSelect: () => copySelected?.(),
+                        shortLabel: "Copy selected",
+                    },
+                    {
+                        actionId: "app-log:copy-selected-jsonl",
+                        icon: "copy",
+                        label: "Copy selected as JSONL",
+                        onSelect: () => copySelectedJsonl?.(),
+                        shortLabel: "Copy JSONL",
+                    },
+                    { type: "separator" }
+                );
+            }
+            menuItems.push(
                 {
                     actionId: "app-log:inspect-event",
                     icon: "eye",
@@ -1030,11 +1426,25 @@ export function createLogViewerController(options) {
                     label: "Copy JSON",
                     onSelect: copyJson,
                     shortLabel: "Copy JSON",
-                },
-            ];
-            if (parsed.sourceLabel) {
+                }
+            );
+            if (parsed.level && levelLabel) {
                 menuItems.push(
                     { type: "separator" },
+                    {
+                        actionId: "app-log:filter-level",
+                        icon: "search",
+                        label: `Show ${levelLabel}+ only`,
+                        onSelect: () => filterLevel?.(),
+                        shortLabel: `${levelLabel}+`,
+                    }
+                );
+            }
+            if (parsed.sourceLabel) {
+                if (!parsed.level) {
+                    menuItems.push({ type: "separator" });
+                }
+                menuItems.push(
                     {
                         actionId: "app-log:only-show-source",
                         icon: "search",
@@ -1069,13 +1479,18 @@ export function createLogViewerController(options) {
                     context: {
                         data: {
                             event: parsed.event ?? null,
+                            levelLabel,
+                            selectedCount,
                             sourceLabel: parsed.sourceLabel ?? null,
                         },
                         kind: "log-entry",
                         ownerData: {
                             copyJson,
                             copyLine,
+                            copySelected,
+                            copySelectedJsonl,
                             filterEvent,
+                            filterLevel,
                             hideSource,
                             inspectEvent,
                             onlyShowSource,
@@ -1091,12 +1506,19 @@ export function createLogViewerController(options) {
 
         registerDomListener(disposers, surface.root, "keydown", (event) => {
             handleViewerKeydown({
+                clearSelection,
+                copySelectedLinesAsJsonl,
+                copySelectedLinesAsText,
                 event: /** @type {KeyboardEvent} */ (event),
                 notifyStateChanged,
                 options,
-                selectLogEntry,
+                selectAllVisibleLines,
+                selectionApi,
                 surface,
+                syncDetailDrawer,
                 syncFollowPill,
+                syncSelectionChrome,
+                syncSelectionReferences,
                 viewerState,
                 windowShell,
             });
@@ -1278,6 +1700,7 @@ export function createLogViewerController(options) {
                     const diagDisposers = [];
                     const diag = buildLogDiagnosticsDrawerDom(options.documentObject);
                     drawerContainer.replaceChildren(diag.root);
+                    viewerState.diagnosticsContainer = drawerContainer;
                     viewerState.diagnosticsElements = diag;
                     viewerState.lastDiagnosticsSignature = null;
                     registerDomListener(diagDisposers, diag.revealFolderButton, "click", () => {
@@ -1306,11 +1729,13 @@ export function createLogViewerController(options) {
                     void refreshBridgeDiagnostics();
                     return () => {
                         disposeListenerList(diagDisposers);
+                        viewerState.diagnosticsContainer = null;
                         viewerState.diagnosticsElements = null;
                         viewerState.lastDiagnosticsSignature = null;
                     };
                 },
                 onActivate: () => {
+                    syncDiagnosticsDrawer();
                     void options.onRefreshDiagnostics?.();
                     void refreshBridgeDiagnostics();
                 },
@@ -1330,6 +1755,7 @@ export function createLogViewerController(options) {
             unmounted = true;
             clearSearchDebounce();
             cancelScheduledFrames();
+            flushPendingRevokeTimers(options.globalObject, viewerState);
             invalidateConsoleVerticalPaddingCache(surface.consoleBody);
             viewerState.pillAbortController?.abort();
             viewerState.pillAbortController = null;
@@ -1346,16 +1772,25 @@ export function createLogViewerController(options) {
             viewerState.surfaceElements = null;
             viewerState.filterElements = null;
             viewerState.detailElements = null;
+            viewerState.diagnosticsContainer = null;
             viewerState.diagnosticsElements = null;
             viewerState.windowShell = null;
+            viewerState.errorIndices = [];
             viewerState.filteredLines = [];
+            viewerState.visibleEntriesByKey = new Map();
+            viewerState.visibleLineKeys = [];
+            selectionApi.clearSelection(viewerState.selectionState);
             viewerState.selectedEntry = null;
+            viewerState.cursorLineKey = null;
             viewerState.selectedLineKey = null;
             viewerState.lastDiagnosticsSignature = null;
             viewerState.lastFilesSignature = "";
             viewerState.lastHeaderBadgeText = null;
             viewerState.lastHeaderBadgeTone = null;
+            viewerState.lastLiveSeq = 0;
+            viewerState.lastLiveTotalEntries = 0;
             viewerState.lastRenderedDetailKey = null;
+            viewerState.lastRuntimeWrapLines = null;
             viewerState.lastSubtitleText = null;
             viewerState.lastPillsSignature = "";
             viewerState.lastVirtualRange = null;
@@ -1480,7 +1915,12 @@ function bindViewerFilterListeners(params) {
 
 function bindViewerToolbarListeners(params) {
     const {
+        applyQuickFilter,
         clearBridgeDiagnostics,
+        clearSelection,
+        copySelectedLinesAsJsonl,
+        copySelectedLinesAsText,
+        copySelectedOrVisibleLines,
         disposers,
         elements,
         flushSearchDebounce,
@@ -1488,10 +1928,36 @@ function bindViewerToolbarListeners(params) {
         notifyStateChanged,
         options,
         refreshBridgeDiagnostics,
+        selectAllVisibleLines,
         syncBridgeInspectorView,
         syncFollowPill,
+        toggleWrapLines,
         viewerState,
     } = params;
+
+    for (const [mode, button] of elements.quickFilterButtons.entries()) {
+        registerDomListener(disposers, button, "click", () => {
+            applyQuickFilter(mode);
+        });
+    }
+    registerDomListener(disposers, elements.wrapButton, "click", () => {
+        toggleWrapLines();
+    });
+    registerDomListener(disposers, elements.copyButton, "click", () => {
+        copySelectedOrVisibleLines();
+    });
+    registerDomListener(disposers, elements.selectionCopyTextButton, "click", () => {
+        copySelectedLinesAsText();
+    });
+    registerDomListener(disposers, elements.selectionCopyJsonlButton, "click", () => {
+        copySelectedLinesAsJsonl();
+    });
+    registerDomListener(disposers, elements.selectionSelectAllButton, "click", () => {
+        selectAllVisibleLines();
+    });
+    registerDomListener(disposers, elements.selectionClearButton, "click", () => {
+        clearSelection();
+    });
 
     registerDomListener(disposers, elements.bridgeInspector.refreshButton, "click", () => {
         void refreshBridgeDiagnostics();
@@ -1658,27 +2124,57 @@ function downloadOrCopyExport(options, viewerState, content, fileName, mimeType,
             const anchor = options.documentObject.createElement("a");
             anchor.href = blobUrl;
             anchor.download = fileName;
-            anchor.click?.();
+            const body = options.documentObject.body ?? null;
+            if (body && typeof body.appendChild === "function") {
+                body.appendChild(anchor);
+            }
+            try {
+                anchor.click?.();
+            } finally {
+                if (typeof anchor.remove === "function") {
+                    anchor.remove();
+                } else if (body && typeof body.removeChild === "function") {
+                    try {
+                        body.removeChild(anchor);
+                    } catch {
+                        // Anchor was not attached to body.
+                    }
+                }
+            }
+            let revoked = false;
             const revokeBlobUrl = () => {
+                if (revoked) {
+                    return;
+                }
+                revoked = true;
                 try {
                     urlApi.revokeObjectURL(blobUrl);
                 } catch {
                     // Ignore already-revoked URLs or torn-down globals.
                 }
             };
-            if (typeof options.globalObject?.setTimeout === "function") {
-                options.globalObject.setTimeout(revokeBlobUrl, BLOB_REVOKE_DELAY_MS);
-            } else if (typeof setTimeout === "function") {
-                const timerId = /** @type {{ unref?: () => void } | number} */ (
-                    /** @type {unknown} */ (setTimeout(revokeBlobUrl, BLOB_REVOKE_DELAY_MS))
-                );
+            const scheduleHost =
+                typeof options.globalObject?.setTimeout === "function"
+                    ? options.globalObject
+                    : typeof setTimeout === "function"
+                      ? globalThis
+                      : null;
+            if (scheduleHost !== null) {
+                /** @type {unknown} */
+                let timerId = null;
+                timerId = scheduleHost.setTimeout(() => {
+                    viewerState.pendingRevokeTimers.delete(timerId);
+                    revokeBlobUrl();
+                }, BLOB_REVOKE_DELAY_MS);
                 if (
+                    scheduleHost === globalThis &&
                     typeof timerId === "object" &&
                     timerId !== null &&
-                    typeof timerId.unref === "function"
+                    typeof (/** @type {{ unref?: () => void }} */ (timerId)).unref === "function"
                 ) {
-                    timerId.unref();
+                    /** @type {{ unref: () => void }} */ (timerId).unref();
                 }
+                viewerState.pendingRevokeTimers.set(timerId, revokeBlobUrl);
             } else {
                 revokeBlobUrl();
             }
@@ -1697,32 +2193,105 @@ function downloadOrCopyExport(options, viewerState, content, fileName, mimeType,
     );
 }
 
+function flushPendingRevokeTimers(globalObject, viewerState) {
+    if (viewerState.pendingRevokeTimers.size === 0) {
+        return;
+    }
+    const clearFn =
+        typeof globalObject?.clearTimeout === "function"
+            ? globalObject.clearTimeout.bind(globalObject)
+            : typeof clearTimeout === "function"
+              ? clearTimeout
+              : null;
+    const entries = [...viewerState.pendingRevokeTimers.entries()];
+    viewerState.pendingRevokeTimers.clear();
+    for (const [timerId, revokeFn] of entries) {
+        try {
+            clearFn?.(/** @type {any} */ (timerId));
+        } catch {
+            // Ignore timer host mismatch on teardown.
+        }
+        revokeFn();
+    }
+}
+
 function handleViewerKeydown(params) {
     const {
+        clearSelection,
+        copySelectedLinesAsJsonl,
+        copySelectedLinesAsText,
         event,
         notifyStateChanged,
         options,
-        selectLogEntry,
+        selectAllVisibleLines,
+        selectionApi,
         surface,
+        syncDetailDrawer,
         syncFollowPill,
+        syncSelectionChrome,
+        syncSelectionReferences,
         viewerState,
         windowShell,
     } = params;
 
     const key = event?.key ?? "";
+    const lowerKey = key.toLowerCase();
     const isMod = Boolean(event?.ctrlKey || event?.metaKey);
-    if (isMod && key.toLowerCase() === "f") {
+    if (isMod && lowerKey === "f") {
         event.preventDefault?.();
         windowShell.setDrawerOpen("left", true);
         viewerState.filterElements?.searchInput?.focus?.();
         return;
     }
 
-    const targetTag = /** @type {HTMLElement | null} */ (event?.target)?.tagName?.toUpperCase?.() ?? "";
-    if (targetTag === "INPUT" || targetTag === "SELECT" || targetTag === "TEXTAREA") {
+    const target = /** @type {HTMLElement | null} */ (event?.target);
+    const targetTag = target?.tagName?.toUpperCase?.() ?? "";
+    if (
+        targetTag === "INPUT" ||
+        targetTag === "SELECT" ||
+        targetTag === "TEXTAREA" ||
+        Boolean(target?.isContentEditable)
+    ) {
         return;
     }
 
+    if (isMod && lowerKey === "a" && !event.altKey) {
+        if (viewerState.activeViewMode === "logs" && viewerState.visibleLineKeys.length > 0) {
+            event.preventDefault?.();
+            selectAllVisibleLines();
+        }
+        return;
+    }
+    if (isMod && lowerKey === "c" && !event.altKey) {
+        if (viewerState.selectionState.selectedIds.size > 0) {
+            const getSelectionFn =
+                typeof options.globalObject?.getSelection === "function"
+                    ? /** @type {() => Selection | null} */ (options.globalObject.getSelection)
+                    : null;
+            const nativeSelection = getSelectionFn ? (getSelectionFn()?.toString?.() ?? "") : "";
+            if (event.shiftKey) {
+                event.preventDefault?.();
+                copySelectedLinesAsJsonl();
+                return;
+            }
+            if (nativeSelection.length === 0) {
+                event.preventDefault?.();
+                copySelectedLinesAsText();
+                return;
+            }
+        }
+        return;
+    }
+    if (key === "Escape") {
+        if (
+            viewerState.selectionState.selectedIds.size > 0 ||
+            viewerState.selectionState.cursorId !== null
+        ) {
+            event.preventDefault?.();
+            clearSelection();
+        }
+        return;
+    }
     if (key === "End") {
         event.preventDefault?.();
         viewerState.unseenWhilePausedCount = 0;
@@ -1736,14 +2305,21 @@ function handleViewerKeydown(params) {
         syncFollowPill(options.getSelectedFileName?.() ?? null);
         return;
     }
-    if (key.toLowerCase() === "m" && !isMod && !event.altKey) {
+    if (lowerKey === "m" && !isMod && !event.altKey) {
         if (!options.getSelectedFileName?.()) {
             event.preventDefault?.();
             void options.onInsertMarker?.();
         }
         return;
     }
-    if (key.toLowerCase() === "f" && !isMod && !event.altKey) {
+    const isConsoleTarget =
+        target === surface.consoleBody ||
+        Boolean(target && typeof surface.consoleBody.contains === "function" && surface.consoleBody.contains(target));
+    const isPauseKey =
+        !isMod &&
+        !event.altKey &&
+        (lowerKey === "f" || lowerKey === "p" || (key === " " && isConsoleTarget));
+    if (isPauseKey) {
         if (!options.getSelectedFileName?.()) {
             event.preventDefault?.();
             if (viewerState.autoFollow) {
@@ -1765,35 +2341,205 @@ function handleViewerKeydown(params) {
         return;
     }
     if (key === "ArrowDown" || key === "ArrowUp") {
-        const count = viewerState.filteredLines.length;
+        const count = viewerState.visibleLineKeys.length;
         if (count === 0) {
             return;
         }
         event.preventDefault?.();
-        const currentIndex = viewerState.selectedLineKey
-            ? viewerState.filteredLines.findIndex(
-                  (entry) => computeLogLineKey(entry) === viewerState.selectedLineKey
-              )
-            : -1;
-        const nextIndex =
-            key === "ArrowDown"
-                ? currentIndex < 0
-                    ? 0
-                    : Math.min(count - 1, currentIndex + 1)
-                : currentIndex < 0
-                  ? count - 1
-                  : Math.max(0, currentIndex - 1);
-        selectLogEntry(viewerState.filteredLines[nextIndex], false);
-        scrollRowIndexIntoView(
-            options.documentObject,
-            surface.consoleBody,
-            viewerState,
-            nextIndex,
-            notifyStateChanged,
-            options.globalObject
+        const delta = key === "ArrowDown" ? 1 : -1;
+        const targetKey = selectionApi.moveCursor(
+            viewerState.selectionState,
+            viewerState.visibleLineKeys,
+            delta,
+            { extend: Boolean(event.shiftKey) }
         );
+        syncSelectionReferences();
+        const targetIndex =
+            targetKey !== null ? viewerState.visibleLineKeys.indexOf(targetKey) : -1;
+        if (targetIndex >= 0) {
+            scrollRowIndexIntoView(
+                options.documentObject,
+                surface.consoleBody,
+                viewerState,
+                targetIndex,
+                notifyStateChanged,
+                options.globalObject
+            );
+        }
+        syncSelectedLogRowsInPlace(
+            surface.consoleBody,
+            viewerState.selectionState.selectedIds,
+            viewerState.selectionState.cursorId
+        );
+        syncSelectionChrome();
+        syncDetailDrawer();
         syncFollowPill(options.getSelectedFileName?.() ?? null);
     }
+}
+
+function capitalizeToken(token) {
+    if (typeof token !== "string" || token.length === 0) {
+        return "";
+    }
+    return token.charAt(0).toUpperCase() + token.slice(1).toLowerCase();
+}
+
+function hasSlowMinMsQuery(searchText) {
+    const parsed = parseSearchQuery(searchText, false);
+    for (const token of parsed.tokens) {
+        if (token.kind === "min_ms" && !token.negated && (token.minMs ?? 0) >= SLOW_DURATION_THRESHOLD_MS) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function resolveSelectionApi(ui) {
+    if (
+        ui?.selection &&
+        typeof ui.selection.createSelectionState === "function" &&
+        typeof ui.selection.selectRange === "function"
+    ) {
+        return ui.selection;
+    }
+    const resolveCursorIdx = (state, visibleIds) => {
+        if (state.cursorId !== null) {
+            const idx = visibleIds.indexOf(state.cursorId);
+            if (idx >= 0) {
+                return idx;
+            }
+        }
+        return state.selectedIds.size > 0
+            ? visibleIds.findIndex((id) => state.selectedIds.has(id))
+            : -1;
+    };
+    const fallbackSelectSingle = (state, id) => {
+        state.selectedIds.clear();
+        state.selectedIds.add(id);
+        state.anchorId = id;
+        state.cursorId = id;
+    };
+    const fallbackSelectRange = (state, visibleIds, targetId, additive) => {
+        const targetIndex = visibleIds.indexOf(targetId);
+        if (targetIndex < 0) {
+            return;
+        }
+        const anchorIndex = state.anchorId !== null ? visibleIds.indexOf(state.anchorId) : -1;
+        const startAnchor = anchorIndex >= 0 ? anchorIndex : targetIndex;
+        const from = Math.min(startAnchor, targetIndex);
+        const to = Math.max(startAnchor, targetIndex);
+        if (!additive) {
+            state.selectedIds.clear();
+        }
+        for (let index = from; index <= to; index += 1) {
+            state.selectedIds.add(visibleIds[index]);
+        }
+        state.anchorId = visibleIds[startAnchor];
+        state.cursorId = targetId;
+    };
+    return {
+        clearSelection(state, clearOptions = {}) {
+            state.selectedIds.clear();
+            state.anchorId = null;
+            if (!clearOptions?.keepCursor) {
+                state.cursorId = null;
+            }
+        },
+        createSelectionState() {
+            return { anchorId: null, cursorId: null, selectedIds: new Set() };
+        },
+        getSelectedIds(state, visibleIds = null) {
+            if (state.selectedIds.size === 0) {
+                return [];
+            }
+            if (!Array.isArray(visibleIds)) {
+                return Array.from(state.selectedIds);
+            }
+            const ordered = [];
+            for (const id of visibleIds) {
+                if (state.selectedIds.has(id)) {
+                    ordered.push(id);
+                }
+            }
+            return ordered;
+        },
+        moveCursor(state, visibleIds, delta, moveOptions = {}) {
+            if (visibleIds.length === 0) {
+                state.selectedIds.clear();
+                state.anchorId = null;
+                state.cursorId = null;
+                return null;
+            }
+            const step = Math.trunc(delta);
+            const currentIndex = resolveCursorIdx(state, visibleIds);
+            const rawTarget =
+                currentIndex < 0 ? (step >= 0 ? 0 : visibleIds.length - 1) : currentIndex + step;
+            const targetIndex = Math.max(0, Math.min(visibleIds.length - 1, rawTarget));
+            const targetId = visibleIds[targetIndex];
+            if (moveOptions?.extend) {
+                if (state.anchorId === null && currentIndex >= 0) {
+                    state.anchorId = visibleIds[currentIndex];
+                }
+                fallbackSelectRange(state, visibleIds, targetId, false);
+                return targetId;
+            }
+            fallbackSelectSingle(state, targetId);
+            return targetId;
+        },
+        reconcileSelection(state, visibleIds) {
+            if (state.selectedIds.size === 0 && state.cursorId === null && state.anchorId === null) {
+                return;
+            }
+            const present = new Set(visibleIds);
+            for (const id of state.selectedIds) {
+                if (!present.has(id)) {
+                    state.selectedIds.delete(id);
+                }
+            }
+            if (state.cursorId !== null && !present.has(state.cursorId)) {
+                const remaining = visibleIds.find((id) => state.selectedIds.has(id));
+                state.cursorId = remaining ?? visibleIds[0] ?? null;
+            }
+            if (state.anchorId !== null && !present.has(state.anchorId)) {
+                state.anchorId = state.cursorId;
+            }
+        },
+        selectAll(state, visibleIds) {
+            state.selectedIds.clear();
+            for (const id of visibleIds) {
+                state.selectedIds.add(id);
+            }
+            if (visibleIds.length === 0) {
+                state.anchorId = null;
+                state.cursorId = null;
+                return;
+            }
+            if (state.anchorId === null || !state.selectedIds.has(state.anchorId)) {
+                state.anchorId = visibleIds[0];
+            }
+            if (state.cursorId === null || !state.selectedIds.has(state.cursorId)) {
+                state.cursorId = visibleIds[visibleIds.length - 1];
+            }
+        },
+        selectRange: fallbackSelectRange,
+        selectSingle: fallbackSelectSingle,
+        toggleItem(state, id) {
+            if (state.selectedIds.has(id)) {
+                state.selectedIds.delete(id);
+            } else {
+                state.selectedIds.add(id);
+            }
+            state.cursorId = id;
+            state.anchorId = id;
+        },
+    };
+}
+
+function stripSlowMinMsToken(searchText) {
+    if (typeof searchText !== "string" || searchText.length === 0) {
+        return "";
+    }
+    return searchText.replace(/(?:^|\s)(?:min_ms|slow_ms):50(?=\s|$)/gi, " ").replace(/\s+/g, " ").trim();
 }
 
 function registerDomListener(disposers, target, eventName, handler, listenerOptions) {
@@ -1980,6 +2726,16 @@ function triggerLogExportMenu(options, viewerState, anchorButton) {
             "Copied sanitized diagnostic report summary to clipboard."
         );
     };
+    const exportVisibleJsonl = () => {
+        downloadOrCopyExport(
+            options,
+            viewerState,
+            formatLogLinesAsJsonl(viewerState.filteredLines),
+            `${baseName}-visible.jsonl`,
+            "application/x-ndjson",
+            "Copied visible diagnostic logs as JSONL."
+        );
+    };
     const exportFilteredJson = () => {
         downloadOrCopyExport(
             options,
@@ -2077,6 +2833,11 @@ function triggerLogExportMenu(options, viewerState, anchorButton) {
             actionId: "app-log:export-filtered-json",
             label: "Export filtered (.json)",
             onSelect: exportFilteredJson,
+        },
+        {
+            actionId: "app-log:export-visible-jsonl",
+            label: "Export visible as JSONL (.jsonl)",
+            onSelect: exportVisibleJsonl,
         },
         { type: "separator" },
         {

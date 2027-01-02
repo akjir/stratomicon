@@ -2,18 +2,34 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Settings modal tab navigation, plugin section registration/reconciliation, and ARIA tablist
- * keyboard navigation helpers.
+ * Settings modal tab navigation, 3-group sidebar reconciliation (`General`, `Core plugins`,
+ * `Plugin options`), localized title resolution, and ARIA tablist keyboard navigation helpers.
  */
 
 import { hasHiddenOrInertAncestor, reconcileElementChildren } from "../shared/dom.js";
 
+const BUILT_IN_TAB_ORDER = Object.freeze([
+    "appearance",
+    "vault_storage",
+    "file_handling",
+    "context_menu",
+    "actions",
+    "server",
+    "plugins",
+]);
+const SETTINGS_TAB_ALIASES = new Map([
+    ["file-handling", "file_handling"],
+    ["files_links", "file_handling"],
+]);
+
 export const SETTINGS_TAB_TITLES = new Map([
+    ["actions", "Actions"],
     ["appearance", "Appearance"],
     ["context_menu", "Context menu"],
-    ["file_handling", "File handling"],
+    ["file_handling", "Files & links"],
     ["plugins", "Plugins"],
     ["server", "Local server"],
+    ["vault_storage", "Vault & storage"],
 ]);
 
 /**
@@ -24,6 +40,7 @@ export const SETTINGS_TAB_TITLES = new Map([
  *   isCore: boolean,
  *   navButton: HTMLButtonElement | null,
  *   onActivate: (() => void) | null,
+ *   order: number | null,
  *   paneId: string,
  *   pluginId: string,
  *   tabId: string,
@@ -56,12 +73,12 @@ export function bindSettingsNavKeyboard(
 
 /**
  * Maps each plugin ID with registered settings sections to its primary tab ID.
- * @param {Array<{ id: string, pluginId: string, title: string }>} pluginSections Registered plugin sections.
+ * @param {Array<{ id: string, order?: number | null, pluginId: string, title: string }>} pluginSections Registered plugin sections.
  * @returns {Map<string, string>}
  */
 export function buildPluginSettingsTabMap(pluginSections) {
     const map = new Map();
-    for (const section of sortSectionsAlphabetically(pluginSections)) {
+    for (const section of sortSectionsByOrderThenTitle(pluginSections)) {
         if (!map.has(section.pluginId)) {
             map.set(section.pluginId, section.id);
         }
@@ -90,7 +107,8 @@ export function createPluginSettingsSectionEntry(
     const isCore = Boolean(sectionOptions?.isCore);
     const rawId = typeof spec?.id === "string" ? spec.id.trim() : "";
     const sectionId = rawId.length > 0 ? rawId : String(pluginId ?? "");
-    if (sectionId.length === 0 || SETTINGS_TAB_TITLES.has(sectionId)) {
+    const normalizedBuiltIn = normalizeSettingsTabId(sectionId);
+    if (sectionId.length === 0 || SETTINGS_TAB_TITLES.has(normalizedBuiltIn)) {
         throw new Error(
             "Plugin settings section ID must be non-empty and not reserve a shell tab ID."
         );
@@ -123,6 +141,8 @@ export function createPluginSettingsSectionEntry(
         typeof spec?.title === "string" && spec.title.trim().length > 0
             ? spec.title.trim()
             : sectionId;
+    const order =
+        typeof spec?.order === "number" && Number.isFinite(spec.order) ? spec.order : null;
     const section = {
         cleanup,
         container,
@@ -130,6 +150,7 @@ export function createPluginSettingsSectionEntry(
         isCore,
         navButton: /** @type {HTMLButtonElement | null} */ (null),
         onActivate: typeof spec?.onActivate === "function" ? spec.onActivate : null,
+        order,
         paneId,
         pluginId,
         tabId,
@@ -140,51 +161,76 @@ export function createPluginSettingsSectionEntry(
 }
 
 /**
- * Reconciles Core and External plugin navigation items in place and toggles mounted pane visibility
- * without detaching or reparenting registered section containers (preserving sandboxed iframes).
+ * Resolves built-in Settings tab aliases (`"files_links"`, `"file-handling"` -> `"file_handling"`).
+ * @param {unknown} rawTabId Candidate tab identifier.
+ * @returns {string}
+ */
+export function normalizeSettingsTabId(rawTabId) {
+    if (typeof rawTabId !== "string") {
+        return "";
+    }
+    const trimmed = rawTabId.trim();
+    return SETTINGS_TAB_ALIASES.get(trimmed) ?? trimmed;
+}
+
+/**
+ * Reconciles General (deliberate logical order), Core plugin (`order` asc then title), and
+ * External plugin (alphabetical) sidebar navigation items in place without detaching mounted
+ * section containers (preserving sandboxed iframes).
  * @param {Record<string, any>} elements Queried shell DOM elements.
  * @param {Record<string, any>} state Settings controller state.
  */
 export function renderPluginSettingsSections(elements, state) {
-    const coreSections = state.pluginSections.filter((entry) => entry.isCore);
+    const coreSections = sortSectionsByOrderThenTitle(
+        state.pluginSections.filter((entry) => entry.isCore)
+    );
     const externalSections = sortSectionsAlphabetically(
         state.pluginSections.filter((entry) => !entry.isCore)
     );
+    const hasDedicatedCorePluginsList = Boolean(elements.settingsCorePluginsNavList);
 
     if (elements.settingsCoreNavList) {
-        const combinedCoreNav = [];
-        for (const [id, button] of [
-            ["appearance", elements.settingsTabAppearance],
-            ["context_menu", elements.settingsTabContextMenu],
-            ["file_handling", elements.settingsTabFileHandling],
-            ["server", elements.settingsTabServer],
-            ["plugins", elements.settingsTabPlugins],
-        ]) {
+        const builtInButtonById = buildBuiltInTabButtonMap(elements);
+        /** @type {Array<HTMLElement>} */
+        const desiredGeneralButtons = [];
+        for (const tabId of BUILT_IN_TAB_ORDER) {
+            const button = builtInButtonById.get(tabId) ?? null;
             if (button) {
-                syncTabSelectionState(button, id === state.activeTab);
-                combinedCoreNav.push({ button, id, title: SETTINGS_TAB_TITLES.get(id) ?? id });
+                syncTabSelectionState(button, tabId === state.activeTab);
+                desiredGeneralButtons.push(button);
             }
         }
+        if (!hasDedicatedCorePluginsList) {
+            for (const section of coreSections) {
+                if (section.navButton) {
+                    syncTabSelectionState(section.navButton, section.id === state.activeTab);
+                    desiredGeneralButtons.push(section.navButton);
+                }
+            }
+        }
+        reconcileElementChildren(elements.settingsCoreNavList, desiredGeneralButtons);
+    }
+
+    if (elements.settingsCorePluginsNavSection) {
+        elements.settingsCorePluginsNavSection.hidden = coreSections.length === 0;
+    }
+    if (elements.settingsCorePluginsNavList) {
+        /** @type {Array<HTMLElement>} */
+        const desiredCorePluginButtons = [];
         for (const section of coreSections) {
             if (section.navButton) {
                 syncTabSelectionState(section.navButton, section.id === state.activeTab);
-                combinedCoreNav.push({
-                    button: section.navButton,
-                    id: section.id,
-                    title: section.title,
-                });
+                desiredCorePluginButtons.push(section.navButton);
             }
         }
-        const desiredCoreButtons = sortSectionsAlphabetically(combinedCoreNav).map(
-            (item) => item.button
-        );
-        reconcileElementChildren(elements.settingsCoreNavList, desiredCoreButtons);
+        reconcileElementChildren(elements.settingsCorePluginsNavList, desiredCorePluginButtons);
     }
 
     if (elements.settingsPluginNavSection) {
         elements.settingsPluginNavSection.hidden = externalSections.length === 0;
     }
     if (elements.settingsPluginNavList) {
+        /** @type {Array<HTMLElement>} */
         const desiredExternalButtons = [];
         for (const section of externalSections) {
             if (section.navButton) {
@@ -200,29 +246,37 @@ export function renderPluginSettingsSections(elements, state) {
 }
 
 /**
- * Resolves the active Settings tab button element to receive initial dialog focus.
+ * Resolves the active Settings tab button element to receive initial dialog focus or scroll into view.
  * @param {Record<string, any>} elements Queried shell DOM elements.
  * @param {Record<string, any>} state Settings controller state.
  * @returns {HTMLElement | null}
  */
 export function resolveActiveSettingsTabButton(elements, state) {
-    if (state.activeTab === "appearance") {
-        return elements.settingsTabAppearance ?? null;
-    }
-    if (state.activeTab === "context_menu") {
-        return elements.settingsTabContextMenu ?? null;
-    }
-    if (state.activeTab === "file_handling") {
-        return elements.settingsTabFileHandling ?? null;
-    }
-    if (state.activeTab === "server") {
-        return elements.settingsTabServer ?? null;
-    }
-    if (state.activeTab === "plugins") {
-        return elements.settingsTabPlugins ?? null;
+    const builtInButton = buildBuiltInTabButtonMap(elements).get(state.activeTab) ?? null;
+    if (builtInButton !== null) {
+        return builtInButton;
     }
     const pluginSection = state.pluginSections.find((entry) => entry.id === state.activeTab);
     return pluginSection?.navButton ?? elements.settingsTabAppearance ?? null;
+}
+
+/**
+ * Resolves the live localized heading text for the active Settings tab from its rendered tab button,
+ * falling back to `SETTINGS_TAB_TITLES` or plugin section metadata when no button is mounted.
+ * @param {Record<string, any>} elements Queried shell DOM elements.
+ * @param {string} activeTab Normalized active tab ID.
+ * @param {{ navButton?: HTMLElement | null, title?: string } | null} pluginSection Active plugin section if any.
+ * @returns {string}
+ */
+export function resolveSettingsTabTitle(elements, activeTab, pluginSection = null) {
+    const tabButton =
+        buildBuiltInTabButtonMap(elements).get(activeTab) ?? pluginSection?.navButton ?? null;
+    const liveLabel =
+        typeof tabButton?.textContent === "string" ? tabButton.textContent.trim() : "";
+    if (liveLabel.length > 0) {
+        return liveLabel;
+    }
+    return SETTINGS_TAB_TITLES.get(activeTab) ?? pluginSection?.title ?? "Settings";
 }
 
 /**
@@ -246,6 +300,16 @@ export function runSectionCleanup(handle) {
 }
 
 /**
+ * Scrolls the currently active Settings sidebar tab into view cleanly when scrollable.
+ * @param {Record<string, any>} elements Queried shell DOM elements.
+ * @param {Record<string, any>} state Settings controller state.
+ */
+export function scrollActiveSettingsTabIntoView(elements, state) {
+    const activeTabButton = resolveActiveSettingsTabButton(elements, state);
+    activeTabButton?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
+
+/**
  * Updates `aria-selected` and `hidden` state on built-in Settings tabs and panes.
  * @param {Record<string, any>} elements Queried shell DOM elements.
  * @param {string} activeTab Normalized active tab ID.
@@ -253,8 +317,10 @@ export function runSectionCleanup(handle) {
 export function syncBuiltInSettingsPanes(elements, activeTab) {
     for (const [id, button, pane] of [
         ["appearance", elements.settingsTabAppearance, elements.settingsPaneAppearance],
-        ["context_menu", elements.settingsTabContextMenu, elements.settingsPaneContextMenu],
+        ["vault_storage", elements.settingsTabVaultStorage, elements.settingsPaneVaultStorage],
         ["file_handling", elements.settingsTabFileHandling, elements.settingsPaneFileHandling],
+        ["context_menu", elements.settingsTabContextMenu, elements.settingsPaneContextMenu],
+        ["actions", elements.settingsTabActions, elements.settingsPaneActions],
         ["server", elements.settingsTabServer, elements.settingsPaneServer],
         ["plugins", elements.settingsTabPlugins, elements.settingsPanePlugins],
     ]) {
@@ -273,6 +339,23 @@ export function syncBuiltInSettingsPanes(elements, activeTab) {
             }
         }
     }
+}
+
+/**
+ * Maps canonical built-in tab IDs to their corresponding skeleton `<button role="tab">` elements.
+ * @param {Record<string, any>} elements Queried shell DOM elements.
+ * @returns {Map<string, HTMLElement | null>}
+ */
+function buildBuiltInTabButtonMap(elements) {
+    return new Map([
+        ["actions", elements.settingsTabActions ?? null],
+        ["appearance", elements.settingsTabAppearance ?? null],
+        ["context_menu", elements.settingsTabContextMenu ?? null],
+        ["file_handling", elements.settingsTabFileHandling ?? null],
+        ["plugins", elements.settingsTabPlugins ?? null],
+        ["server", elements.settingsTabServer ?? null],
+        ["vault_storage", elements.settingsTabVaultStorage ?? null],
+    ]);
 }
 
 /**
@@ -366,17 +449,61 @@ function handleSettingsNavKeyDown(event, settingsNav, documentObject, setActiveS
     }
     event.preventDefault();
     setActiveSettingsTab(nextTabId);
+    nextTab.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     nextTab.focus?.();
 }
 
 /**
  * Sorts Settings navigation entries alphabetically by case-insensitive `title`, then `id`.
- * @param {Array<{ id: string, title: string }>} entries Settings navigation items.
+ * @param {Array<{ id: string, navButton?: HTMLElement | null, title: string }>} entries Settings navigation items.
  * @returns {Array<any>}
  */
 function sortSectionsAlphabetically(entries) {
     return [...entries].sort((left, right) => {
-        const titleOrder = String(left.title).localeCompare(String(right.title), undefined, {
+        const leftTitle =
+            typeof left.navButton?.textContent === "string" && left.navButton.textContent.trim().length > 0
+                ? left.navButton.textContent.trim()
+                : String(left.title);
+        const rightTitle =
+            typeof right.navButton?.textContent === "string" &&
+            right.navButton.textContent.trim().length > 0
+                ? right.navButton.textContent.trim()
+                : String(right.title);
+        const titleOrder = leftTitle.localeCompare(rightTitle, undefined, {
+            sensitivity: "base",
+        });
+        return titleOrder !== 0 ? titleOrder : String(left.id).localeCompare(String(right.id));
+    });
+}
+
+/**
+ * Sorts Core plugin Settings sections by explicit numeric `order` ascending, then localized title, then `id`.
+ * @param {Array<{ id: string, navButton?: HTMLElement | null, order?: number | null, title: string }>} entries Core plugin settings entries.
+ * @returns {Array<any>}
+ */
+function sortSectionsByOrderThenTitle(entries) {
+    return [...entries].sort((left, right) => {
+        const leftOrder =
+            typeof left.order === "number" && Number.isFinite(left.order)
+                ? left.order
+                : Number.POSITIVE_INFINITY;
+        const rightOrder =
+            typeof right.order === "number" && Number.isFinite(right.order)
+                ? right.order
+                : Number.POSITIVE_INFINITY;
+        if (leftOrder !== rightOrder) {
+            return leftOrder - rightOrder;
+        }
+        const leftTitle =
+            typeof left.navButton?.textContent === "string" && left.navButton.textContent.trim().length > 0
+                ? left.navButton.textContent.trim()
+                : String(left.title);
+        const rightTitle =
+            typeof right.navButton?.textContent === "string" &&
+            right.navButton.textContent.trim().length > 0
+                ? right.navButton.textContent.trim()
+                : String(right.title);
+        const titleOrder = leftTitle.localeCompare(rightTitle, undefined, {
             sensitivity: "base",
         });
         return titleOrder !== 0 ? titleOrder : String(left.id).localeCompare(String(right.id));

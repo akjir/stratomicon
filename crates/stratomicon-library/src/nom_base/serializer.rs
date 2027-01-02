@@ -4,7 +4,6 @@
 //! Byte-exact canonical `NOM Base 1.0.0` serializer (`NOM-SER-001`, `NOM-SER-002`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use crate::nom_base::model::{
     self, ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode,
@@ -34,17 +33,74 @@ const MIN_INDENT_WIDTH: usize = 1;
 /// Static `NOM Base 1.0.0` version header prefix.
 const NOM_FILE_HEADER: &str = "NOM 1.0.0\n\n";
 
+/// Maximum sibling ID count checked linearly on the stack before spilling to a [`BTreeSet`].
+const SMALL_SIBLING_LINEAR_LIMIT: usize = 8;
+
+/// Stack-backed sibling ID uniqueness set that avoids heap allocations up to
+/// [`SMALL_SIBLING_LINEAR_LIMIT`] entries and spills lazily to a [`BTreeSet`] beyond that bound.
+enum SmallIdSet<'a> {
+    /// Heap-backed ordered set used once sibling count exceeds [`SMALL_SIBLING_LINEAR_LIMIT`].
+    Spilled(BTreeSet<&'a str>),
+    /// Stack-backed linear set storing up to [`SMALL_SIBLING_LINEAR_LIMIT`] borrowed IDs.
+    Stack {
+        items: [&'a str; SMALL_SIBLING_LINEAR_LIMIT],
+        len: usize,
+    },
+}
+
+impl<'a> SmallIdSet<'a> {
+    /// Creates an empty stack-backed set without allocating.
+    const fn new() -> Self {
+        Self::Stack {
+            items: [""; SMALL_SIBLING_LINEAR_LIMIT],
+            len: 0,
+        }
+    }
+
+    /// Returns true when `id` is already present in this set.
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::Spilled(set) => set.contains(id),
+            Self::Stack { items, len } => items.get(..*len).is_some_and(|used| used.contains(&id)),
+        }
+    }
+
+    /// Inserts `id`, returning `false` when it was already present.
+    fn insert(&mut self, id: &'a str) -> bool {
+        match self {
+            Self::Spilled(set) => set.insert(id),
+            Self::Stack { items, len } => {
+                if items.get(..*len).is_some_and(|used| used.contains(&id)) {
+                    return false;
+                }
+                if let Some(slot) = items.get_mut(*len) {
+                    *slot = id;
+                    *len += 1;
+                    return true;
+                }
+                let mut spilled = BTreeSet::new();
+                for &existing in items.iter().take(*len) {
+                    spilled.insert(existing);
+                }
+                spilled.insert(id);
+                *self = Self::Spilled(spilled);
+                true
+            }
+        }
+    }
+}
+
 /// Emits the `NOM Base 1.0.0` (`NOM-SER-002`) canonical 4-space formatting of the Entity block
 /// alone (`depth == 0` header through `}\n` with `blocks = []`), preserving exact declared Field
 /// order and token forms without `MAX_FILE_BYTES`/`MAX_TOKEN_BYTES` truncation (`NOM-SYNC-012`).
 #[must_use]
 pub fn format_canonical_entity_fields_block(entity: &EntityNode) -> String {
-    let mut output = String::new();
-    let _ = write!(
-        output,
-        "{} {} {}",
-        entity.directive, entity.id, entity.modified
-    );
+    let mut output = String::with_capacity(estimate_entity_fields_block_bytes(entity));
+    output.push_str(&entity.directive);
+    output.push(' ');
+    output.push_str(&entity.id);
+    output.push(' ');
+    entity.modified.write_ascii_to(&mut output);
     write_header_attributes(&entity.attributes, &mut output);
     output.push_str(" {\n");
     for field in &entity.fields {
@@ -59,7 +115,7 @@ pub fn format_canonical_entity_fields_block(entity: &EntityNode) -> String {
 /// child order and token forms without `MAX_FILE_BYTES`/`MAX_TOKEN_BYTES` truncation (`NOM-SYNC-013`).
 #[must_use]
 pub fn format_canonical_top_level_block(block: &BlockNode) -> String {
-    let mut output = String::new();
+    let mut output = String::with_capacity(estimate_block_bytes(block, 1, CANONICAL_INDENT_WIDTH));
     write_block(block, 1, CANONICAL_INDENT_WIDTH, &mut output);
     output
 }
@@ -191,7 +247,7 @@ fn validate_block_tree_in_memory(
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
 
-    let mut child_ids = BTreeSet::new();
+    let mut child_ids = SmallIdSet::new();
     for member in &block.children {
         match member {
             BlockMember::Field(field) => validate_field_in_memory(field)?,
@@ -231,7 +287,7 @@ fn validate_entity_in_memory(
     }
 
     let mut total_blocks: usize = 0;
-    let mut top_ids = BTreeSet::new();
+    let mut top_ids = SmallIdSet::new();
     for block in &entity.blocks {
         validate_block_id(&block.id)?;
         if !top_ids.insert(block.id.as_str()) {
@@ -249,6 +305,84 @@ fn validate_entity_in_memory(
 
     let _ = validate_deleted_records(deleted, &top_ids, CANONICAL_INDENT_WIDTH)?;
     Ok(())
+}
+
+/// Estimates initial byte capacity for one canonical [`BlockNode`] subtree without escape scans.
+fn estimate_block_bytes(block: &BlockNode, header_depth: usize, indent_width: usize) -> usize {
+    let header_indent = header_depth.saturating_mul(indent_width);
+    let modified_bytes = if block.modified.is_some() {
+        1_usize.saturating_add(NOM_UTC_TIMESTAMP_LEN)
+    } else {
+        0
+    };
+    let mut total = header_indent
+        .saturating_add(block.directive.len())
+        .saturating_add(1)
+        .saturating_add(block.id.len())
+        .saturating_add(modified_bytes)
+        .saturating_add(estimate_header_attributes_bytes(&block.attributes))
+        .saturating_add(3);
+    for member in &block.children {
+        match member {
+            BlockMember::Field(field) => {
+                total = total.saturating_add(estimate_field_bytes(
+                    field,
+                    header_depth + 1,
+                    indent_width,
+                ));
+            }
+            BlockMember::SubBlock(sub_block) => {
+                total = total.saturating_add(estimate_block_bytes(
+                    sub_block,
+                    header_depth + 1,
+                    indent_width,
+                ));
+            }
+        }
+    }
+    total.saturating_add(header_indent).saturating_add(2)
+}
+
+/// Estimates initial byte capacity for [`format_canonical_entity_fields_block`].
+fn estimate_entity_fields_block_bytes(entity: &EntityNode) -> usize {
+    let mut total = entity
+        .directive
+        .len()
+        .saturating_add(1)
+        .saturating_add(entity.id.len())
+        .saturating_add(1)
+        .saturating_add(NOM_UTC_TIMESTAMP_LEN)
+        .saturating_add(estimate_header_attributes_bytes(&entity.attributes))
+        .saturating_add(5);
+    for field in &entity.fields {
+        total = total.saturating_add(estimate_field_bytes(field, 1, CANONICAL_INDENT_WIDTH));
+    }
+    total
+}
+
+/// Estimates initial byte capacity for one canonical [`FieldNode`] line without scanning escapes.
+fn estimate_field_bytes(field: &FieldNode, depth: usize, indent_width: usize) -> usize {
+    let mut total = depth
+        .saturating_mul(indent_width)
+        .saturating_add(field.name.len())
+        .saturating_add(1);
+    for argument in &field.arguments {
+        let arg_bytes = match argument {
+            ArgumentToken::BareWord(raw) => raw.len(),
+            ArgumentToken::QuotedString(text) => text.len().saturating_add(2),
+        };
+        total = total.saturating_add(1).saturating_add(arg_bytes);
+    }
+    total
+}
+
+/// Estimates byte length of canonical header ` key=value` attributes.
+fn estimate_header_attributes_bytes(attributes: &BTreeMap<String, String>) -> usize {
+    attributes.iter().fold(0_usize, |acc, (key, value)| {
+        acc.saturating_add(2)
+            .saturating_add(key.len())
+            .saturating_add(value.len())
+    })
 }
 
 /// Validates a Field statement in memory per `NOM-SYNC-010` Step 1.2.
@@ -382,7 +516,7 @@ fn validate_block_tree(
         .saturating_add(attribute_bytes)
         .saturating_add(3);
 
-    let mut child_ids = BTreeSet::new();
+    let mut child_ids = SmallIdSet::new();
     for member in &block.children {
         match member {
             BlockMember::Field(field) => {
@@ -411,7 +545,7 @@ fn validate_block_tree(
 /// blocks, returning the exact serialized byte length of the `deleted` block (`0` when empty).
 fn validate_deleted_records(
     deleted: &[DeletedBlockRecord],
-    live_top_ids: &BTreeSet<&str>,
+    live_top_ids: &SmallIdSet<'_>,
     indent_width: usize,
 ) -> Result<usize, NomBaseError> {
     if deleted.is_empty() {
@@ -422,7 +556,7 @@ fn validate_deleted_records(
     }
 
     let mut exact_bytes = DELETED_BLOCK_HEADER.len();
-    let mut seen = BTreeSet::new();
+    let mut seen = SmallIdSet::new();
     for record in deleted {
         validate_block_id(&record.block_id)?;
         validate_timestamp(record.deleted_at)?;
@@ -495,7 +629,7 @@ fn validate_entity(
     }
 
     let mut total_blocks: usize = 0;
-    let mut top_ids = BTreeSet::new();
+    let mut top_ids = SmallIdSet::new();
     for block in &entity.blocks {
         validate_block_id(&block.id)?;
         if !top_ids.insert(block.id.as_str()) {
@@ -602,13 +736,15 @@ fn write_argument(argument: &ArgumentToken, output: &mut String) {
 /// Emits a Top-Level Block (`header_depth == 1`) or Nested Sub-Block (`header_depth` `2..=7`).
 fn write_block(block: &BlockNode, header_depth: usize, indent_width: usize, output: &mut String) {
     push_indent(header_depth, indent_width, output);
+    output.push_str(&block.directive);
+    output.push(' ');
+    output.push_str(&block.id);
     if let Some(modified) = block.modified {
-        let _ = write!(output, "{} {} {}", block.directive, block.id, modified);
+        output.push(' ');
+        modified.write_ascii_to(output);
         write_header_attributes(&block.attributes, output);
-        output.push_str(" {\n");
-    } else {
-        let _ = writeln!(output, "{} {} {{", block.directive, block.id);
     }
+    output.push_str(" {\n");
 
     for member in &block.children {
         match member {
@@ -642,18 +778,22 @@ fn write_deleted_block<'a>(
     output.push_str(DELETED_BLOCK_HEADER);
     for record in records {
         push_indent(1, indent_width, output);
-        let _ = writeln!(output, "block {} {}", record.block_id, record.deleted_at);
+        output.push_str("block ");
+        output.push_str(&record.block_id);
+        output.push(' ');
+        record.deleted_at.write_ascii_to(output);
+        output.push('\n');
     }
     output.push_str("}\n");
 }
 
 /// Emits the root Entity block following `NOM-SER-002`.
 fn write_entity(entity: &EntityNode, indent_width: usize, output: &mut String) {
-    let _ = write!(
-        output,
-        "{} {} {}",
-        entity.directive, entity.id, entity.modified
-    );
+    output.push_str(&entity.directive);
+    output.push(' ');
+    output.push_str(&entity.id);
+    output.push(' ');
+    entity.modified.write_ascii_to(output);
     write_header_attributes(&entity.attributes, output);
     output.push_str(" {\n");
     let mut emitted_previous = false;
@@ -1174,6 +1314,96 @@ mod tests {
                 .expect_err("too many attrs must fail")
                 .code,
             NomBaseErrorCode::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn serializer_small_id_set_spills_past_linear_limit_and_preserves_canonical_bytes() {
+        let timestamp = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid ts");
+        let mut blocks = Vec::new();
+        for index in 0..12_usize {
+            let mut sub_children = Vec::new();
+            for sub_index in 0..10_usize {
+                sub_children.push(BlockMember::SubBlock(BlockNode {
+                    attributes: BTreeMap::new(),
+                    children: vec![BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::QuotedString(format!("v{sub_index}"))],
+                        name: "body".to_owned(),
+                        span: None,
+                    })],
+                    directive: "sub".to_owned(),
+                    id: format!("s{sub_index:02}"),
+                    modified: None,
+                    span: None,
+                }));
+            }
+            blocks.push(BlockNode {
+                attributes: BTreeMap::new(),
+                children: sub_children,
+                directive: "section".to_owned(),
+                id: format!("b{index:02}"),
+                modified: Some(timestamp),
+                span: None,
+            });
+        }
+        let deleted: Vec<DeletedBlockRecord> = (0..12_usize)
+            .map(|index| DeletedBlockRecord {
+                block_id: format!("d{index:02}"),
+                deleted_at: timestamp,
+            })
+            .collect();
+
+        let file = FileNode {
+            deleted,
+            entity: EntityNode {
+                attributes: BTreeMap::new(),
+                blocks,
+                directive: "document".to_owned(),
+                fields: vec![FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("1.0.0".to_owned())],
+                    name: "doc_spec".to_owned(),
+                    span: None,
+                }],
+                id: "8jKaCdOkD2".to_owned(),
+                modified: timestamp,
+                span: None,
+            },
+            nom_version: NOM_BASE_VERSION.to_owned(),
+        };
+
+        validate_nom_base_in_memory(&file).expect("in-memory validation with >8 siblings");
+        let rendered = serialize_nom_base(&file).expect("serialize >8 siblings");
+        let reparsed = parser::parse_nom_base_str(&rendered).expect("reparse >8 siblings");
+        assert_eq!(reparsed, file);
+        assert_eq!(
+            serialize_nom_base(&reparsed).expect("re-serialize"),
+            rendered
+        );
+
+        let mut dup_after_spill = file.clone();
+        dup_after_spill.entity.blocks[11].id = "b00".to_owned();
+        assert_eq!(
+            serialize_nom_base(&dup_after_spill)
+                .expect_err("duplicate top-level block after spill")
+                .code,
+            NomBaseErrorCode::DuplicateIdentifier
+        );
+        assert_eq!(
+            validate_nom_base_in_memory(&dup_after_spill)
+                .expect_err("in-memory duplicate top-level block after spill")
+                .code,
+            NomBaseErrorCode::DuplicateIdentifier
+        );
+
+        let mut dup_deleted_collision = file;
+        dup_deleted_collision.deleted[10].block_id = "b11".to_owned();
+        assert_eq!(
+            serialize_nom_base(&dup_deleted_collision)
+                .expect_err("deleted tombstone colliding with live block after spill")
+                .code,
+            NomBaseErrorCode::DuplicateIdentifier
         );
     }
 }

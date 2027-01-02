@@ -780,17 +780,36 @@ async function maybeAttachVaultAnimatedBytes(rawTransport, pluginId, relativePat
             sizeBytes > 0 &&
             sizeBytes <= MAX_RPC_ANIMATED_PASSTHROUGH_BYTES
         ) {
-            const decodedBytes = decodeBase64ToUint8Array(binary.bytesBase64, globalThis);
-            if (decodedBytes.length > MAX_RPC_ANIMATED_PASSTHROUGH_BYTES) {
+            const base64Padding = binary.bytesBase64.endsWith("==")
+                ? 2
+                : binary.bytesBase64.endsWith("=")
+                  ? 1
+                  : 0;
+            const estimatedDecodedBytes =
+                Math.floor((binary.bytesBase64.length * 3) / 4) - base64Padding;
+            if (estimatedDecodedBytes > MAX_RPC_ANIMATED_PASSTHROUGH_BYTES) {
                 return resolution;
             }
-            const detectedFrames = countAnimatedRasterFrames(
-                decodedBytes,
-                mime,
-                MAX_ANIMATED_PASSTHROUGH_FRAMES
-            );
-            if (detectedFrames !== null && detectedFrames > MAX_ANIMATED_PASSTHROUGH_FRAMES) {
-                return resolution;
+            const backendFrameCount = /** @type {{ frameCount?: unknown }} */ (resolution)
+                .frameCount;
+            const hasValidatedBackendFrameCount =
+                typeof backendFrameCount === "number" &&
+                Number.isSafeInteger(backendFrameCount) &&
+                backendFrameCount > 0 &&
+                backendFrameCount <= MAX_ANIMATED_PASSTHROUGH_FRAMES;
+            if (!hasValidatedBackendFrameCount) {
+                const decodedBytes = decodeBase64ToUint8Array(binary.bytesBase64, globalThis);
+                if (decodedBytes.length > MAX_RPC_ANIMATED_PASSTHROUGH_BYTES) {
+                    return resolution;
+                }
+                const detectedFrames = countAnimatedRasterFrames(
+                    decodedBytes,
+                    mime,
+                    MAX_ANIMATED_PASSTHROUGH_FRAMES
+                );
+                if (detectedFrames !== null && detectedFrames > MAX_ANIMATED_PASSTHROUGH_FRAMES) {
+                    return resolution;
+                }
             }
             return {
                 ...resolution,

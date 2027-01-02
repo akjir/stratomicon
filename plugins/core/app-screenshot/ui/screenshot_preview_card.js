@@ -7,7 +7,7 @@
  * clipboard), Edit (hands off to `app-media:viewer` in annotation mode), Pin, and Close controls.
  */
 
-import { decodeBase64ToBytes, extractFileName } from "./screenshot_model.js";
+import { createManagedPngImageUrl, extractFileName } from "./screenshot_model.js";
 
 const COUNTDOWN_TICK_MS = 100;
 
@@ -42,10 +42,10 @@ export function showScreenshotPreviewCard(options) {
         onCopy,
         onDismiss = null,
         onEdit = null,
-        pngBase64,
         savedRelativePath,
         width,
     } = options;
+    const previewUrl = createManagedPngImageUrl(options.pngBase64, globalObject);
 
     const totalMs = Math.max(1000, Math.round(durationSeconds * 1000));
     const abortController = new AbortController();
@@ -124,7 +124,6 @@ export function showScreenshotPreviewCard(options) {
     thumbImage.className = "app-screenshot-preview-thumb";
     thumbImage.alt = fileNameLabel.textContent;
     thumbImage.draggable = false;
-    const previewUrl = createPreviewImageUrl(pngBase64, globalObject);
     thumbImage.src = previewUrl.url;
     thumbButton.appendChild(thumbImage);
 
@@ -329,36 +328,4 @@ function createCardButton(documentObject, config) {
     button.title = config.title;
     button.textContent = config.label;
     return button;
-}
-
-function createPreviewImageUrl(pngBase64, globalObject) {
-    const BlobCtor = /** @type {typeof Blob | undefined} */ (globalObject?.Blob ?? globalThis.Blob);
-    const urlBridge = /** @type {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | undefined} */ (
-        globalObject?.URL ?? globalThis.URL
-    );
-    if (
-        typeof BlobCtor === "function" &&
-        typeof urlBridge?.createObjectURL === "function"
-    ) {
-        const bytes = decodeBase64ToBytes(pngBase64, globalObject);
-        if (bytes !== null && bytes.length > 0) {
-            const blobUrl = urlBridge.createObjectURL(
-                new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: "image/png" })
-            );
-            return {
-                revoke: () => {
-                    try {
-                        urlBridge.revokeObjectURL?.(blobUrl);
-                    } catch {
-                        // Ignore synthetic URL revocation failures.
-                    }
-                },
-                url: blobUrl,
-            };
-        }
-    }
-    return {
-        revoke: () => {},
-        url: `data:image/png;base64,${pngBase64}`,
-    };
 }

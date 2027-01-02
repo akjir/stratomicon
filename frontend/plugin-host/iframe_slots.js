@@ -9,7 +9,11 @@
 import { hasHiddenOrInertAncestor } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
 import { createPluginLogApi, isPluginActive } from "./helpers.js";
-import { buildThemePayload } from "./iframe_assets.js";
+import {
+    buildThemePayload,
+    evictPluginAssetCaches,
+    trimPluginAssetCaches,
+} from "./iframe_assets.js";
 import { filterCoreEventForPlugin } from "./iframe_rpc.js";
 import { resolvePluginEventPermissions } from "./iframe_rpc_methods.js";
 import {
@@ -55,9 +59,12 @@ const SANDBOX_IFRAME_DATA_ATTR = "data-stratomicon-plugin-sandbox";
  * @param {() => boolean} isContextAlive Live revocation predicate.
  * @param {(container: HTMLElement, options: MountSandboxedPluginIframeOptions & {
  *   frameId?: string | null,
+ *   isTraceEnabled?: (() => boolean) | null,
+ *   logDiagnostic?: ((level: string, tag: string, eventName: string, fields?: Record<string, unknown> | null, message?: string | null) => void) | null,
  *   scopedWindowState?: { clear: (expectedVaultEpoch?: number | null) => Promise<boolean>, load: () => Promise<WorkspaceStateEntry | null>, save: (data: unknown, options?: { expectedVaultEpoch?: number | null, immediate?: boolean, version?: number }) => Promise<boolean> } | null,
  *   sharedClipboardActionState?: { activeCount: number, owners: Map<string, () => void> } | null,
  *   sharedCommandState?: Record<string, any> | null,
+ *   traceEnabled?: boolean,
  *   windowShellCallbacks?: (NonNullable<MountSandboxedPluginIframeOptions["windowShellCallbacks"]> & {
  *     setCaptureCloseStateActive?: (active: boolean) => void,
  *     setCapturedCloseState?: (state: unknown) => void,
@@ -453,7 +460,15 @@ export function activateSandboxedExternalPluginWithMount(
             isCurrentEpoch,
             isModalOpen,
             isPluginActive: () => isPluginActive(state.pluginDescriptors.get(plugin.id)),
+            isTraceEnabled:
+                typeof (/** @type {any} */ (context).isTraceEnabled) === "function"
+                    ? /** @type {any} */ (context).isTraceEnabled
+                    : null,
             launchParams: sanitizeLaunchParamsForSandbox(extraOptions.launchParams ?? null),
+            logDiagnostic:
+                typeof (/** @type {any} */ (context).logDiagnostic) === "function"
+                    ? /** @type {any} */ (context).logDiagnostic
+                    : null,
             onBridgeDiagnostic: context.bridgeDiagnostics ?? null,
             onCustomShellEvent: (eventName, payload) => {
                 for (const siblingHandle of activeHandles) {
@@ -568,8 +583,10 @@ export function activateSandboxedExternalPluginWithMount(
             unmountingHandles.delete(handle);
             handle.dispose({ immediate: true });
         }
+        evictPluginAssetCaches(plugin.id);
     };
     const trimMemory = () => {
+        trimPluginAssetCaches();
         for (const handle of [...activeHandles]) {
             try {
                 handle.sendEvent("memory:trim", {});
@@ -596,32 +613,41 @@ export function activateSandboxedExternalPluginWithMount(
         );
         const probeBlobCounts = async (timeoutMs) => {
             if (snapshotHandles.length === 0) {
-                return { moduleBlobUrls: 0, thumbnailBlobUrls: 0, thumbnailPoolEntries: 0 };
+                return {
+                    mediaBlobUrls: 0,
+                    moduleBlobUrls: 0,
+                    thumbnailBlobUrls: 0,
+                    thumbnailPoolEntries: 0,
+                };
             }
             const results = await Promise.all(
                 snapshotHandles.map((handle) =>
                     typeof handle.probeBlobCounts === "function"
                         ? handle.probeBlobCounts(timeoutMs).catch(() => ({
+                              mediaBlobUrls: 0,
                               moduleBlobUrls: 0,
                               thumbnailBlobUrls: 0,
                               thumbnailPoolEntries: 0,
                           }))
                         : Promise.resolve({
+                              mediaBlobUrls: 0,
                               moduleBlobUrls: 0,
                               thumbnailBlobUrls: 0,
                               thumbnailPoolEntries: 0,
                           })
                 )
             );
+            let mediaBlobUrls = 0;
             let moduleBlobUrls = 0;
             let thumbnailBlobUrls = 0;
             let thumbnailPoolEntries = 0;
             for (const item of results) {
+                mediaBlobUrls += /** @type {any} */ (item).mediaBlobUrls ?? 0;
                 moduleBlobUrls += item.moduleBlobUrls;
                 thumbnailBlobUrls += item.thumbnailBlobUrls;
                 thumbnailPoolEntries += item.thumbnailPoolEntries;
             }
-            return { moduleBlobUrls, thumbnailBlobUrls, thumbnailPoolEntries };
+            return { mediaBlobUrls, moduleBlobUrls, thumbnailBlobUrls, thumbnailPoolEntries };
         };
         return {
             activeFrames: Object.freeze(activeFrames),
@@ -831,10 +857,26 @@ export function attachSandboxHostObservers(args) {
         try {
             let lastReportedWidth = -1;
             let lastReportedHeight = -1;
-            const observer = new ResizeObserverCtor((entries) => {
-                const first = entries?.[0];
-                const width = Math.round(first?.contentRect?.width ?? container.clientWidth ?? 0);
-                const height = Math.round(first?.contentRect?.height ?? container.clientHeight ?? 0);
+            let pendingWidth = -1;
+            let pendingHeight = -1;
+            /** @type {number | null} */
+            let resizeRafId = null;
+            let observerDisposed = false;
+            const requestAnimationFrameFn =
+                typeof globalObject?.requestAnimationFrame === "function"
+                    ? globalObject.requestAnimationFrame.bind(globalObject)
+                    : null;
+            const cancelAnimationFrameFn =
+                typeof globalObject?.cancelAnimationFrame === "function"
+                    ? globalObject.cancelAnimationFrame.bind(globalObject)
+                    : null;
+            const flushResize = () => {
+                resizeRafId = null;
+                if (observerDisposed) {
+                    return;
+                }
+                const width = pendingWidth;
+                const height = pendingHeight;
                 if (
                     (width <= 0 && height <= 0) ||
                     (width === lastReportedWidth && height === lastReportedHeight)
@@ -844,9 +886,50 @@ export function attachSandboxHostObservers(args) {
                 lastReportedWidth = width;
                 lastReportedHeight = height;
                 sendEvent("resize", { height, width });
+            };
+            const observer = new ResizeObserverCtor((entries) => {
+                if (observerDisposed) {
+                    return;
+                }
+                const first = entries?.[0];
+                const width = Math.round(first?.contentRect?.width ?? container.clientWidth ?? 0);
+                const height = Math.round(first?.contentRect?.height ?? container.clientHeight ?? 0);
+                if (
+                    (width <= 0 && height <= 0) ||
+                    (resizeRafId === null &&
+                        width === lastReportedWidth &&
+                        height === lastReportedHeight)
+                ) {
+                    return;
+                }
+                pendingWidth = width;
+                pendingHeight = height;
+                if (requestAnimationFrameFn === null) {
+                    flushResize();
+                    return;
+                }
+                if (resizeRafId !== null) {
+                    return;
+                }
+                let ranSynchronously = false;
+                const frameId = requestAnimationFrameFn(() => {
+                    ranSynchronously = true;
+                    flushResize();
+                });
+                if (!ranSynchronously && !observerDisposed) {
+                    resizeRafId = typeof frameId === "number" ? frameId : 0;
+                }
             });
             observer.observe(wrapper);
-            hostCleanups.push(() => observer.disconnect());
+            hostCleanups.push(() => {
+                observerDisposed = true;
+                if (resizeRafId !== null) {
+                    const frameId = resizeRafId;
+                    resizeRafId = null;
+                    cancelAnimationFrameFn?.(frameId);
+                }
+                observer.disconnect();
+            });
         } catch {
             // Ignore ResizeObserver restrictions in minimal environments.
         }

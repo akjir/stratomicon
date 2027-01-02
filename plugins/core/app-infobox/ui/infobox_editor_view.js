@@ -32,6 +32,8 @@ import {
     slugifyFieldKey,
 } from "./infobox_model.js";
 
+export const SLOW_EMBEDDED_MOUNT_WARN_MS = 1000;
+
 /**
  * @typedef {import("./infobox_model.js").InfoboxAccent} InfoboxAccent
  * @typedef {import("./infobox_model.js").InfoboxBadgeTone} InfoboxBadgeTone
@@ -115,6 +117,32 @@ export function buildDisabledEmbeddedNotice(documentObject, childBlock, inactive
 }
 
 /**
+ * Emits a bounded, path-free performance trace span (escalating to `warn` when slow) for `app-infobox`.
+ * @param {Readonly<PluginLogApi> | null | undefined} log Optional plugin logger.
+ * @param {string} event Stable diagnostic event name.
+ * @param {Record<string, unknown>} fields Redacted timing and directive metadata fields.
+ * @param {string | null} [slowMessage] Optional warning summary when duration exceeds threshold.
+ */
+export function logInfoboxTrace(log, event, fields, slowMessage = null) {
+    if (!log) {
+        return;
+    }
+    const isSlow = typeof slowMessage === "string" && slowMessage.length > 0;
+    const logFn = isSlow ? log.warn : log.trace;
+    if (typeof logFn !== "function") {
+        return;
+    }
+    try {
+        const result = logFn.call(log, event, fields, isSlow ? slowMessage : null);
+        if (result && typeof result.catch === "function") {
+            void result.catch(() => undefined);
+        }
+    } catch {
+        // Logging failures must never break infobox rendering or disposal.
+    }
+}
+
+/**
  * Emits a safe, non-recursive warning diagnostic for `app-infobox` operational degradations.
  * @param {Readonly<PluginLogApi> | null | undefined} log Optional plugin logger.
  * @param {string} event Stable snake_case diagnostic event name.
@@ -133,6 +161,26 @@ export function logInfoboxWarning(log, event, fields, message) {
     } catch {
         // Logging failures must never break infobox rendering or disposal.
     }
+}
+
+/**
+ * Computes elapsed milliseconds rounded to 1 decimal place from `nowInfoboxPerformanceMs`.
+ * @param {number} startMs Monotonic start timestamp.
+ * @returns {number}
+ */
+export function measureInfoboxDurationMs(startMs) {
+    return Math.round(Math.max(0, nowInfoboxPerformanceMs() - startMs) * 10) / 10;
+}
+
+/**
+ * Reads a monotonic millisecond timestamp for infobox performance trace spans.
+ * @returns {number}
+ */
+export function nowInfoboxPerformanceMs() {
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
 }
 
 /**
@@ -522,6 +570,7 @@ export function mountInfoboxEditorView(container, options) {
                 entityId && parentId ? `${entityId}:${parentId}:${slotItem.id}:${childBlock.id}` : null;
 
             if (typeof activeNom.mountChildBlock === "function") {
+                const mountStartMs = nowInfoboxPerformanceMs();
                 void activeNom
                     .mountChildBlock(mountHost, childBlock, {
                         diagnosticsAddress,
@@ -563,7 +612,34 @@ export function mountInfoboxEditorView(container, options) {
                             handle?.dispose();
                             return;
                         }
+                        const durationMs = measureInfoboxDurationMs(mountStartMs);
+                        logInfoboxTrace(
+                            log,
+                            "infobox.embedded_child_mount",
+                            {
+                                directive: childBlock.directive,
+                                duration_ms: durationMs,
+                                mode: "edit",
+                                status: handle !== null ? "ok" : "disabled",
+                            },
+                            durationMs >= SLOW_EMBEDDED_MOUNT_WARN_MS
+                                ? "Slow edit embedded infobox child mount"
+                                : null
+                        );
                         if (handle !== null) {
+                            const existingHandle = mountedChildHandles.get(childKey);
+                            if (existingHandle && existingHandle !== handle) {
+                                try {
+                                    existingHandle.dispose();
+                                } catch (error) {
+                                    logInfoboxWarning(
+                                        log,
+                                        "embedded_child_dispose_failed",
+                                        { childKey, reason: classifyInfoboxError(error) },
+                                        "Embedded infobox child disposal failed before overwrite"
+                                    );
+                                }
+                            }
                             mountedChildHandles.set(childKey, handle);
                         } else {
                             editToggle.disabled = true;
@@ -585,6 +661,7 @@ export function mountInfoboxEditorView(container, options) {
                             "embedded_child_mount_failed",
                             {
                                 directive: childBlock.directive,
+                                duration_ms: measureInfoboxDurationMs(mountStartMs),
                                 mode: "edit",
                                 reason: classifyInfoboxError(error),
                             },
@@ -623,20 +700,16 @@ export function mountInfoboxEditorView(container, options) {
             emitModelChange();
         });
 
-        const collapseLabel = documentObject.createElement("label");
-        collapseLabel.className = "app-infobox-editor-checkbox";
-        const collapseBox = documentObject.createElement("input");
-        collapseBox.type = "checkbox";
-        collapseBox.checked = Boolean(sectionItem.collapsed);
-        collapseBox.addEventListener("change", () => {
-            sectionItem.collapsed = Boolean(collapseBox.checked);
-            emitModelChange();
+        const collapseToggle = buildSectionCollapseToggle(documentObject, ui, {
+            checked: Boolean(sectionItem.collapsed),
+            onChange: (checked) => {
+                sectionItem.collapsed = checked;
+                emitModelChange();
+            },
+            signal: editorAbortController.signal,
         });
-        const collapseText = documentObject.createElement("span");
-        collapseText.textContent = "Collapsed";
-        collapseLabel.append(collapseBox, collapseText);
 
-        row.append(badge, titleInput, collapseLabel, buildItemOrderButtons(itemIndex));
+        row.append(badge, titleInput, collapseToggle.root, buildItemOrderButtons(itemIndex));
         return row;
     };
 
@@ -843,6 +916,12 @@ export function mountInfoboxEditorView(container, options) {
             if (removed?.kind === "row") {
                 autoSlugKeys.delete(removed.key);
                 revealedKeyRows.delete(removed.key);
+            } else if (
+                removed?.kind === "slot" &&
+                activeEmbeddedKey !== null &&
+                activeEmbeddedKey.startsWith(`${removed.id}:`)
+            ) {
+                activeEmbeddedKey = null;
             }
             emitModelChange();
             renderEditor();
@@ -961,6 +1040,10 @@ export function mountInfoboxEditorView(container, options) {
         renderGeneration += 1;
         const currentGen = renderGeneration;
         disposeMountedChildren();
+        lastFocusedInlineInput = null;
+        if (activeEmbeddedKey !== null && !hasEmbeddedChildKey(model, activeEmbeddedKey)) {
+            activeEmbeddedKey = null;
+        }
 
         const fragment = documentObject.createDocumentFragment();
         const headerBundle = buildHeaderEditorSection();
@@ -1084,12 +1167,118 @@ function buildLabeledSelect(documentObject, spec) {
 }
 
 /**
+ * Builds a `STRAT-UI` bubble switch (`role="switch"`, `.skit-toggle`) for the infobox section
+ * collapsed setting with identical fallback markup when `ui` is unavailable.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host `STRAT-UI` kit.
+ * @param {{ checked: boolean, onChange: (checked: boolean) => void, signal?: AbortSignal }} spec Toggle metadata.
+ * @returns {{ button: HTMLButtonElement & { checked: boolean }, root: HTMLElement }}
+ */
+function buildSectionCollapseToggle(documentObject, ui, spec) {
+    /** @type {UiToggleHandle} */
+    let handle;
+    if (typeof ui?.components?.createToggle === "function") {
+        handle = ui.components.createToggle(documentObject, {
+            ariaLabel: "Start section collapsed",
+            checked: spec.checked,
+            className: "app-infobox-editor-checkbox",
+            label: "Collapsed",
+            onChange: (checked) => spec.onChange(checked),
+            signal: spec.signal,
+        });
+    } else {
+        let checked = Boolean(spec.checked);
+        const root = documentObject.createElement("div");
+        root.className = "skit-toggle-row app-infobox-editor-checkbox";
+        const info = documentObject.createElement("div");
+        info.className = "skit-toggle-info";
+        const labelSpan = documentObject.createElement("span");
+        labelSpan.className = "skit-toggle-label";
+        labelSpan.textContent = "Collapsed";
+        info.appendChild(labelSpan);
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.className = "skit-toggle";
+        button.setAttribute("role", "switch");
+        button.setAttribute("aria-label", "Start section collapsed");
+        button.setAttribute("aria-checked", String(checked));
+        const thumb = documentObject.createElement("span");
+        thumb.className = "skit-toggle-thumb";
+        button.appendChild(thumb);
+        const setChecked = (nextChecked) => {
+            checked = Boolean(nextChecked);
+            button.setAttribute("aria-checked", String(checked));
+        };
+        const setDisabled = (nextDisabled) => {
+            button.disabled = Boolean(nextDisabled);
+            if (button.disabled) {
+                button.setAttribute("aria-disabled", "true");
+            } else {
+                button.removeAttribute("aria-disabled");
+            }
+        };
+        button.addEventListener(
+            "click",
+            () => {
+                if (button.disabled) {
+                    return;
+                }
+                setChecked(!checked);
+                spec.onChange(checked);
+            },
+            spec.signal ? { signal: spec.signal } : undefined
+        );
+        root.append(info, button);
+        handle = {
+            button,
+            isChecked: () => checked,
+            root,
+            setChecked,
+            setDisabled,
+        };
+    }
+    const button = /** @type {HTMLButtonElement & { checked: boolean }} */ (handle.button);
+    Object.defineProperty(button, "checked", {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return handle.isChecked();
+        },
+        set(nextValue) {
+            handle.setChecked(Boolean(nextValue));
+        },
+    });
+    preventMouseDownFocusLoss(button);
+    return { button, root: handle.root };
+}
+
+/**
  * Capitalizes the first ASCII character of a lowercase enum token.
  * @param {string} value Raw enum value.
  * @returns {string}
  */
 function capitalizeFirst(value) {
     return value.length > 0 ? value.charAt(0).toUpperCase() + value.slice(1) : "";
+}
+
+/**
+ * Returns true when `embeddedKey` (`<slotId>:<childId>`) still matches a live slot child in `model`.
+ * @param {InfoboxModel} model Active infobox model.
+ * @param {string} embeddedKey Composite key `${slotId}:${childId}`.
+ * @returns {boolean}
+ */
+function hasEmbeddedChildKey(model, embeddedKey) {
+    for (const item of model.items) {
+        if (item.kind !== "slot") {
+            continue;
+        }
+        for (const child of item.embeddedBlocks) {
+            if (`${item.id}:${child.id}` === embeddedKey) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /**

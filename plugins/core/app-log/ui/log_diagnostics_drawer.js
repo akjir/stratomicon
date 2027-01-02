@@ -6,7 +6,7 @@
  * SQLite index health with rebuild action, and CoreBridge lock latency/contention metrics.
  */
 
-import { formatByteSize, summarizeLogBreakdown } from "./log_filter_model.js";
+import { formatByteSize, formatDurationMs, summarizeLogBreakdown } from "./log_filter_model.js";
 
 const MAX_DISPLAYED_LOCK_OPERATIONS = 8;
 
@@ -157,11 +157,13 @@ export function renderLogDiagnosticsDrawer(documentObject, elements, data) {
         data.probeErrors ?? null,
         data.ui ?? null
     );
+    const breakdown = summarizeLogBreakdown(data.snapshot);
     renderLoggerRuntimeSection(
         documentObject,
         elements.runtimeBody,
         data.snapshot,
-        data.retainedFileCount
+        data.retainedFileCount,
+        breakdown
     );
     renderPluginBridgeSection(
         documentObject,
@@ -171,7 +173,7 @@ export function renderLogDiagnosticsDrawer(documentObject, elements, data) {
     renderBreakdownSection(
         documentObject,
         elements.breakdownBody,
-        data.snapshot,
+        breakdown,
         data.onFilterSource,
         data.onFilterEvent
     );
@@ -425,18 +427,17 @@ function renderLockTelemetrySection(documentObject, container, telemetry) {
  * Populates the interactive error and warning breakdown by source and recurring event name.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLElement} container Section body.
- * @param {LogSnapshot | null} snapshot Active diagnostic log snapshot.
+ * @param {ReturnType<typeof summarizeLogBreakdown>} breakdown Precomputed snapshot breakdown.
  * @param {((sourceLabel: string) => void) | undefined} onFilterSource Source filter callback.
  * @param {((eventName: string) => void) | undefined} onFilterEvent Event filter callback.
  */
 function renderBreakdownSection(
     documentObject,
     container,
-    snapshot,
+    breakdown,
     onFilterSource,
     onFilterEvent
 ) {
-    const breakdown = summarizeLogBreakdown(snapshot);
     if (breakdown.sources.length === 0 && breakdown.events.length === 0) {
         const note = documentObject.createElement("p");
         note.className = "muted-note log-diag-empty";
@@ -563,13 +564,20 @@ function renderPluginBridgeSection(documentObject, container, bridgeDiagnostics)
 }
 
 /**
- * Populates the Logger runtime buffer and rate-limit statistics section.
+ * Populates the Logger runtime buffer, slow-operation summary, and rate-limit statistics section.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLElement} container Section body.
  * @param {LogSnapshot | null} snapshot Latest diagnostic log snapshot.
  * @param {number} retainedFileCount Number of retained log files on disk.
+ * @param {ReturnType<typeof summarizeLogBreakdown>} breakdown Precomputed snapshot breakdown.
  */
-function renderLoggerRuntimeSection(documentObject, container, snapshot, retainedFileCount) {
+function renderLoggerRuntimeSection(
+    documentObject,
+    container,
+    snapshot,
+    retainedFileCount,
+    breakdown
+) {
     if (!snapshot) {
         const note = documentObject.createElement("p");
         note.className = "muted-note log-diag-empty";
@@ -609,6 +617,18 @@ function renderLoggerRuntimeSection(documentObject, container, snapshot, retaine
         createMetricRow(documentObject, "Retained files", String(retainedFileCount)),
         createMetricRow(documentObject, "Buffer size", bufferLabel),
         createMetricRow(documentObject, "Buffered entries", linesLabel),
+        createMetricRow(
+            documentObject,
+            "Timing summary",
+            breakdown.maxDurationMs !== null
+                ? `Slow >=50ms: ${breakdown.slowCount} | Max: ${formatDurationMs(breakdown.maxDurationMs)}`
+                : "Slow >=50ms: 0 | Max: 0ms",
+            breakdown.maxDurationMs !== null && breakdown.maxDurationMs >= 200
+                ? "log-diag-tone-error"
+                : breakdown.slowCount > 0
+                  ? "log-diag-tone-warn"
+                  : ""
+        ),
         createMetricRow(documentObject, "Pruned entries", String(snapshot.prunedCount ?? 0)),
         createMetricRow(
             documentObject,

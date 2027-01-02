@@ -31,6 +31,7 @@ import { createGallerySettingsController } from "./gallery_settings_view.js";
 import { disposeAllGalleryLoaders, trimAllGalleryMemory } from "./gallery_source_loader.js";
 import { createGalleryWorkspaceController } from "./gallery_view.js";
 
+const ACTIVE_WORKSPACE_CONTROLLERS = new Set();
 let activeActivationCount = 0;
 
 export {
@@ -150,17 +151,21 @@ export async function activate(context) {
                 inFlightPreferencesByKey.delete(key);
             }
             if (scope.isAlive()) {
-                const reason =
+                const safeCode = extractSafeErrorCode(error);
+                const notifyMessage =
                     typeof error?.message === "string" && error.message.length > 0
                         ? error.message
                         : "Could not save gallery preference.";
-                void context.log?.warn?.("gallery.preference_save_failed", {
-                    key,
-                    reason,
-                });
+                void Promise.resolve(
+                    context.log?.warn?.(
+                        "gallery.preference_save_failed",
+                        { code: safeCode, key },
+                        "Could not save gallery preference."
+                    )
+                ).catch(() => {});
                 settingsController.sync();
                 if (typeof successMessage === "string" && successMessage.length > 0) {
-                    shell.notify(reason, "error");
+                    shell.notify(notifyMessage, "error");
                 }
             }
         }
@@ -178,7 +183,11 @@ export async function activate(context) {
         },
         onUpdatePreference: (key, value) => updatePreference(key, value, null),
     });
-    scope.add(() => workspaceController.dispose());
+    ACTIVE_WORKSPACE_CONTROLLERS.add(workspaceController);
+    scope.add(() => {
+        ACTIVE_WORKSPACE_CONTROLLERS.delete(workspaceController);
+        workspaceController.dispose();
+    });
 
     const settingsController = createGallerySettingsController({
         documentObject,
@@ -190,7 +199,7 @@ export async function activate(context) {
         },
         onOpenFileHandlingSettings: () => {
             if (scope.isAlive() && typeof shell.openSettings === "function") {
-                shell.openSettings("file-handling");
+                shell.openSettings("vault_storage");
             }
         },
         onOpenGallery: () => {
@@ -345,10 +354,31 @@ export function disposePluginRuntime() {
 }
 
 /**
- * Reclaims active thumbnail Blob URLs and decode buffers while preserving paths for restore.
+ * Reclaims active thumbnail Blob URLs, decode buffers, and pane filter caches while preserving paths for restore.
  */
 export function trimPluginMemory() {
+    for (const controller of ACTIVE_WORKSPACE_CONTROLLERS) {
+        controller.trimMemory?.();
+    }
     trimAllGalleryMemory();
+}
+
+/**
+ * Extracts a safe sanitized error code token without exposing raw OS paths or error text.
+ * @param {unknown} error Caught failure value.
+ * @returns {string}
+ */
+function extractSafeErrorCode(error) {
+    if (error && typeof error === "object") {
+        const candidate = /** @type {{ code?: unknown, name?: unknown }} */ (error);
+        if (typeof candidate.code === "string" && candidate.code.trim().length > 0) {
+            return candidate.code.trim().slice(0, 64);
+        }
+        if (typeof candidate.name === "string" && candidate.name.trim().length > 0) {
+            return candidate.name.trim().slice(0, 64);
+        }
+    }
+    return "unknown";
 }
 
 /**

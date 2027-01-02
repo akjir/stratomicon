@@ -13,6 +13,7 @@ import {
     QUERY_TABLE_TAG_NAME,
     disposeAllQueryTableBlockElements,
     registerQueryTableBlockElement,
+    trimAllQueryTableMemory,
 } from "./query_table_element.js";
 import {
     TABLE_BLOCK_TAG_NAME,
@@ -51,4 +52,11 @@ export function disposePluginRuntime() {
 export function registerNomComponents(globalObject = globalThis) {
     registerTableBlockElement(globalObject);
     registerQueryTableBlockElement(globalObject);
+}
+
+/**
+ * Reclaims cached query hits and off-screen resting rows across hidden `app-table` blocks.
+ */
+export function trimPluginMemory() {
+    trimAllQueryTableMemory();
 }

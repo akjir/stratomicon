@@ -268,12 +268,13 @@ pub(crate) async fn plugin_system_fs_eject_device(
     device_id: String,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
+    let log_bridge = state.inner().core().clone();
     run_system_fs(
         state.inner(),
         plugin_id,
         PluginPermission::SystemDevicesManage,
         "Handled plugin_system_fs_eject_device IPC request.",
-        move || system_fs::eject_device(&device_id),
+        move || system_fs::eject_device(&device_id, Some(&log_bridge)),
     )
     .await
 }
@@ -344,12 +345,13 @@ pub(crate) async fn plugin_system_fs_get_disk_space(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
+    let log_bridge = state.inner().core().clone();
     run_system_fs(
         state.inner(),
         plugin_id,
         PluginPermission::SystemFsRead,
         "Handled plugin_system_fs_get_disk_space IPC request.",
-        move || system_fs::get_disk_space(&path),
+        move || system_fs::get_disk_space(&path, Some(&log_bridge)),
     )
     .await
 }
@@ -360,12 +362,13 @@ pub(crate) async fn plugin_system_fs_list_devices(
     plugin_id: String,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
+    let log_bridge = state.inner().core().clone();
     run_system_fs(
         state.inner(),
         plugin_id,
         PluginPermission::SystemDevicesRead,
         "Handled plugin_system_fs_list_devices IPC request.",
-        system_fs::list_devices,
+        move || system_fs::list_devices(Some(&log_bridge)),
     )
     .await
 }
@@ -749,12 +752,13 @@ pub(crate) async fn plugin_system_fs_unmount_device(
     device_id: String,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
+    let log_bridge = state.inner().core().clone();
     run_system_fs(
         state.inner(),
         plugin_id,
         PluginPermission::SystemDevicesManage,
         "Handled plugin_system_fs_unmount_device IPC request.",
-        move || system_fs::unmount_device(&device_id),
+        move || system_fs::unmount_device(&device_id, Some(&log_bridge)),
     )
     .await
 }

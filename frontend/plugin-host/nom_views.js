@@ -48,7 +48,7 @@ export { purgePluginStylesheets };
  * @param {HTMLElement} container Host mount container element.
  * @param {ResolvedNomHandlerMatch} match Resolved handler specification paired with its verified plugin descriptor.
  * @param {NomHandlerViewContext} nomContext Entity or block AST, schema rules, diagnostics, and edit callbacks.
- * @param {MountNomPluginElementOptions & { isModalOpen?: () => boolean, onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null }} hostOptions Host transport, module importer, and staleness guards.
+ * @param {MountNomPluginElementOptions & { isModalOpen?: () => boolean, isTraceEnabled?: (() => boolean) | null, logDiagnostic?: ((level: string, tag: string, eventName: string, fields?: Record<string, unknown> | null, message?: string | null) => void) | null, now?: () => number, onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null, traceEnabled?: boolean }} hostOptions Host transport, module importer, and staleness guards.
  * @returns {Promise<MountedNomPluginViewHandle | null>}
  */
 export async function mountNomPluginElement(container, match, nomContext, hostOptions) {
@@ -94,6 +94,8 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
 
     const globalObject = hostOptions.globalObject ?? globalThis;
     const importModule = hostOptions.importModule ?? defaultDynamicImport;
+    const nowFunction = typeof hostOptions.now === "function" ? hostOptions.now : () => Date.now();
+    const mountStartMs = nowFunction();
     const mountAbortController = new AbortController();
     let disposed = false;
     /** @type {NomPluginHostElement | null} */
@@ -237,6 +239,38 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             }
         );
         applyNomContextToElement(element, baseContext, applySanitizer(nomContext));
+        const hasHostDiagnostic = typeof hostOptions.logDiagnostic === "function";
+        const isScopedTraceActive =
+            (hostOptions.traceEnabled === true ||
+                (typeof hostOptions.isTraceEnabled === "function" &&
+                    Boolean(hostOptions.isTraceEnabled()))) &&
+            typeof baseContext.log?.trace === "function";
+        if (hasHostDiagnostic || isScopedTraceActive) {
+            const mountMs = Math.max(0, Math.round((nowFunction() - mountStartMs) * 100) / 100);
+            const traceFields = {
+                directive: match.handler.directive,
+                mountMs,
+                pluginId: match.plugin.id,
+                tagName,
+            };
+            try {
+                if (hasHostDiagnostic) {
+                    hostOptions.logDiagnostic?.(
+                        "trace",
+                        "nom",
+                        "nom_view.mounted",
+                        traceFields,
+                        null
+                    );
+                } else if (isScopedTraceActive) {
+                    void Promise.resolve(
+                        baseContext.log.trace("nom_view.mounted", traceFields, null)
+                    ).catch(() => {});
+                }
+            } catch {
+                // Isolate trace diagnostic failures from mount completion.
+            }
+        }
     } catch (error) {
         const scopedLog = createPluginLogApi(hostOptions.transport ?? null, match.plugin.id);
         const errorMessage =
@@ -633,7 +667,7 @@ function isObservableNomEventTopic(topic) {
  * @param {HTMLElement} container Host mount container element.
  * @param {ResolvedNomHandlerMatch} match Resolved external handler match.
  * @param {NomHandlerViewContext} nomContext Initial `.nom` AST and callback context.
- * @param {MountNomPluginElementOptions & { isModalOpen?: () => boolean, onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null }} hostOptions Host transport and staleness guards.
+ * @param {MountNomPluginElementOptions & { isModalOpen?: () => boolean, isTraceEnabled?: (() => boolean) | null, logDiagnostic?: ((level: string, tag: string, eventName: string, fields?: Record<string, unknown> | null, message?: string | null) => void) | null, now?: () => number, onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null, traceEnabled?: boolean }} hostOptions Host transport and staleness guards.
  * @param {{ applySanitizer: (ctx: NomHandlerViewContext) => NomHandlerViewContext, documentObject: Document, entryPath: string, tagName: string }} resolved Pre-validated parameters.
  * @returns {MountedNomPluginViewHandle | null}
  */
@@ -716,8 +750,11 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
         isPluginActive: () =>
             typeof hostOptions.isPluginActive !== "function" ||
             Boolean(hostOptions.isPluginActive(match.plugin.id)),
+        isTraceEnabled: hostOptions.isTraceEnabled ?? null,
+        logDiagnostic: hostOptions.logDiagnostic ?? null,
         nomCallbacks,
         nomContext: sanitizedInitial,
+        now: hostOptions.now,
         onBridgeDiagnostic: hostOptions.onBridgeDiagnostic ?? null,
         onFocusFromSandbox: hostOptions.onFocusFromSandbox,
         onIframeMounted: hostOptions.onIframeMounted,
@@ -729,6 +766,7 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
         surface: isBlockHandler ? "nom_block" : "nom_entity",
         tagName,
         title: match.plugin.name || match.plugin.id,
+        traceEnabled: hostOptions.traceEnabled === true,
         transport: hostOptions.transport ?? null,
         unmountTimeoutMs: hostOptions.unmountTimeoutMs,
         vaultEpoch: hostOptions.vaultEpoch ?? sanitizedInitial?.vaultEpoch ?? 0,

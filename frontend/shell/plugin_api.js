@@ -31,6 +31,7 @@ import {
     normalizeContextMenuTrigger,
     resolveContextMenuItemsWithRegistry,
 } from "./context_menu_resolver.js";
+import { logShellDiagnostic } from "./diagnostics.js";
 import {
     createRibbonActionRegistrar,
     createTopBarStatusItemRegistrar,
@@ -1306,6 +1307,20 @@ export function createShellApiForPlugin(
                 isDisposed: () => !isAlive(),
                 lifecycleSignal: signal,
                 maybeCallback,
+                onError: (topic, error) => {
+                    logShellDiagnostic(
+                        state,
+                        "warn",
+                        "plugin",
+                        "shell.vault_watch.error",
+                        {
+                            error: error instanceof Error ? error.message : String(error ?? ""),
+                            plugin_id: plugin.id,
+                            topic,
+                        },
+                        null
+                    );
+                },
                 onShellEvent: guardedOnShellEvent,
                 optionsOrCallback,
             });

@@ -69,6 +69,7 @@ const MAX_LIST_DEPTH = 6;
 const MAX_MEDIA_CAPTION_CHARS = 180;
 const MAX_VAULT_MEDIA_PATH_CHARS = 1024;
 const MIN_CARD_MAX_HEIGHT_PX = 120;
+const PREVIEW_DETAIL_ALLOWED_KEYS = new Set(["file", "relativePath", "title"]);
 const TARGET_BLOCK_TEXT_BUDGET_CHARS = 900;
 const UNSAFE_MEDIA_PATH_CHARS_PATTERN = /[\u0000-\u001f\u007f\\]/;
 const UNSAFE_MEDIA_URL_SCHEME_PATTERN = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/;
@@ -448,6 +449,8 @@ export function createPreviewEntityCache(options = {}) {
     /** @type {Map<string, Promise<EntityDetail | null>>} */
     const inFlight = new Map();
     /** @type {Map<string, number>} */
+    const inFlightCountByEntity = new Map();
+    /** @type {Map<string, number>} */
     const entityEpoch = new Map();
     let clearEpoch = 0;
 
@@ -486,7 +489,11 @@ export function createPreviewEntityCache(options = {}) {
         if (typeof entityId !== "string" || entityId.length === 0 || detail === null) {
             return;
         }
-        touchEntry(entityId, { detail, vaultGeneration });
+        const projected = projectPreviewEntityDetail(detail);
+        if (projected === null) {
+            return;
+        }
+        touchEntry(entityId, { detail: projected, vaultGeneration });
         evictOverflow();
     };
 
@@ -495,13 +502,18 @@ export function createPreviewEntityCache(options = {}) {
             return;
         }
         entries.delete(entityId);
-        entityEpoch.set(entityId, (entityEpoch.get(entityId) ?? 0) + 1);
+        if ((inFlightCountByEntity.get(entityId) ?? 0) > 0) {
+            entityEpoch.set(entityId, (entityEpoch.get(entityId) ?? 0) + 1);
+        } else {
+            entityEpoch.delete(entityId);
+        }
     };
 
     const clear = () => {
         clearEpoch += 1;
         entries.clear();
         inFlight.clear();
+        inFlightCountByEntity.clear();
         entityEpoch.clear();
     };
 
@@ -526,19 +538,31 @@ export function createPreviewEntityCache(options = {}) {
             return Promise.reject(error);
         }
 
+        inFlightCountByEntity.set(entityId, (inFlightCountByEntity.get(entityId) ?? 0) + 1);
         const pending = loaderPromise
             .then((detail) => {
+                const projected =
+                    detail !== null && detail !== undefined
+                        ? projectPreviewEntityDetail(detail)
+                        : null;
                 const stillFresh =
                     capturedClearEpoch === clearEpoch &&
                     (entityEpoch.get(entityId) ?? 0) === capturedEntityEpoch;
-                if (stillFresh && detail !== null && detail !== undefined) {
-                    set(entityId, detail, vaultGeneration);
+                if (stillFresh && projected !== null) {
+                    set(entityId, projected, vaultGeneration);
                 }
-                return detail ?? null;
+                return projected;
             })
             .finally(() => {
                 if (inFlight.get(flightKey) === pending) {
                     inFlight.delete(flightKey);
+                }
+                const remaining = (inFlightCountByEntity.get(entityId) ?? 0) - 1;
+                if (remaining <= 0) {
+                    inFlightCountByEntity.delete(entityId);
+                    entityEpoch.delete(entityId);
+                } else {
+                    inFlightCountByEntity.set(entityId, remaining);
                 }
             });
 
@@ -616,6 +640,41 @@ export function findBlockByPath(blocks, rawBlockPath) {
         isNested: segments.length > 1,
         topLevelIndex,
     };
+}
+
+/**
+ * Projects an `EntityDetail` payload down to the minimal preview fields (`file`, `relativePath`,
+ * `title`), dropping heavy `rawNom`, `backlinks`, `outgoingLinks`, `validation`, and
+ * `rulesetErrors` properties before retaining in the hover LRU cache.
+ * @param {EntityDetail | null | undefined} detail Candidate entity detail payload.
+ * @returns {EntityDetail | null}
+ */
+function projectPreviewEntityDetail(detail) {
+    if (!detail || typeof detail !== "object") {
+        return null;
+    }
+    let hasExtraFields = false;
+    for (const key of Object.keys(detail)) {
+        if (!PREVIEW_DETAIL_ALLOWED_KEYS.has(key)) {
+            hasExtraFields = true;
+            break;
+        }
+    }
+    if (!hasExtraFields) {
+        return detail;
+    }
+    /** @type {Record<string, unknown>} */
+    const projected = {};
+    if ("file" in detail) {
+        projected.file = detail.file;
+    }
+    if ("relativePath" in detail) {
+        projected.relativePath = detail.relativePath;
+    }
+    if ("title" in detail) {
+        projected.title = detail.title;
+    }
+    return /** @type {EntityDetail} */ (/** @type {unknown} */ (projected));
 }
 
 /**

@@ -90,7 +90,7 @@ impl CoreBridge {
         &self,
         path: &Path,
     ) -> Result<SettingsSnapshotDto, CoreBridgeError> {
-        self.mutate_core("configure_settings_path", |api| {
+        self.mutate_core_with_deferred_credential_clears("configure_settings_path", |api| {
             let snapshot = api.configure_settings_path(path)?;
             Ok(SettingsSnapshotDto::from_core_with_api(api, &snapshot))
         })
@@ -278,20 +278,33 @@ impl CoreBridge {
 
     /// Emits a bounded batch of structured diagnostic entries attributed strictly to `plugin_id`.
     ///
+    /// Gates entries through [`stratomicon_core::LogFilterGate`] before cloning or normalizing
+    /// JSON fields, skipping the core writer lock entirely when logging is disabled while
+    /// preserving active-plugin validation errors whenever logging is enabled.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreBridgeError`] when any processed entry has an invalid level, `plugin_id` is
-    /// missing/disabled, or locking fails.
+    /// missing/disabled while logging is enabled, or locking fails.
     pub fn plugin_log_batch(
         &self,
         plugin_id: &str,
         entries: &[PluginLogBatchEntryDto],
     ) -> Result<LogBatchRecordResponseDto, CoreBridgeError> {
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
         let processed = entries.len().min(MAX_PLUGIN_LOG_BATCH_SIZE);
         let overflow_dropped = entries.len().saturating_sub(processed);
-        let mut parsed_entries = Vec::with_capacity(processed);
+        let gate = self.log_filter_gate();
+        let mut filtered_dropped = 0usize;
+        let mut parsed_entries = Vec::new();
         for entry in &entries[..processed] {
             let level = LogLevel::from_str_name(&entry.level).ok_or(CoreError::InvalidLogLevel)?;
+            if gate.is_some_and(|active_gate| !active_gate.allows_plugin(level, true)) {
+                filtered_dropped = filtered_dropped.saturating_add(1);
+                continue;
+            }
             parsed_entries.push(PluginLogBatchEntry {
                 event: entry.event.clone(),
                 fields: normalize_json_log_fields(entry.fields.as_ref()),
@@ -299,18 +312,30 @@ impl CoreBridge {
                 message: entry.message.clone(),
             });
         }
+        if parsed_entries.is_empty() && gate.is_some_and(|active_gate| !active_gate.is_enabled()) {
+            return Ok(LogBatchRecordResponseDto {
+                dropped_count: overflow_dropped.saturating_add(filtered_dropped),
+                recorded_count: 0,
+            });
+        }
         let mut outcome = self.mutate_core("plugin_log_batch", |api| {
             api.plugin_log_batch(plugin_id, &parsed_entries)
         })?;
-        outcome.dropped_count = outcome.dropped_count.saturating_add(overflow_dropped);
+        outcome.dropped_count = outcome
+            .dropped_count
+            .saturating_add(overflow_dropped)
+            .saturating_add(filtered_dropped);
         Ok(LogBatchRecordResponseDto::from(outcome))
     }
 
-    /// Emits a structured diagnostic log entry attributed strictly to registered `plugin_id`.
+    /// Emits a structured diagnostic log entry attributed strictly to registered `plugin_id`,
+    /// short-circuiting lock-free when logging is disabled while preserving active-plugin error
+    /// semantics when logging is enabled.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when the level is invalid, `plugin_id` is unregistered, or locking fails.
+    /// Returns [`CoreBridgeError`] when the level is invalid, `plugin_id` is unregistered while
+    /// logging is enabled, or locking fails.
     pub fn plugin_log_event(
         &self,
         plugin_id: &str,
@@ -320,6 +345,14 @@ impl CoreBridge {
         message: Option<&str>,
     ) -> Result<LogRecordResponseDto, CoreBridgeError> {
         let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
+        if let Some(gate) = self.log_filter_gate() {
+            if !gate.is_enabled() {
+                return Ok(LogRecordResponseDto { recorded: false });
+            }
+        }
         let recorded = self.mutate_core("plugin_log_event", |api| {
             api.plugin_log_event(plugin_id, level, event, fields, message)
         })?;
@@ -449,7 +482,7 @@ impl CoreBridge {
     pub fn reload_vault_shared_settings(
         &self,
     ) -> Result<Vec<(SettingsScopeDto, Vec<String>)>, CoreBridgeError> {
-        let diffs = self.mutate_core(
+        let diffs = self.mutate_core_with_deferred_credential_clears(
             "reload_vault_shared_settings",
             CoreApi::reload_vault_shared_settings,
         )?;
@@ -470,9 +503,10 @@ impl CoreBridge {
         &self,
         expected_vault_epoch: u64,
     ) -> Result<bool, CoreBridgeError> {
-        self.mutate_core("reload_vault_shared_settings_for_epoch", |api| {
-            api.reload_vault_shared_settings_for_epoch(expected_vault_epoch)
-        })
+        self.mutate_core_with_deferred_credential_clears(
+            "reload_vault_shared_settings_for_epoch",
+            |api| api.reload_vault_shared_settings_for_epoch(expected_vault_epoch),
+        )
     }
 
     /// Reads one key or an entire scope from the unified settings store as Host.
@@ -520,9 +554,10 @@ impl CoreBridge {
     ) -> Result<SettingsScopeSnapshotDto, CoreBridgeError> {
         let scope = request.scope.into_core()?;
         let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
-        let snapshot = self.mutate_core("settings_remove", |api| {
-            api.settings_remove(&scope, &request.key, options)
-        })?;
+        let snapshot = self
+            .mutate_core_with_deferred_credential_clears("settings_remove", |api| {
+                api.settings_remove(&scope, &request.key, options)
+            })?;
         Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
     }
 
@@ -537,9 +572,10 @@ impl CoreBridge {
     ) -> Result<SettingsScopeSnapshotDto, CoreBridgeError> {
         let scope = request.scope.into_core()?;
         let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
-        let snapshot = self.mutate_core("settings_reset_scope", |api| {
-            api.settings_reset_scope(&scope, options)
-        })?;
+        let snapshot = self
+            .mutate_core_with_deferred_credential_clears("settings_reset_scope", |api| {
+                api.settings_reset_scope(&scope, options)
+            })?;
         Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
     }
 
@@ -555,7 +591,7 @@ impl CoreBridge {
         let scope = request.scope.into_core()?;
         let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
         let value = json_to_settings_value(&request.value, options.bucket)?;
-        let snapshot = self.mutate_core("settings_set", |api| {
+        let snapshot = self.mutate_core_with_deferred_credential_clears("settings_set", |api| {
             api.settings_set(&scope, &request.key, value, options)
         })?;
         Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
@@ -573,10 +609,38 @@ impl CoreBridge {
         let scope = request.scope.into_core()?;
         let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
         let entries = convert_settings_batch_entries(request.entries, options.bucket)?;
-        let snapshot = self.mutate_core("settings_set_batch", |api| {
-            api.settings_set_batch(&scope, &entries, options)
-        })?;
+        let snapshot = self
+            .mutate_core_with_deferred_credential_clears("settings_set_batch", |api| {
+                api.settings_set_batch(&scope, &entries, options)
+            })?;
         Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
+    }
+
+    /// Runs a mutating settings operation while capturing origin-change OS keyring deletes so
+    /// keyring IPC executes strictly off `Mutex<CoreApi>` after releasing the lock.
+    fn mutate_core_with_deferred_credential_clears<T>(
+        &self,
+        operation_name: &'static str,
+        operation: impl FnOnce(&mut CoreApi) -> Result<T, CoreError>,
+    ) -> Result<T, CoreBridgeError> {
+        let (outcome, deferred_clears) = self
+            .mutate_core_with_side_output(operation_name, |api| {
+                CoreApi::capture_deferred_credential_clears(|| operation(api))
+            })?;
+        if !deferred_clears.is_empty() {
+            for (error_code, detail) in deferred_clears.execute_off_lock() {
+                let _ = self.log_event_lazy(
+                    LogLevel::Warn,
+                    LogSubsystem::Sync,
+                    "sync.credentials.origin_clear_failed",
+                    Some(detail),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error_code.to_owned());
+                    },
+                );
+            }
+        }
+        outcome
     }
 }
 
@@ -1162,5 +1226,51 @@ mod tests {
             "re-enabling logging must not silently resume debug capture"
         );
         assert!(bridge.should_log_core(LogLevel::Info));
+    }
+
+    #[test]
+    fn plugin_log_batch_and_event_gate_lock_free_when_disabled_and_validate_when_enabled() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let batch = vec![crate::logging::PluginLogBatchEntryDto {
+            event: "plugin.debug".to_owned(),
+            fields: Some(BTreeMap::from([("nested".to_owned(), json!([1, 2, 3]))])),
+            level: "debug".to_owned(),
+            message: Some("suppressed".to_owned()),
+        }];
+
+        let disabled_batch = bridge
+            .plugin_log_batch("missing-plugin", &batch)
+            .expect("disabled logging must skip lock and drop batch");
+        assert_eq!(disabled_batch.recorded_count, 0);
+        assert_eq!(disabled_batch.dropped_count, 1);
+
+        let disabled_event = bridge
+            .plugin_log_event(
+                "missing-plugin",
+                "info",
+                "plugin.info",
+                &BTreeMap::new(),
+                None,
+            )
+            .expect("disabled logging must skip lock and return recorded=false");
+        assert!(!disabled_event.recorded);
+
+        // Invalid level must still fail even when logging is disabled.
+        assert!(matches!(
+            bridge.plugin_log_event("missing-plugin", "bogus", "e", &BTreeMap::new(), None),
+            Err(CoreBridgeError::Core(CoreError::InvalidLogLevel))
+        ));
+
+        // When enabled, active-plugin error semantics remain preserved even for filtered levels.
+        set_device_setting(
+            &bridge,
+            logging_global_scope(),
+            "enabled",
+            JsonValue::Bool(true),
+        );
+        let missing_err = bridge
+            .plugin_log_batch("missing-plugin", &batch)
+            .expect_err("enabled logging must validate plugin existence");
+        assert_eq!(missing_err.code(), "plugin_not_found");
     }
 }

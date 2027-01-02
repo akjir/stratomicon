@@ -70,6 +70,8 @@ export function createRibbonBar(options) {
     let lastBottomOrderKeys = [];
     /** @type {Record<string, any>} */
     let lastRenderContext = {};
+    /** @type {string | null} */
+    let lastFocusedTypeId = null;
     let renderGeneration = 0;
 
     const bind = (target, eventName, handler) => {
@@ -361,6 +363,7 @@ export function createRibbonBar(options) {
             ? store.getWindow(activeWorkspace.focusedWindowId)
             : null;
         const focusedTypeId = focusedRecord?.typeId ?? null;
+        lastFocusedTypeId = focusedTypeId;
 
         /** @type {Map<string, number>} */
         const totalCountsByType = new Map();
@@ -495,6 +498,39 @@ export function createRibbonBar(options) {
         }
     };
 
+    const syncFocusedWindowType = (nextFocusedTypeId) => {
+        const normalizedNext =
+            typeof nextFocusedTypeId === "string" && nextFocusedTypeId.length > 0
+                ? nextFocusedTypeId
+                : null;
+        if (normalizedNext !== lastFocusedTypeId) {
+            if (lastFocusedTypeId !== null) {
+                const previousEntry = buttonEntries.get(`window:${lastFocusedTypeId}`);
+                if (previousEntry && previousEntry.pressed !== false) {
+                    previousEntry.element.setAttribute("aria-pressed", "false");
+                    previousEntry.pressed = false;
+                }
+            }
+            if (normalizedNext !== null) {
+                const nextEntry = buttonEntries.get(`window:${normalizedNext}`);
+                if (nextEntry && nextEntry.pressed !== true) {
+                    nextEntry.element.setAttribute("aria-pressed", "true");
+                    nextEntry.pressed = true;
+                }
+            }
+            lastFocusedTypeId = normalizedNext;
+        }
+        for (const entry of buttonEntries.values()) {
+            if (entry.kind === "action" && typeof entry.spec?.isActive === "function") {
+                const pressed = evaluateActionActive(entry.spec, reportError);
+                if (entry.pressed !== pressed) {
+                    entry.element.setAttribute("aria-pressed", String(pressed));
+                    entry.pressed = pressed;
+                }
+            }
+        }
+    };
+
     return {
         dispose() {
             abortController.abort();
@@ -510,6 +546,7 @@ export function createRibbonBar(options) {
         },
         render,
         setSwitcherOpen,
+        syncFocusedWindowType,
     };
 }
 

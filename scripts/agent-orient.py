@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Stefan Stark
 
-"""Fast stdlib-only orientation, slice-checklist, contract-search, and import-graph tool for agents.
+"""Fast stdlib-only orientation, symbol-outline, test-mapping, slice-checklist, contract-search, and import-graph tool for agents.
 
 Provides low-latency (<150ms) repository orientation without reading large architecture maps:
-- --paths / --changed / --since: ownership boundaries, inner-loop TDD commands, triggered SVGs,
-  required contract/WASM sync commands, and targeted skill references.
+- --paths / --changed / --since [--brief]: ownership boundaries (auto-grouped when >15 paths),
+  inner-loop TDD commands, triggered SVGs, required contract/WASM sync commands, and skill refs.
+- --symbols <file...>: public symbol outline (<line>: <signature>) for .rs and .js/.mjs files.
+- --tests <path...>: exact mapped Rust/Frontend/Script test files and test commands (zero prose).
 - --slice <command|settings|nom-block|plugin|svg>: concise vertical-slice edit checklists.
 - --contracts [query]: fast search across api-contract.json and plugin-api-contract.json.
 - --who-imports <js-file>: direct & transitive JS importers and affected frontend tests.
@@ -54,6 +56,31 @@ CRATE_BOUNDARY_INFO: dict[str, tuple[int, str]] = {
 }
 
 PLUGIN_FIELD_RE = re.compile(r"^\s*(id|version|origin|required|requires)\s+(.+?)\s*$")
+AUTO_GROUP_OWNERSHIP_THRESHOLD = 15
+BRIEF_GROUP_SAMPLE_LIMIT = 4
+DEFAULT_GROUP_SAMPLE_LIMIT = 5
+MAX_SYMBOL_SIGNATURE_LEN = 180
+GROUP_BY_KIND_OWNERS = frozenset({"contract", "spec", "diagram", "doc", "script", "workspace"})
+
+RUST_PUB_DECL_RE = re.compile(
+    r"^\s*(pub(?:\s*\(\s*(?:crate|super|self|in\s+[^)]+)\s*\))?)\s+"
+    r"(?:(?:default|async|const|unsafe)\s+)*"
+    r"(?:extern\s+(?:\"[^\"]*\"\s+)?)?"
+    r"(fn|struct|enum|trait|const|static|type|mod)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+RUST_IMPL_RE = re.compile(r"^\s*(?:unsafe\s+)?impl(?:\s*<|\s+)")
+JS_EXPORT_FN_RE = re.compile(
+    r"^\s*export\s+(?:default\s+)?(?:async\s+)?function\s*(\*)?\s*([A-Za-z_$][A-Za-z0-9_$]*)?\s*\("
+)
+JS_EXPORT_CLASS_RE = re.compile(
+    r"^\s*export\s+(?:default\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)?"
+)
+JS_EXPORT_VAR_RE = re.compile(
+    r"^\s*export\s+(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*|\{[^}]*\}|\[[^\]]*\])"
+)
+JS_EXPORT_BRACE_RE = re.compile(r"^\s*export\s*\{")
+JS_EXPORT_DEFAULT_RE = re.compile(r"^\s*export\s+default\b")
 
 SLICE_CHECKLISTS: dict[str, dict[str, object]] = {
     "command": {
@@ -82,8 +109,8 @@ SLICE_CHECKLISTS: dict[str, dict[str, object]] = {
         "steps": [
             "1. Add default value, storage bucket (device / vault_local / vault_shared), domain ACL, and validator in crates/stratomicon-core/src/settings/{registry,domains,types}.rs.",
             "2. Wire runtime reaction in crates/stratomicon-core/src/settings/service.rs and crates/stratomicon-core/src/api/settings.rs (+ CoreEvent::SettingsChanged).",
-            "3. Add UI control with Synced/Local scope badge in frontend/views/{settings,file_handling,vault_exclusions,vault_watcher_settings}.js or plugin *_settings_view.js using context.ui.components.",
-            "4. Add unit/integration tests covering validation, scope isolation, and live updates (and vault_shared sync if synced).",
+            "3. Add UI control with Synced/Local scope badge under the 3-group Settings nav (General / Core plugins / Plugin options in frontend/views/settings_nav.js) across frontend/views/{settings,vault_storage_settings,actions_overview,file_handling,vault_exclusions,vault_watcher_settings}.js or plugin *_settings_view.js using context.ui.components and universal `.skit-toggle` bubble switches (`role=\"switch\"`, enhanced via frontend/views/switch_helpers.js; zero raw boolean checkboxes outside .nom task checklists).",
+            "4. Add unit/integration tests covering validation, scope isolation, `role=\"switch\"` / `aria-checked` accessibility, and live updates (and vault_shared sync if synced).",
             "5. Update docs/specs/strat-config-spec.md (minor spec version bumps automatically at /commit or /wt-merge).",
         ],
         "syncCommands": [],
@@ -714,56 +741,710 @@ def run_who_imports(root: pathlib.Path, target_raw: str) -> dict[str, object]:
     }
 
 
-def emit_orient_text(data: dict[str, object]) -> None:
+def shorten_path_for_group(rel_path: str, kind: str, owner: str, tier: str = "") -> str:
+    """Shortens a workspace-relative path relative to its grouped owner prefix."""
+    prefixes: list[str] = []
+    if kind == "rust-crate":
+        if owner == "stratomicon-pdf-toolkit":
+            prefixes.append("plugins/core/app-pdf/wasm/")
+        else:
+            prefixes.append(f"crates/{owner}/")
+    elif kind == "frontend-layer":
+        prefixes.append("frontend/" if owner == "frontend/root" else f"{owner}/")
+    elif kind == "plugin" and tier:
+        prefixes.append(f"plugins/{tier}/{owner}/")
+    elif kind in {"frontend-types", "frontend-test", "script-test", "sdk", "platform"}:
+        prefixes.append(f"{owner}/")
+    elif kind in {"contract", "spec", "diagram", "doc"}:
+        prefixes.append("docs/")
+    elif kind == "script":
+        prefixes.append("scripts/")
+
+    for prefix in prefixes:
+        if rel_path.startswith(prefix) and len(rel_path) > len(prefix):
+            return rel_path[len(prefix) :]
+    return rel_path
+
+
+def group_ownership_entries(ownership: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Groups per-path ownership entries by logical owner preserving deterministic order."""
+    grouped: dict[tuple[str, str], dict[str, object]] = {}
+    ordered_keys: list[tuple[str, str]] = []
+
+    for item in ownership:
+        kind = str(item["kind"])
+        owner = kind if kind in GROUP_BY_KIND_OWNERS else str(item["owner"])
+        key = (kind, owner)
+        if key not in grouped:
+            ordered_keys.append(key)
+            entry: dict[str, object] = {
+                "kind": kind,
+                "owner": owner,
+                "paths": [],
+                "shortPaths": [],
+            }
+            for meta_key in ("rank", "allowedDeps", "tier", "required", "requires"):
+                if meta_key in item:
+                    entry[meta_key] = item[meta_key]
+            grouped[key] = entry
+        group = grouped[key]
+        rel = str(item["path"])
+        tier = str(group.get("tier", ""))
+        group["paths"].append(rel)  # type: ignore[union-attr]
+        group["shortPaths"].append(shorten_path_for_group(rel, kind, owner, tier))  # type: ignore[union-attr]
+
+    result: list[dict[str, object]] = []
+    for key in ordered_keys:
+        group = grouped[key]
+        group["count"] = len(group["paths"])  # type: ignore[arg-type]
+        result.append(group)
+    return result
+
+
+def build_brief_orient_payload(data: dict[str, object]) -> dict[str, object]:
+    """Builds compact JSON payload for `--brief --json` orientation."""
+    ownership = data["ownership"]
+    assert isinstance(ownership, list)
+    groups = group_ownership_entries(ownership)
+    compact_groups: list[dict[str, object]] = []
+    for grp in groups:
+        short_paths = grp["shortPaths"]
+        assert isinstance(short_paths, list)
+        entry: dict[str, object] = {
+            "count": grp["count"],
+            "kind": grp["kind"],
+            "owner": grp["owner"],
+            "samplePaths": short_paths[:BRIEF_GROUP_SAMPLE_LIMIT],
+        }
+        if grp["kind"] == "plugin" and grp.get("requires"):
+            entry["requires"] = grp["requires"]
+        compact_groups.append(entry)
+
+    paths = data["paths"]
+    assert isinstance(paths, list)
+    return {
+        "brief": True,
+        "mode": data["mode"],
+        "pathCount": len(paths),
+        "ownershipGroups": compact_groups,
+        "triggeredSvgs": data["triggeredSvgs"],
+        "syncCommands": data["syncCommands"],
+        "skillReferences": data["skillReferences"],
+        "commands": data["commands"],
+        "impact": data["impact"],
+    }
+
+
+def _strip_rust_comments_and_strings(text: str) -> list[str]:
+    """Strips Rust comments and raw/string literal contents while preserving exact line numbers."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    block_depth = 0
+
+    while i < n:
+        ch = text[i]
+        if block_depth > 0:
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and i + 1 < n and text[i + 1] == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+
+        # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if ch == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_") or (
+            text[i - 1] in ("b", "c") and (i == 1 or not (text[i - 2].isalnum() or text[i - 2] == "_"))
+        )):
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - (i + 1)
+                closing = '"' + ("#" * hashes)
+                out.append('"')
+                j += 1
+                while j < n:
+                    if text.startswith(closing, j):
+                        out.append('"')
+                        j += len(closing)
+                        break
+                    if text[j] == "\n":
+                        out.append("\n")
+                    j += 1
+                i = j
+                continue
+
+        if ch == '"':
+            start_q = i
+            i += 1
+            has_newline = False
+            while i < n:
+                cur = text[i]
+                if cur == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        has_newline = True
+                    i += 2
+                    continue
+                if cur == '"':
+                    i += 1
+                    break
+                if cur == "\n":
+                    has_newline = True
+                i += 1
+            if not has_newline:
+                out.append(text[start_q:i])
+            else:
+                out.append('"' + ("\n" * text[start_q:i].count("\n")) + '"')
+            continue
+
+        if ch == "'":
+            # Distinguish char literals ('a', '\n', '\x7f', '\u{1f}') from lifetimes ('a).
+            if i + 2 < n and text[i + 1] != "\\" and text[i + 1] != "'" and text[i + 2] == "'":
+                out.append("' '")
+                i += 3
+                continue
+            if i + 2 < n and text[i + 1] == "\\":
+                end_quote = text.find("'", i + 2, min(n, i + 14))
+                if end_quote != -1 and "\n" not in text[i : end_quote]:
+                    out.append("' '")
+                    i = end_quote + 1
+                    continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out).splitlines()
+
+
+def _strip_js_comments_and_strings(text: str) -> list[str]:
+    """Strips JS comments and multiline template literal bodies while preserving exact line numbers."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    in_block_comment = False
+    in_template = False
+
+    while i < n:
+        ch = text[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and text[i + 1] == "/":
+                in_block_comment = False
+                out.append("  ")
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+            continue
+
+        if in_template:
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    out.append("\n")
+                i += 2
+                continue
+            if ch == "`":
+                in_template = False
+                out.append("`")
+                i += 1
+                continue
+            if ch == "\n":
+                out.append("\n")
+            i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            # Avoid matching `://` inside unquoted or unusual tokens; line comments still safely strip rest of line.
+            if i == 0 or text[i - 1] != "\\":
+                i += 2
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            # Avoid mistaking regex char classes like `/[/*]/` or escaped `\/\*` for a block comment.
+            if i == 0 or text[i - 1] not in ("[", "\\"):
+                in_block_comment = True
+                out.append("  ")
+                i += 2
+                continue
+
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                cur = text[i]
+                if cur == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                if cur == "\\" and i + 1 < n:
+                    out.append(" ")
+                    i += 2
+                    continue
+                if cur == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                out.append(cur)
+                i += 1
+            continue
+
+        if ch == "`":
+            in_template = True
+            out.append("`")
+            i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out).splitlines()
+
+
+def _normalize_signature(raw: str) -> str:
+    """Collapses whitespace, strips trailing `{`, and clamps signature length deterministically."""
+    compact = re.sub(r"\s+", " ", raw).strip()
+    compact = re.sub(r"\(\s+", "(", compact)
+    compact = re.sub(r",\s*\)", ")", compact)
+    compact = re.sub(r",\s*\}", " }", compact)
+    compact = re.sub(r"\s+\)", ")", compact)
+    if compact.endswith("{"):
+        compact = compact[:-1].rstrip()
+    if compact.endswith(",") and " where " in compact:
+        compact = compact[:-1].rstrip()
+    if len(compact) > MAX_SYMBOL_SIGNATURE_LEN:
+        compact = compact[: MAX_SYMBOL_SIGNATURE_LEN - 3].rstrip() + "..."
+    return compact
+
+
+def _collect_until_terminator(
+    lines: list[str],
+    start_idx: int,
+    max_lines: int,
+    stop_chars: str,
+    keep_terminator: bool = False,
+) -> str:
+    """Collects a declaration signature across up to `max_lines` until one of `stop_chars` at paren depth 0."""
+    parts: list[str] = []
+    paren_depth = 0
+    end_idx = min(len(lines), start_idx + max_lines)
+
+    for idx in range(start_idx, end_idx):
+        line = lines[idx].strip()
+        if not line:
+            continue
+        buf: list[str] = []
+        found = False
+        for ch in line:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            if paren_depth == 0 and ch in stop_chars:
+                if keep_terminator:
+                    buf.append(ch)
+                found = True
+                break
+            buf.append(ch)
+        segment = "".join(buf).strip()
+        if segment:
+            parts.append(segment)
+        if found:
+            break
+
+    return _normalize_signature(" ".join(parts))
+
+
+def extract_rust_symbols(text: str) -> list[dict[str, object]]:
+    """Extracts public/crate/super declarations and impl headers from Rust source text."""
+    lines = _strip_rust_comments_and_strings(text)
+    symbols: list[dict[str, object]] = []
+
+    for idx, line in enumerate(lines):
+        pub_match = RUST_PUB_DECL_RE.match(line)
+        if pub_match is not None:
+            kind = pub_match.group(2)
+            name = pub_match.group(3)
+            if kind in {"const", "static", "type"}:
+                if ";" in line:
+                    raw_sig = line.split(";", 1)[0] + ";"
+                    sig = _normalize_signature(raw_sig)
+                elif "=" in line:
+                    sig = _normalize_signature(line.split("=", 1)[0] + "= ...")
+                else:
+                    sig = _collect_until_terminator(lines, idx, 3, ";=", keep_terminator=False)
+            elif kind == "mod":
+                sig = _collect_until_terminator(lines, idx, 2, "{;", keep_terminator=False)
+            else:
+                sig = _collect_until_terminator(lines, idx, 8, "{;", keep_terminator=False)
+            symbols.append({"kind": kind, "line": idx + 1, "name": name, "signature": sig})
+            continue
+
+        if RUST_IMPL_RE.match(line) is not None:
+            sig = _collect_until_terminator(lines, idx, 6, "{", keep_terminator=False)
+            target_part = sig.split(" where ", 1)[0].strip()
+            symbols.append({"kind": "impl", "line": idx + 1, "name": target_part, "signature": sig})
+
+    return symbols
+
+
+def extract_js_symbols(text: str) -> list[dict[str, object]]:
+    """Extracts exported functions, classes, variables, and export lists from JS/MJS source text."""
+    lines = _strip_js_comments_and_strings(text)
+    symbols: list[dict[str, object]] = []
+
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        if not stripped.startswith("export"):
+            continue
+
+        fn_match = JS_EXPORT_FN_RE.match(line)
+        if fn_match is not None:
+            name = fn_match.group(2) or "default"
+            sig = _collect_until_terminator(lines, idx, 10, "{", keep_terminator=False)
+            symbols.append({"kind": "function", "line": idx + 1, "name": name, "signature": sig})
+            continue
+
+        class_match = JS_EXPORT_CLASS_RE.match(line)
+        if class_match is not None:
+            name = class_match.group(1) or "default"
+            sig = _collect_until_terminator(lines, idx, 4, "{", keep_terminator=False)
+            symbols.append({"kind": "class", "line": idx + 1, "name": name, "signature": sig})
+            continue
+
+        var_match = JS_EXPORT_VAR_RE.match(line)
+        if var_match is not None:
+            kind = var_match.group(1)
+            name = var_match.group(2)
+            sig = _normalize_signature(stripped)
+            symbols.append({"kind": kind, "line": idx + 1, "name": name, "signature": sig})
+            continue
+
+        if JS_EXPORT_BRACE_RE.match(line) is not None:
+            parts: list[str] = []
+            for cur_idx in range(idx, min(len(lines), idx + 15)):
+                piece = lines[cur_idx].strip()
+                if not piece:
+                    continue
+                parts.append(piece)
+                if "}" in piece:
+                    break
+            sig = _normalize_signature(" ".join(parts))
+            symbols.append({"kind": "export-list", "line": idx + 1, "name": "", "signature": sig})
+            continue
+
+        if JS_EXPORT_DEFAULT_RE.match(line) is not None:
+            sig = _normalize_signature(stripped)
+            symbols.append({"kind": "default", "line": idx + 1, "name": "default", "signature": sig})
+
+    return symbols
+
+
+def run_extract_symbols(root: pathlib.Path, raw_files: list[str]) -> dict[str, object]:
+    """Extracts public symbol outlines for one or more `.rs` / `.js` / `.mjs` files."""
+    files_out: list[dict[str, object]] = []
+    seen: set[str] = set()
+
+    for raw in raw_files:
+        rel = normalize_rel_path(raw)
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        full_path = root / rel
+        if not full_path.is_file():
+            files_out.append(
+                {
+                    "path": rel,
+                    "exists": False,
+                    "supported": False,
+                    "language": "",
+                    "symbols": [],
+                }
+            )
+            continue
+
+        suffix = full_path.suffix.lower()
+        if suffix == ".rs":
+            text = full_path.read_text(encoding="utf-8", errors="replace")
+            files_out.append(
+                {
+                    "path": rel,
+                    "exists": True,
+                    "supported": True,
+                    "language": "rust",
+                    "symbols": extract_rust_symbols(text),
+                }
+            )
+        elif suffix in {".js", ".mjs"}:
+            text = full_path.read_text(encoding="utf-8", errors="replace")
+            files_out.append(
+                {
+                    "path": rel,
+                    "exists": True,
+                    "supported": True,
+                    "language": "js",
+                    "symbols": extract_js_symbols(text),
+                }
+            )
+        else:
+            files_out.append(
+                {
+                    "path": rel,
+                    "exists": True,
+                    "supported": False,
+                    "language": suffix.lstrip("."),
+                    "symbols": [],
+                }
+            )
+
+    return {"files": files_out}
+
+
+def run_resolve_tests(root: pathlib.Path, mode: str, raw_paths: list[str]) -> dict[str, object]:
+    """Resolves exact mapped Rust/Frontend/Script test files and runnable test commands."""
+    paths = sorted({normalize_rel_path(item) for item in raw_paths if normalize_rel_path(item)})
+    impact = load_impact_scope_module(root)
+    plan = impact.resolve_impact_plan(
+        root=root,
+        mode=mode,
+        changed_paths=paths,
+        manual_crates=[],
+        manual_frontends=[],
+        manual_plugins=[],
+        since_ref=None,
+        staged_only=False,
+        from_git=False,
+    )
+
+    commands: list[str] = []
+    rust_crates = list(plan["rust_crates"])
+    rust_filters = plan["rust_test_filters"]
+    filtered_crates = set(rust_filters.keys()) if isinstance(rust_filters, dict) else set()
+    rust_test_files: set[str] = set()
+
+    if isinstance(rust_filters, dict):
+        for crate_name, mod_filters in sorted(rust_filters.items()):
+            for mod_filter in mod_filters:
+                commands.append(
+                    f"cargo test -q -p {shlex.quote(crate_name)} --test integration {shlex.quote(mod_filter)}"
+                )
+                for candidate in (
+                    f"crates/{crate_name}/tests/{mod_filter}.rs",
+                    f"crates/{crate_name}/tests/integration/{mod_filter}.rs",
+                ):
+                    if (root / candidate).is_file():
+                        rust_test_files.add(candidate)
+
+    for rel_path in paths:
+        if rel_path.startswith("crates/") and "/tests/" in rel_path and rel_path.endswith(".rs"):
+            if (root / rel_path).is_file():
+                rust_test_files.add(rel_path)
+
+    unfiltered_crates = [crate for crate in rust_crates if crate not in filtered_crates]
+    if unfiltered_crates:
+        pkg_flags = " ".join(f"-p {shlex.quote(crate)}" for crate in unfiltered_crates)
+        commands.append(f"cargo test -q {pkg_flags}")
+
+    if plan["rust_wasm"]:
+        commands.append("cargo test -q --manifest-path plugins/core/app-pdf/wasm/Cargo.toml")
+
+    js_tests = list(plan["js_tests"])
+    if js_tests:
+        quoted_tests = " ".join(shlex.quote(item) for item in js_tests)
+        commands.append(
+            f"timeout 60 node --test --test-force-exit --test-timeout=30000 {quoted_tests}"
+        )
+
+    script_tests = list(plan["script_tests"])
+    if script_tests:
+        quoted_script_tests = " ".join(shlex.quote(item) for item in script_tests)
+        commands.append(f"python3 -B -m unittest {quoted_script_tests}")
+
+    test_files = sorted(rust_test_files | set(js_tests) | set(script_tests))
+    return {
+        "mode": mode,
+        "paths": paths,
+        "rustCrates": rust_crates,
+        "rustTestFilters": rust_filters,
+        "rustWasm": bool(plan["rust_wasm"]),
+        "jsTests": js_tests,
+        "scriptTests": script_tests,
+        "testFiles": test_files,
+        "commands": commands,
+    }
+
+
+def _format_grouped_ownership_line(group: dict[str, object], brief: bool, sample_limit: int) -> str:
+    """Formats one grouped ownership bullet line."""
+    kind = str(group["kind"])
+    owner = str(group["owner"])
+    count = int(group["count"])  # type: ignore[arg-type]
+    count_label = "1 file" if count == 1 else f"{count} files"
+    short_paths = list(group["shortPaths"])  # type: ignore[arg-type]
+    shown = short_paths[:sample_limit]
+    extra = f", ... (+{count - sample_limit} more)" if count > sample_limit else ""
+    sample_str = ", ".join(shown) + extra
+
+    if brief:
+        if kind == "rust-crate":
+            return f"    - crate {owner} ({count_label}): {sample_str}"
+        if kind == "frontend-layer":
+            return f"    - layer {owner} ({count_label}): {sample_str}"
+        if kind == "plugin":
+            requires = group.get("requires") or []
+            req_part = f"; requires: {', '.join(requires)}" if requires else ""  # type: ignore[arg-type]
+            return f"    - plugin {owner} ({count_label}{req_part}): {sample_str}"
+        if kind in GROUP_BY_KIND_OWNERS or kind == owner:
+            return f"    - {kind} ({count_label}): {sample_str}"
+        return f"    - {kind} {owner} ({count_label}): {sample_str}"
+
+    if kind == "rust-crate":
+        deps = ", ".join(group.get("allowedDeps") or []) or "none (std-only/leaf)"  # type: ignore[arg-type]
+        return f"    - crate `{owner}` ({count_label}; rank {group['rank']}; workspace deps: {deps}): {sample_str}"
+    if kind == "frontend-layer":
+        deps = ", ".join(group.get("allowedDeps") or []) or "none (leaf layer)"  # type: ignore[arg-type]
+        return f"    - layer `{owner}` ({count_label}; allowed deps: {deps}): {sample_str}"
+    if kind == "plugin":
+        req = ", ".join(group.get("requires") or []) or "none"  # type: ignore[arg-type]
+        req_flag = "required" if group.get("required") else "optional"
+        return f"    - plugin `{owner}` ({count_label}; {group['tier']}, {req_flag}; requires: {req}): {sample_str}"
+    if kind in GROUP_BY_KIND_OWNERS or kind == owner:
+        return f"    - {kind} ({count_label}): {sample_str}"
+    return f"    - {kind} `{owner}` ({count_label}): {sample_str}"
+
+
+def emit_orient_text(data: dict[str, object], brief: bool = False) -> None:
     """Prints crisp human/agent-readable orientation output."""
     paths = data["paths"]
     assert isinstance(paths, list)
-    print(f"Agent orientation (mode={data['mode']}, paths={len(paths)}):")
+    header_suffix = " [brief]" if brief else ""
+    print(f"Agent orientation{header_suffix} (mode={data['mode']}, paths={len(paths)}):")
     if not paths:
         print("  No changed paths detected.")
         return
 
+    ownership = data["ownership"]
+    assert isinstance(ownership, list)
+    use_grouped = brief or len(paths) > AUTO_GROUP_OWNERSHIP_THRESHOLD
+
     print("  Ownership:")
-    for item in data["ownership"]:  # type: ignore[attr-defined]
-        kind = item["kind"]
-        owner = item["owner"]
-        rel = item["path"]
-        if kind == "rust-crate":
-            deps = ", ".join(item["allowedDeps"]) or "none (std-only/leaf)"
-            print(f"    - {rel} -> crate `{owner}` (rank {item['rank']}; workspace deps: {deps})")
-        elif kind == "frontend-layer":
-            deps = ", ".join(item["allowedDeps"]) or "none (leaf layer)"
-            print(f"    - {rel} -> layer `{owner}` (allowed deps: {deps})")
-        elif kind == "plugin":
-            req = ", ".join(item["requires"]) or "none"
-            req_flag = "required" if item["required"] else "optional"
-            print(f"    - {rel} -> plugin `{owner}` ({item['tier']}, {req_flag}; requires: {req})")
-        else:
-            print(f"    - {rel} -> {kind} `{owner}`")
+    if use_grouped:
+        sample_limit = BRIEF_GROUP_SAMPLE_LIMIT if brief else DEFAULT_GROUP_SAMPLE_LIMIT
+        for group in group_ownership_entries(ownership):
+            print(_format_grouped_ownership_line(group, brief=brief, sample_limit=sample_limit))
+    else:
+        for item in ownership:
+            kind = item["kind"]
+            owner = item["owner"]
+            rel = item["path"]
+            if kind == "rust-crate":
+                deps = ", ".join(item["allowedDeps"]) or "none (std-only/leaf)"
+                print(f"    - {rel} -> crate `{owner}` (rank {item['rank']}; workspace deps: {deps})")
+            elif kind == "frontend-layer":
+                deps = ", ".join(item["allowedDeps"]) or "none (leaf layer)"
+                print(f"    - {rel} -> layer `{owner}` (allowed deps: {deps})")
+            elif kind == "plugin":
+                req = ", ".join(item["requires"]) or "none"
+                req_flag = "required" if item["required"] else "optional"
+                print(f"    - {rel} -> plugin `{owner}` ({item['tier']}, {req_flag}; requires: {req})")
+            else:
+                print(f"    - {rel} -> {kind} `{owner}`")
 
     svgs = data["triggeredSvgs"]
     if svgs:
-        print(f"  Triggered SVGs ({len(svgs)}):")  # type: ignore[arg-type]
-        for svg in svgs:  # type: ignore[attr-defined]
-            print(f"    - {svg}")
+        if brief:
+            print(f"  SVGs ({len(svgs)}): {', '.join(svgs)}")  # type: ignore[arg-type]
+        else:
+            print(f"  Triggered SVGs ({len(svgs)}):")  # type: ignore[arg-type]
+            for svg in svgs:  # type: ignore[attr-defined]
+                print(f"    - {svg}")
 
     syncs = data["syncCommands"]
     if syncs:
-        print("  Required sync commands:")
-        for cmd in syncs:  # type: ignore[attr-defined]
-            print(f"    - {cmd}")
+        if brief:
+            print(f"  Sync ({len(syncs)}): {' ; '.join(syncs)}")  # type: ignore[arg-type]
+        else:
+            print("  Required sync commands:")
+            for cmd in syncs:  # type: ignore[attr-defined]
+                print(f"    - {cmd}")
 
     refs = data["skillReferences"]
     if refs:
-        print("  Read on demand:")
-        for ref in refs:  # type: ignore[attr-defined]
-            print(f"    - {ref}")
+        if brief:
+            print(f"  Refs ({len(refs)}): {', '.join(refs)}")  # type: ignore[arg-type]
+        else:
+            print("  Read on demand:")
+            for ref in refs:  # type: ignore[attr-defined]
+                print(f"    - {ref}")
 
     commands = data["commands"]
     if commands:
         print("  Fast TDD commands:")
         for cmd in commands:  # type: ignore[attr-defined]
             print(f"    {cmd}")
+
+
+def emit_symbols_text(result: dict[str, object]) -> None:
+    """Prints `<line>: <signature>` outlines for each inspected file."""
+    files = result["files"]
+    assert isinstance(files, list)
+    for entry in files:
+        rel = entry["path"]
+        if not entry["exists"]:
+            print(f"Symbols in {rel} (missing)")
+            continue
+        if not entry["supported"]:
+            print(f"Symbols in {rel} (unsupported extension)")
+            continue
+        symbols = entry["symbols"]
+        print(f"Symbols in {rel} ({len(symbols)}):")
+        for sym in symbols:
+            print(f"  {sym['line']}: {sym['signature']}")
+
+
+def emit_tests_text(result: dict[str, object]) -> None:
+    """Prints only mapped test files and test commands with zero extra prose."""
+    test_files = result["testFiles"]
+    commands = result["commands"]
+    assert isinstance(test_files, list)
+    assert isinstance(commands, list)
+    if not test_files and not commands:
+        print("none")
+        return
+    if test_files:
+        print("files:")
+        for test_file in test_files:
+            print(f"  {test_file}")
+    if commands:
+        print("commands:")
+        for cmd in commands:
+            print(f"  {cmd}")
 
 
 def emit_slice_text(slice_key: str, payload: dict[str, object]) -> None:
@@ -883,6 +1564,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", default=str(DEFAULT_ROOT), help="Repository root directory.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     parser.add_argument(
+        "--brief",
+        action="store_true",
+        help="Emit compact grouped-by-owner ownership, SVG/sync/ref lists, and TDD commands.",
+    )
+    parser.add_argument(
         "--mode",
         choices=("task", "merge"),
         default="task",
@@ -892,6 +1578,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--changed", action="store_true", help="Orient against current Git working-tree changes.")
     parser.add_argument("--since", default=None, help="Include committed changes in <ref>...HEAD.")
     parser.add_argument("--staged", action="store_true", help="Inspect only staged Git changes.")
+    parser.add_argument(
+        "--symbols",
+        nargs="+",
+        default=None,
+        metavar="FILE",
+        help="Extract public symbol outlines (<line>: <signature>) from .rs and .js/.mjs files.",
+    )
+    parser.add_argument(
+        "--tests",
+        nargs="+",
+        default=None,
+        metavar="PATH",
+        help="Resolve and print only the mapped Rust/Frontend/Script test files and commands.",
+    )
     parser.add_argument(
         "--slice",
         choices=tuple(sorted(SLICE_CHECKLISTS.keys())),
@@ -921,6 +1621,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     root = pathlib.Path(args.root).resolve()
+
+    if args.symbols is not None:
+        result = run_extract_symbols(root, args.symbols)
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            emit_symbols_text(result)
+        return 0
+
+    if args.tests is not None:
+        result = run_resolve_tests(root, args.mode, args.tests)
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            emit_tests_text(result)
+        return 0
 
     if args.slice is not None:
         payload = {"slice": args.slice, **SLICE_CHECKLISTS[args.slice]}
@@ -969,9 +1685,10 @@ def main(argv: list[str] | None = None) -> int:
         from_git=from_git,
     )
     if args.json:
-        print(json.dumps(data, indent=2, sort_keys=True))
+        payload = build_brief_orient_payload(data) if args.brief else data
+        print(json.dumps(payload, indent=2, sort_keys=True))
     else:
-        emit_orient_text(data)
+        emit_orient_text(data, brief=args.brief)
     return 0
 
 

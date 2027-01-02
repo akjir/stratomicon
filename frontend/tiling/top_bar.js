@@ -89,9 +89,17 @@ export function createTopBar(options) {
     let lastModeKey = "";
     let lastShowCustomControls = /** @type {boolean | null} */ (null);
     let lastShowMobileCycle = /** @type {boolean | null} */ (null);
-    let lastActiveTitleKey = "";
+    let lastActiveTitleIcon = "";
+    let lastActiveTitleText = "";
+    let activeTitleMounted = false;
     let lastThemeIcon = "";
     let lastWindowMaximized = /** @type {boolean | null} */ (null);
+
+    const activeWindowIconHost = createSpan(documentObject, "tile-active-window-icon", "");
+    activeWindowIconHost.style.display = "inline-flex";
+    activeWindowIconHost.style.alignItems = "center";
+    activeWindowIconHost.setAttribute("aria-hidden", "true");
+    const activeWindowTitleSpan = createSpan(documentObject, "tile-active-window-title", "");
 
     const prevWindowBtn = createCycleButton(documentObject, -1, "Previous window", "arrow-left");
     const nextWindowBtn = createCycleButton(documentObject, 1, "Next window", "arrow-right");
@@ -316,6 +324,25 @@ export function createTopBar(options) {
         }
     };
 
+    const syncActiveWindowFocus = (focusedRecord) => {
+        const activeTitleIcon = focusedRecord ? focusedRecord.icon : "grid";
+        const activeTitleText = focusedRecord ? focusedRecord.title : "Empty workspace";
+        if (!activeTitleMounted) {
+            activeTitleMounted = true;
+            activeWindowIndicator.replaceChildren(activeWindowIconHost, activeWindowTitleSpan);
+        }
+        if (activeTitleIcon !== lastActiveTitleIcon) {
+            lastActiveTitleIcon = activeTitleIcon;
+            activeWindowIconHost.replaceChildren(
+                createShellIcon(documentObject, activeTitleIcon, "ui-icon-xs")
+            );
+        }
+        if (activeTitleText !== lastActiveTitleText) {
+            lastActiveTitleText = activeTitleText;
+            activeWindowTitleSpan.textContent = activeTitleText;
+        }
+    };
+
     const render = (renderContext) => {
         const { policy, theme, topBarItems, windowState } = renderContext;
         const activeWorkspaceId = store.getActiveWorkspaceId();
@@ -394,16 +421,7 @@ export function createTopBar(options) {
         const focusedRecord = activeWorkspace?.focusedWindowId
             ? store.getWindow(activeWorkspace.focusedWindowId)
             : null;
-        const activeTitleIcon = focusedRecord ? focusedRecord.icon : "grid";
-        const activeTitleText = focusedRecord ? focusedRecord.title : "Empty workspace";
-        const activeTitleKey = `${activeTitleIcon}\0${activeTitleText}`;
-        if (activeTitleKey !== lastActiveTitleKey) {
-            activeWindowIndicator.replaceChildren(
-                createShellIcon(documentObject, activeTitleIcon, "ui-icon-xs"),
-                createSpan(documentObject, "tile-active-window-title", activeTitleText)
-            );
-            lastActiveTitleKey = activeTitleKey;
-        }
+        syncActiveWindowFocus(focusedRecord);
 
         const isMaximized = policy.effectiveMode !== "tiled";
         const showMobileCycle = openWindows.length > 1 && isMaximized;
@@ -550,6 +568,7 @@ export function createTopBar(options) {
         renderStatusItems,
         setConnectionState,
         setMediaLinkState,
+        syncActiveWindowFocus,
         syncWindowControls,
     };
 }

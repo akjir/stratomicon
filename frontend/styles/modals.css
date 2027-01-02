@@ -322,8 +322,8 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
 
 .settings-modal-dialog {
     width: 100%;
-    max-width: 740px;
-    height: min(560px, 84vh);
+    max-width: min(920px, 92vw);
+    height: min(680px, 88vh);
     border-radius: var(--radius);
     border: 1px solid var(--border);
     background: var(--surface);
@@ -333,17 +333,23 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
 }
 
 .settings-nav {
-    width: 184px;
+    width: 200px;
     flex-shrink: 0;
     background: var(--chrome-bg);
     border-right: 1px solid var(--border);
     padding: 12px 8px;
+    overflow-y: auto;
+    min-height: 0;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    contain: layout paint;
     display: flex;
     flex-direction: column;
     gap: 4px;
 }
 
 .settings-nav-heading {
+    flex-shrink: 0;
     font-size: 11px;
     font-weight: 700;
     text-transform: uppercase;
@@ -353,6 +359,7 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
 }
 
 .settings-nav-item {
+    flex-shrink: 0;
     width: 100%;
     padding: 7px 10px;
     border: none;
@@ -382,6 +389,7 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
 }
 
 .settings-nav-plugin-section {
+    flex-shrink: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -396,6 +404,7 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
 
 .settings-core-nav-list,
 .settings-plugin-nav-list {
+    flex-shrink: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -500,21 +509,43 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     flex-shrink: 0;
 }
 
-.settings-checkbox-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
+.settings-group-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.settings-group-heading {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--text);
-    cursor: pointer;
-    flex-shrink: 0;
+}
+
+.settings-group-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-alt);
+    overflow: hidden;
+}
+
+.settings-card-row {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.settings-card-row:last-child {
+    border-bottom: none;
 }
 
 /* Embedded Server Controls inside Settings */
 .server-controls-section {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
     width: 100%;
 }
 
@@ -524,6 +555,8 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border-subtle);
 }
 
 .server-controls-heading-group {
@@ -546,19 +579,11 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     gap: 8px;
 }
 
-.server-checkbox-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--text-muted);
-    cursor: pointer;
-}
-
 .server-bind-form {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    flex-shrink: 0;
 }
 
 .server-bind-input {
@@ -682,6 +707,8 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
         border-right: none;
         border-bottom: 1px solid var(--border);
         overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-gutter: auto;
     }
 
     .settings-nav-heading {

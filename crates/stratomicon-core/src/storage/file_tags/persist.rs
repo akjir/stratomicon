@@ -5,7 +5,7 @@
 //! model) or lossless embedded XMP containers with strict companion-sidecar consistency.
 
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use stratomicon_library::{
@@ -18,8 +18,10 @@ use stratomicon_library::{
 use crate::error::CoreError;
 use crate::fs_util::{
     is_symlink_or_reparse_point, open_regular_file_nofollow, read_regular_file_bounded_bytes,
-    remove_file_if_exists, write_bytes_atomically, FileStatSignature,
+    remove_file_if_exists, verify_expected_file_revision, write_bytes_atomically,
+    write_bytes_atomically_checked, FileStatSignature,
 };
+use crate::revision::Revision;
 use crate::runtime::RelativeVaultPath;
 use crate::storage::files::FileStore;
 
@@ -119,12 +121,17 @@ fn persist_embedded_xmp(
         }
     }
 
+    files
+        .ensure_within_vault_root_and_not_excluded(image_abs, false)
+        .map_err(EmbeddedPersistError::Fatal)?;
+
     let image_bytes = read_regular_file_bounded_bytes(
         image_abs,
         MAX_EMBEDDED_IMAGE_BYTES,
         |length, max_length| CoreError::BinaryFileTooLarge { length, max_length },
     )
     .map_err(EmbeddedPersistError::Fatal)?;
+    let expected_image_revision = Revision::from_bytes(&image_bytes);
 
     let existing_embedded_xml = match extract_embedded_xmp(&image_bytes) {
         Ok(ExtractedImageXmp::RawXml(xml)) => Some(xml),
@@ -163,19 +170,33 @@ fn persist_embedded_xmp(
     // sidecars fail closed instead of leaving a shadow sidecar behind.
     let planned_sidecar = plan_existing_sidecar_sync(files, image_rel, canonical_tags)?;
 
-    write_bytes_atomically(
+    write_bytes_atomically_checked(
         image_abs,
         ".stratomicon-img-xmp-",
         ".tmp",
         &patched_bytes,
         false,
         CoreError::InvalidRelativeVaultPath,
+        |path| {
+            verify_expected_file_revision(
+                path,
+                image_rel,
+                &expected_image_revision,
+                MAX_EMBEDDED_IMAGE_BYTES,
+                |length, max_length| CoreError::BinaryFileTooLarge { length, max_length },
+            )
+        },
     )
     .map_err(EmbeddedPersistError::Fatal)?;
 
     let active_sidecar = match planned_sidecar {
         None => None,
         Some(PlannedSidecarSync::Remove { sidecar_abs }) => {
+            files
+                .ensure_within_vault_root_and_not_excluded(&sidecar_abs, false)
+                .map_err(EmbeddedPersistError::Fatal)?;
+            verify_non_symlink_regular_or_missing(&sidecar_abs)
+                .map_err(EmbeddedPersistError::Fatal)?;
             remove_file_if_exists(&sidecar_abs).map_err(EmbeddedPersistError::Fatal)?;
             None
         }
@@ -184,6 +205,11 @@ fn persist_embedded_xmp(
             sidecar_abs,
             sidecar_rel,
         }) => {
+            files
+                .ensure_within_vault_root_and_not_excluded(&sidecar_abs, false)
+                .map_err(EmbeddedPersistError::Fatal)?;
+            verify_non_symlink_regular_or_missing(&sidecar_abs)
+                .map_err(EmbeddedPersistError::Fatal)?;
             write_bytes_atomically(
                 &sidecar_abs,
                 ".stratomicon-xmp-",
@@ -249,6 +275,7 @@ fn persist_sidecar_xmp(
 
     let target_sidecar_validated = RelativeVaultPath::parse(&target_sidecar_rel)?;
     files.ensure_file_not_excluded(target_sidecar_validated.as_str())?;
+    files.ensure_within_vault_root_and_not_excluded(image_abs, false)?;
     let target_sidecar_abs = image_abs
         .parent()
         .ok_or(CoreError::InvalidRelativeVaultPath)?
@@ -257,13 +284,8 @@ fn persist_sidecar_xmp(
                 .file_name()
                 .ok_or(CoreError::InvalidRelativeVaultPath)?,
         );
-
-    // Reject symlinked sidecar targets before writing or deleting.
-    if let Ok(meta) = fs::symlink_metadata(&target_sidecar_abs) {
-        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
-            return Err(CoreError::InvalidRelativeVaultPath);
-        }
-    }
+    files.ensure_within_vault_root_and_not_excluded(&target_sidecar_abs, false)?;
+    verify_non_symlink_regular_or_missing(&target_sidecar_abs)?;
 
     let next_packet =
         update_xmp_packet_tags(existing_bytes.as_deref(), canonical_tags).map_err(|error| {
@@ -337,6 +359,9 @@ fn plan_existing_sidecar_sync(
     else {
         return Ok(None);
     };
+    files
+        .ensure_within_vault_root_and_not_excluded(&sidecar_abs, false)
+        .map_err(EmbeddedPersistError::Fatal)?;
     let existing_sidecar = read_regular_file_bounded_bytes(
         &sidecar_abs,
         MAX_XMP_PACKET_BYTES,
@@ -367,6 +392,18 @@ fn plan_existing_sidecar_sync(
             sidecar_rel,
         })),
         None => Ok(Some(PlannedSidecarSync::Remove { sidecar_abs })),
+    }
+}
+
+/// Ensures `path` either does not exist or is a regular non-symlink file before mutating it.
+fn verify_non_symlink_regular_or_missing(path: &Path) -> Result<(), CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() => {
+            Err(CoreError::InvalidRelativeVaultPath)
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::Io(error)),
     }
 }
 
@@ -501,6 +538,43 @@ mod tests {
             "tag-only sidecar must be removed after embedded persistence"
         );
 
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_sidecar_xmp_rejects_symlinked_sidecar_target() {
+        use std::os::unix::fs::symlink;
+
+        let vault_root = unique_temp_vault("symlink-sidecar-target");
+        let outside = vault_root
+            .parent()
+            .expect("temp dir parent")
+            .join(format!("outside-sidecar-{}.xmp", std::process::id()));
+        fs::write(&outside, b"outside-sentinel").expect("write outside sentinel");
+
+        let files = FileStore::open(&vault_root.to_string_lossy(), &[]).expect("open file store");
+        fs::write(vault_root.join("photo.png"), minimal_png_bytes()).expect("write png");
+        symlink(&outside, vault_root.join("photo.png.xmp")).expect("create sidecar symlink");
+
+        let err = persist_vault_image_tags(
+            &files,
+            "photo.png",
+            &["Travel/Alps".to_owned()],
+            ImageTagStorageMode::Sidecar,
+        )
+        .expect_err("symlinked sidecar target must fail closed");
+        assert!(
+            matches!(err, CoreError::InvalidRelativeVaultPath),
+            "expected InvalidRelativeVaultPath, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&outside).expect("read outside sentinel"),
+            b"outside-sentinel",
+            "outside file must stay untouched"
+        );
+
+        let _ = fs::remove_file(&outside);
         let _ = fs::remove_dir_all(&vault_root);
     }
 }

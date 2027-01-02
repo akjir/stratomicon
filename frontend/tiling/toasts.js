@@ -17,11 +17,21 @@ const MAX_VISIBLE_TOASTS = 3;
 
 /**
  * Creates the Shell-owned floating toast controller.
- * @param {{ container?: HTMLElement | null, documentObject: Document, hostElement?: HTMLElement | null }} options Toast host options.
+ * @param {{ container?: HTMLElement | null, documentObject: Document, hostElement?: HTMLElement | null, onError?: ((topic: string, error: unknown) => void) | null }} options Toast host options.
  * @returns {{ clear: () => void, dispose: () => void, getLastMessage: () => { message: string, tone: string } | null, show: (message: string, tone?: string, undoHandler?: (() => void) | null) => void }}
  */
 export function createShellToastController(options) {
-    const { documentObject } = options;
+    const { documentObject, onError = null } = options;
+    const reportError = (topic, error) => {
+        if (typeof onError !== "function") {
+            return;
+        }
+        try {
+            onError(topic, error);
+        } catch {
+            // Isolate diagnostic reporter failures from toast stability.
+        }
+    };
     let hostElement = options.hostElement ?? options.container ?? null;
     let createdHost = false;
     if (!hostElement && documentObject?.body) {
@@ -174,8 +184,8 @@ export function createShellToastController(options) {
                     removeEntry(entry);
                     try {
                         undoHandler();
-                    } catch {
-                        // Isolate toast undo callback failures.
+                    } catch (error) {
+                        reportError("toast.undo_failed", error);
                     }
                 },
                 { signal: abortController.signal }

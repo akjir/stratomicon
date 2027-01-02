@@ -95,12 +95,32 @@ export function createFileTreeDragController(options) {
     const scrollContainer = options.scrollContainer ?? null;
     const treeContainer = options.treeContainer ?? null;
     const windowShell = options.windowShell ?? null;
+    const requestAnimationFrameFn =
+        typeof globalObject?.requestAnimationFrame === "function"
+            ? globalObject.requestAnimationFrame.bind(globalObject)
+            : null;
+    const cancelAnimationFrameFn =
+        typeof globalObject?.cancelAnimationFrame === "function"
+            ? globalObject.cancelAnimationFrame.bind(globalObject)
+            : null;
 
     /** @type {FileDragSession | null} */
     let activeSession = null;
     /** @type {{ activated: boolean, detachMove: (() => void) | null, itemElement: HTMLElement | null } | null} */
     let activeShellDrag = null;
+    /** @type {number | null} */
+    let pendingMoveRafId = null;
+    /** @type {{ x: number, y: number } | null} */
+    let pendingMoveCoords = null;
     let suppressClickUntil = 0;
+
+    const cancelPendingMoveRaf = () => {
+        if (pendingMoveRafId !== null) {
+            cancelAnimationFrameFn?.(pendingMoveRafId);
+            pendingMoveRafId = null;
+        }
+        pendingMoveCoords = null;
+    };
 
     const clearActiveShellDrag = (expectedToken = null) => {
         if (activeShellDrag === null) {
@@ -152,6 +172,7 @@ export function createFileTreeDragController(options) {
     };
 
     const cancel = () => {
+        cancelPendingMoveRaf();
         detachSessionListeners();
         clearActiveShellDrag();
         if (activeSession === null) {
@@ -261,7 +282,21 @@ export function createFileTreeDragController(options) {
             );
         }
 
-        updateDropTarget(pointerX, pointerY);
+        if (requestAnimationFrameFn === null) {
+            updateDropTarget(pointerX, pointerY);
+            return;
+        }
+        pendingMoveCoords = { x: pointerX, y: pointerY };
+        if (pendingMoveRafId === null) {
+            pendingMoveRafId = requestAnimationFrameFn(() => {
+                pendingMoveRafId = null;
+                const coords = pendingMoveCoords;
+                pendingMoveCoords = null;
+                if (activeSession !== null && activeSession.active && coords !== null) {
+                    updateDropTarget(coords.x, coords.y);
+                }
+            });
+        }
     };
 
     const handlePointerUp = (event) => {
@@ -275,6 +310,7 @@ export function createFileTreeDragController(options) {
         ) {
             return;
         }
+        cancelPendingMoveRaf();
         if (activeSession.active && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
             updateDropTarget(event.clientX, event.clientY, false);
         }

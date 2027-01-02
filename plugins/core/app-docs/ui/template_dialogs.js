@@ -9,6 +9,7 @@
  * - "Save active document as template" (full content or structure-only)
  */
 
+import { createAppDocsToggle } from "./block_ui_helpers.js";
 import {
     extractTitleFromRelativePath,
     validateEntityFilenameTitle,
@@ -470,29 +471,28 @@ function mountApplyTemplateModalBody(params) {
     const moveRow = documentObject.createElement("div");
     moveRow.className = "template-dialog-move-row";
     moveRow.hidden = true;
-    const moveLabel = documentObject.createElement("label");
-    moveLabel.className = "template-dialog-checkbox";
-    const moveCheckbox = documentObject.createElement("input");
-    moveCheckbox.type = "checkbox";
-    moveCheckbox.id = "apply-template-move-checkbox";
-    moveCheckbox.checked = true;
-    const moveText = documentObject.createElement("span");
-    moveText.textContent = "Move to default folder";
-    moveLabel.append(moveCheckbox, moveText);
+    const moveToggle = createAppDocsToggle(documentObject, runtime.ui ?? null, {
+        ariaLabel: "Move to default folder",
+        checked: true,
+        className: "template-dialog-checkbox",
+        id: "apply-template-move-checkbox",
+        label: "Move to default folder",
+    });
+    const moveCheckbox = moveToggle.button;
+    const moveText = moveToggle.labelNode;
     const moveNote = documentObject.createElement("p");
     moveNote.className = "muted-note template-dialog-move-note";
     moveNote.hidden = true;
-    moveRow.append(moveLabel, moveNote);
+    moveRow.append(moveToggle.root, moveNote);
 
-    const expandLabel = documentObject.createElement("label");
-    expandLabel.className = "template-dialog-checkbox";
-    const expandCheckbox = documentObject.createElement("input");
-    expandCheckbox.type = "checkbox";
-    expandCheckbox.id = "apply-template-expand-checkbox";
-    expandCheckbox.checked = true;
-    const expandText = documentObject.createElement("span");
-    expandText.textContent = "Expand placeholders ({{title}}, {{date}}, prompts)";
-    expandLabel.append(expandCheckbox, expandText);
+    const expandToggle = createAppDocsToggle(documentObject, runtime.ui ?? null, {
+        ariaLabel: "Expand placeholders",
+        checked: true,
+        className: "template-dialog-checkbox",
+        id: "apply-template-expand-checkbox",
+        label: "Expand placeholders ({{title}}, {{date}}, prompts)",
+    });
+    const expandCheckbox = expandToggle.button;
 
     const syncMoveOption = (detail) => {
         if (detail === null || pane.activeDetail === null) {
@@ -509,24 +509,26 @@ function mountApplyTemplateModalBody(params) {
             return;
         }
         moveRow.hidden = false;
-        moveText.textContent = `Move to ${movePlan.destinationFolder}/`;
+        if (moveText !== null) {
+            moveText.textContent = `Move to ${movePlan.destinationFolder}/`;
+        }
         if (movePlan.collisionPath !== null) {
-            moveCheckbox.checked = false;
-            moveCheckbox.disabled = true;
+            moveToggle.setChecked(false);
+            moveToggle.setDisabled(true);
             moveNote.textContent = `Cannot move: ${movePlan.collisionPath} already exists. Blocks will be applied in place.`;
             moveNote.hidden = false;
             return;
         }
         if (movePlan.pathTooLong) {
-            moveCheckbox.checked = false;
-            moveCheckbox.disabled = true;
+            moveToggle.setChecked(false);
+            moveToggle.setDisabled(true);
             moveNote.textContent =
                 "Cannot move: destination path exceeds the 1024-byte limit. Blocks will be applied in place.";
             moveNote.hidden = false;
             return;
         }
-        moveCheckbox.disabled = false;
-        moveCheckbox.checked = userToggledMove ? preferredMoveChecked : true;
+        moveToggle.setDisabled(false);
+        moveToggle.setChecked(userToggledMove ? preferredMoveChecked : true);
         moveNote.hidden = true;
     };
 
@@ -604,15 +606,14 @@ function mountApplyTemplateModalBody(params) {
     modeSection.append(modeGroup, modeNote);
     form.appendChild(modeSection);
 
-    const mergeTagsLabel = documentObject.createElement("label");
-    mergeTagsLabel.className = "template-dialog-checkbox";
-    const mergeTagsCheckbox = documentObject.createElement("input");
-    mergeTagsCheckbox.type = "checkbox";
-    mergeTagsCheckbox.checked = true;
-    const mergeTagsText = documentObject.createElement("span");
-    mergeTagsText.textContent = "Merge template tags";
-    mergeTagsLabel.append(mergeTagsCheckbox, mergeTagsText);
-    form.append(moveRow, expandLabel, mergeTagsLabel, errorBanner);
+    const mergeTagsToggle = createAppDocsToggle(documentObject, runtime.ui ?? null, {
+        ariaLabel: "Merge template tags",
+        checked: true,
+        className: "template-dialog-checkbox",
+        label: "Merge template tags",
+    });
+    const mergeTagsCheckbox = mergeTagsToggle.button;
+    form.append(moveRow, expandToggle.root, mergeTagsToggle.root, errorBanner);
 
     moveCheckbox.addEventListener("change", () => {
         userToggledMove = true;
@@ -1082,15 +1083,14 @@ function mountSaveAsTemplateModalBody(params) {
     );
     defaultsGrid.append(defaultFolderWrap, titlePatternWrap);
 
-    const clearContentLabel = documentObject.createElement("label");
-    clearContentLabel.className = "template-dialog-checkbox";
-    const clearContentCheckbox = documentObject.createElement("input");
-    clearContentCheckbox.type = "checkbox";
-    clearContentCheckbox.id = "save-template-clear-content";
-    const clearContentText = documentObject.createElement("span");
-    clearContentText.textContent =
-        "Structure only (clear body text, property values, and reset checkboxes)";
-    clearContentLabel.append(clearContentCheckbox, clearContentText);
+    const clearContentToggle = createAppDocsToggle(documentObject, runtime.ui ?? null, {
+        ariaLabel: "Structure only",
+        checked: false,
+        className: "template-dialog-checkbox",
+        id: "save-template-clear-content",
+        label: "Structure only (clear body text, property values, and reset checkboxes)",
+    });
+    const clearContentCheckbox = clearContentToggle.button;
 
     const errorBanner = documentObject.createElement("p");
     errorBanner.className = "template-dialog-error";
@@ -1114,7 +1114,7 @@ function mountSaveAsTemplateModalBody(params) {
     );
     cancelButton.addEventListener("click", () => closeActiveTemplateDialog(runtime));
     actions.append(submitButton, cancelButton);
-    form.append(nameGrid, descWrap, defaultsGrid, clearContentLabel, errorBanner, actions);
+    form.append(nameGrid, descWrap, defaultsGrid, clearContentToggle.root, errorBanner, actions);
 
     form.addEventListener("submit", async (event) => {
         event.preventDefault();

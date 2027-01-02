@@ -460,6 +460,31 @@ export function createShellHostActions(context) {
         getFastSwitcher()?.open({ initialScope: "commands" });
     };
 
+    const openFastSwitcher = () => {
+        getFastSwitcher()?.open({ initialScope: "workspace" });
+    };
+
+    const closeFocusedWindow = () => {
+        const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (focusedId) {
+            void closeWindowById(focusedId);
+        }
+    };
+
+    const toggleFocusedDrawer = (side) => {
+        const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (focusedId) {
+            getTilingStage()?.getWindowShell(focusedId)?.toggleDrawer(side);
+        }
+    };
+
+    const toggleFocusedSplitAxis = () => {
+        const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (focusedId && !workspaceStore.toggleSplitAxis(focusedId)) {
+            notify("Window needs a sibling split to flip direction.", "info");
+        }
+    };
+
     const applyLayoutPresetById = async (
         presetId,
         presetName,
@@ -892,6 +917,7 @@ export function createShellHostActions(context) {
                   );
               },
               closeAllWindowsInWorkspace,
+              closeFocused: closeFocusedWindow,
               duplicateFocused: () => {
                   duplicateFocused();
               },
@@ -906,6 +932,8 @@ export function createShellHostActions(context) {
               handleRenameWorkspace,
               hasActiveVault: () => state.vaultSnapshot !== null,
               hasClipboardContent: () => Boolean(clipboardController?.getInfo()?.hasContent),
+              openCommandPalette,
+              openFastSwitcher,
               openSettings: () => getSettingsController()?.openSettings(),
               openShortcuts: openShortcutsModal,
               openVaults: () => getVaultController?.()?.openVaultManager(),
@@ -923,13 +951,16 @@ export function createShellHostActions(context) {
               savePreset: () => promptSaveLayoutPreset(),
               setSystemTheme: () => appearance.persistThemeOption("system"),
               shrinkWorkspaces: () => Boolean(workspaceStore.shrinkWorkspaces?.()),
+              splitFocused: splitFocusedWindow,
               toggleAppFullscreenMode: () => toggleFocusedPresentationMode("app-fullscreen"),
+              toggleFocusedDrawer,
               toggleHeaders: appearance.toggleHeaderVisibility,
               toggleMaximize: () => {
                   workspaceStore.toggleMaximizeMode();
               },
               toggleOsFullscreenMode: () => toggleFocusedPresentationMode("os-fullscreen"),
               togglePaneFullMode: () => toggleFocusedPresentationMode("pane-full"),
+              toggleSplitAxis: toggleFocusedSplitAxis,
               toggleTheme: appearance.toggleTheme,
               undoLayout,
           })

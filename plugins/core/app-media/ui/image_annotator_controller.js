@@ -34,7 +34,11 @@ import {
     resizeRectByHandle,
     translateLayer,
 } from "./image_annotator_model.js";
-import { exportAnnotatedPngBytes, renderAnnotationOverlay } from "./image_annotator_renderer.js";
+import {
+    exportAnnotatedPngBytes,
+    releaseAnnotatorScratchCanvas,
+    renderAnnotationOverlay,
+} from "./image_annotator_renderer.js";
 import { buildAnnotatorToolbar } from "./image_annotator_toolbar.js";
 import { buildImageExportErrorDiagnostics } from "./image_export_diagnostics.js";
 import {
@@ -42,6 +46,11 @@ import {
     extractLowercaseExtension,
     isEditableEventTarget,
 } from "./media_model.js";
+import {
+    emitMediaLog,
+    measureMediaDurationMs,
+    readMediaPerfNow,
+} from "./media_playback_diagnostics.js";
 
 /**
  * Creates a self-contained annotation session bound to an active `image_viewport.js` instance.
@@ -443,12 +452,23 @@ export function createImageAnnotatorController(options) {
 
     const exportCurrentPngBytes = async () => {
         closeActiveTextEditor();
-        return exportAnnotatedPngBytes(
+        const crop = doc.getCrop();
+        const layers = doc.getLayers();
+        const startedAtMs = readMediaPerfNow(globalObject);
+        const exportedBytes = await exportAnnotatedPngBytes(
             documentObject,
             imageElement,
-            { crop: doc.getCrop(), layers: doc.getLayers() },
+            { crop, layers },
             { globalObject }
         );
+        emitMediaLog(log, "trace", "media.annotator.export", {
+            cropped: crop !== null,
+            duration_ms: measureMediaDurationMs(startedAtMs, globalObject),
+            layerCount: layers.length,
+            outputBytes: exportedBytes !== null ? exportedBytes.byteLength : 0,
+            sourceKind: getCurrentFile().sourceKind,
+        });
+        return exportedBytes;
     };
 
     const copyAnnotatedPng = async ({ silentSuccess = false } = {}) => {
@@ -1303,6 +1323,7 @@ export function createImageAnnotatorController(options) {
             overlayCanvas.width = 0;
             overlayCanvas.height = 0;
             overlayCanvas.remove();
+            releaseAnnotatorScratchCanvas(documentObject);
             canvasWrapper.classList?.remove("is-annotating");
             toolbarHost.replaceChildren();
             toolbarHost.hidden = true;

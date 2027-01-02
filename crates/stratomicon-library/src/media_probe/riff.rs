@@ -164,8 +164,7 @@ pub(crate) fn probe_wav_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
                 .filter(|&ms| ms > 0);
             report.duration_ms = duration_ms;
         }
-        report.bitrate_kbps =
-            Some((avg_bytes_per_sec.saturating_mul(8) + 500) / 1_000).filter(|&kbps| kbps > 0);
+        report.bitrate_kbps = wav_bitrate_kbps(avg_bytes_per_sec);
     }
 }
 
@@ -227,7 +226,8 @@ fn parse_avi_hdrl_list(
                     .filter(|&fps| fps > 0);
                 if total_frames > 0 && report.duration_ms.is_none() {
                     let duration_us = u64::from(total_frames).saturating_mul(denom);
-                    report.duration_ms = Some((duration_us + 500) / 1_000).filter(|&ms| ms > 0);
+                    report.duration_ms =
+                        Some(duration_us.saturating_add(500) / 1_000).filter(|&ms| ms > 0);
                 }
             }
         } else if chunk_id == b"LIST" && body_end >= body_start + 4 {
@@ -464,9 +464,7 @@ fn parse_wav_fmt_chunk(payload: &[u8]) -> Option<(MediaProbeAudioTrack, u32, boo
         ),
     };
 
-    let bitrate_kbps = (avg_bytes_per_sec > 0)
-        .then(|| (avg_bytes_per_sec.saturating_mul(8) + 500) / 1_000)
-        .filter(|&kbps| kbps > 0);
+    let bitrate_kbps = wav_bitrate_kbps(avg_bytes_per_sec);
     let track = MediaProbeAudioTrack {
         bit_depth: (bits_per_sample > 0).then_some(bits_per_sample),
         bitrate_kbps,
@@ -477,4 +475,67 @@ fn parse_wav_fmt_chunk(payload: &[u8]) -> Option<(MediaProbeAudioTrack, u32, boo
         sample_rate_hz: (sample_rate_hz > 0).then_some(sample_rate_hz),
     };
     Some((track, avg_bytes_per_sec, browser_supported))
+}
+
+/// Converts WAV `nAvgBytesPerSec` into rounded kilobits per second without `u32` overflow.
+fn wav_bitrate_kbps(avg_bytes_per_sec: u32) -> Option<u32> {
+    if avg_bytes_per_sec == 0 {
+        return None;
+    }
+    let kbps = (u64::from(avg_bytes_per_sec) * 8 + 500) / 1_000;
+    u32::try_from(kbps).ok().filter(|&value| value > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::media_probe::probe_media_bytes;
+
+    fn build_minimal_wav(avg_bytes_per_sec: u32) -> Vec<u8> {
+        let mut fmt = Vec::with_capacity(16);
+        fmt.extend_from_slice(&0x0001_u16.to_le_bytes()); // PCM
+        fmt.extend_from_slice(&2_u16.to_le_bytes()); // stereo
+        fmt.extend_from_slice(&48_000_u32.to_le_bytes()); // sample rate
+        fmt.extend_from_slice(&avg_bytes_per_sec.to_le_bytes());
+        fmt.extend_from_slice(&4_u16.to_le_bytes()); // block align
+        fmt.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+
+        let mut wav = Vec::with_capacity(44);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&fmt);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0_u32.to_le_bytes());
+        wav
+    }
+
+    #[test]
+    fn wav_high_avg_bytes_per_sec_computes_bitrate_without_u32_overflow() {
+        let boundary_wav = build_minimal_wav(0x2000_0000);
+        let boundary_report = probe_media_bytes(
+            &boundary_wav,
+            u64::try_from(boundary_wav.len()).expect("wav len fits u64"),
+            ".wav",
+            "audio/wav",
+        );
+        let expected_boundary = Some(4_294_967);
+        assert_eq!(boundary_report.bitrate_kbps, expected_boundary);
+        assert_eq!(
+            boundary_report.audio_tracks[0].bitrate_kbps,
+            expected_boundary
+        );
+
+        let max_wav = build_minimal_wav(u32::MAX);
+        let max_report = probe_media_bytes(
+            &max_wav,
+            u64::try_from(max_wav.len()).expect("wav len fits u64"),
+            ".wav",
+            "audio/wav",
+        );
+        let expected_max = Some(34_359_738);
+        assert_eq!(max_report.bitrate_kbps, expected_max);
+        assert_eq!(max_report.audio_tracks[0].bitrate_kbps, expected_max);
+    }
 }

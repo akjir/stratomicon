@@ -273,7 +273,8 @@ impl LogService {
             }
         }
 
-        let store_updated = store.summary_counts().revision != revision_before;
+        let store_updated =
+            store.summary_counts().revision != revision_before || store.has_unnotified_entries();
         if recorded_count > 0 || store_updated {
             store.flush_active_file();
             let mut sink =
@@ -312,6 +313,11 @@ impl LogService {
         };
         let store = self.store_mut();
         if !store.should_record_plugin(effective_level) {
+            if store.has_unnotified_entries() {
+                let mut sink =
+                    EventLogSink::new(context.events, store, context.vault_epoch, context.source);
+                sink.emit_log_update_if_recorded(false);
+            }
             return Ok(false);
         }
         let revision_before = store.summary_counts().revision;
@@ -510,4 +516,91 @@ fn require_core_log_permission(
         return Err(CoreError::Plugin(PluginError::OriginMismatch));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::events::EventReplay;
+
+    use super::*;
+
+    #[test]
+    fn deferred_and_readonly_entries_emit_logs_updated_when_drained() {
+        let mut service = LogService::with_runtime_mode(RuntimeMode::LocalVault);
+        let mut events = EventBus::new();
+        {
+            let mut doc_entries = BTreeMap::new();
+            doc_entries.insert(
+                "enabled".to_owned(),
+                crate::settings::SettingsValue::Bool(true),
+            );
+            doc_entries.insert(
+                "level".to_owned(),
+                crate::settings::SettingsValue::String("info".to_owned()),
+            );
+            let mut doc = SettingsDocument::empty();
+            doc.overlay_scope(
+                crate::settings::SettingsScope::global("logging").expect("logging scope"),
+                &doc_entries,
+            );
+            let mut context = LogEventContext {
+                events: &mut events,
+                source: MutationSource::Core,
+                vault_epoch: 1,
+            };
+            assert!(service.sync_from_settings(&doc, &mut context));
+        }
+
+        let seq_before = events.current_seq();
+
+        // Enqueue a deferred entry and a read-only entry without touching EventBus.
+        assert!(service.deferred_queue().record_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Index,
+            "deferred.notice",
+            None,
+            |_| {},
+        ));
+        assert!(service.record_readonly_lazy(
+            LogLevel::Info,
+            LogSubsystem::Core,
+            "readonly.notice",
+            None,
+            |_| {},
+        ));
+
+        // Even a filtered-out Debug log_event_lazy drains and notifies LogsUpdated.
+        {
+            let mut context = LogEventContext {
+                events: &mut events,
+                source: MutationSource::Core,
+                vault_epoch: 1,
+            };
+            assert!(!service.log_event_lazy(
+                &mut context,
+                LogLevel::Debug,
+                LogSubsystem::Core,
+                "filtered.debug",
+                None,
+                |_| {},
+            ));
+        }
+
+        let replayed = match events.events_since(seq_before) {
+            EventReplay::Events(list) => list,
+            EventReplay::ResyncRequired { .. } => Vec::new(),
+        };
+        assert_eq!(
+            replayed.len(),
+            1,
+            "draining deferred/read-only entries must emit one coalesced LogsUpdated event"
+        );
+        assert!(matches!(
+            replayed[0].event,
+            CoreEvent::LogsUpdated {
+                warning_count,
+                ..
+            } if warning_count >= 1
+        ));
+    }
 }

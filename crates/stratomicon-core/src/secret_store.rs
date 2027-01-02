@@ -9,6 +9,7 @@
 
 use std::error::Error;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
+use std::hint::black_box;
 
 use stratomicon_library::{constant_time_eq_bytes, sanitize_single_line_label};
 
@@ -267,7 +268,7 @@ impl SecretString {
             || bytes.len() > max_bytes
             || bytes.iter().any(|&byte| matches!(byte, 0 | b'\r' | b'\n'))
         {
-            bytes.fill(0);
+            wipe_bytes(&mut bytes);
             return None;
         }
         Some(Self { bytes })
@@ -282,7 +283,7 @@ impl Debug for SecretString {
 
 impl Drop for SecretString {
     fn drop(&mut self) {
-        self.bytes.fill(0);
+        wipe_bytes(&mut self.bytes);
     }
 }
 
@@ -291,5 +292,27 @@ impl Eq for SecretString {}
 impl PartialEq for SecretString {
     fn eq(&self, other: &Self) -> bool {
         constant_time_eq_bytes(&self.bytes, &other.bytes)
+    }
+}
+
+/// Zeroes `bytes` in place and passes the buffer through [`std::hint::black_box`] so optimizing
+/// compilers cannot eliminate the wipe as a dead store before deallocation.
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    let _ = black_box(bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wipe_bytes_zeroes_buffer_completely() {
+        let mut buffer = b"sensitive-token-bytes".to_vec();
+        wipe_bytes(&mut buffer);
+        assert!(
+            buffer.iter().all(|&byte| byte == 0),
+            "wipe_bytes must zero every byte in the buffer"
+        );
     }
 }

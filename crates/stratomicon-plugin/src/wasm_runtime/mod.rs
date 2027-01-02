@@ -27,7 +27,7 @@ pub use self::abi::{
 };
 pub use self::png_encode::encode_rgba_to_png;
 #[cfg(feature = "wasm-runtime")]
-pub use self::wasmi_engine::WasmiEngine;
+pub use self::wasmi_engine::{WasmExecutionMetrics, WasmiEngine};
 
 /// Returns the default [`WasmEngine`] for the active feature configuration.
 #[must_use]

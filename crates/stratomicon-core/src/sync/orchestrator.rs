@@ -8,15 +8,93 @@
 //! depends on `SyncEngine`, preserving `stratomicon-core`'s strictly acyclic module DAG.
 
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::sync::Arc;
 
 use crate::api::webdav_sync::SyncCompletedNotice;
 use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::logging::LogLevel;
+use crate::secret_store::{CredentialStorageStatus, SecretString};
+use crate::sync::credentials::{SyncCredentialProvider, WebDavAuth};
 use crate::sync::engine::{SyncCycleSummary, SyncEngine};
 use crate::sync::error::SyncError;
 use crate::sync::remote::SyncRemote;
+use crate::sync::webdav_config::WebDavConfig;
 use crate::sync::webdav_remote::WebDavRemote;
+
+/// Prepared off-lock sync run start handle carrying validated `WebDAV` config and credential
+/// provider access so OS keyring resolution executes outside `Mutex<CoreApi>`.
+pub struct PreparedSyncRunStart {
+    config: WebDavConfig,
+    config_generation: u64,
+    sync_credentials: Arc<dyn SyncCredentialProvider>,
+    trigger: String,
+    vault_epoch: u64,
+    vault_key: String,
+}
+
+impl PreparedSyncRunStart {
+    /// Resolves `WebDAV` credentials from the OS keyring off-lock and constructs a validated
+    /// [`WebDavRemote`] ready for [`CoreApi::finish_sync_run_prepare`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when credential resolution or [`WebDavRemote`] construction fails.
+    pub fn execute_off_lock(self) -> Result<ResolvedSyncRunStart, CoreError> {
+        let auth = self
+            .sync_credentials
+            .resolve(&self.vault_key, self.config.username.as_deref())
+            .map_err(SyncError::into_core_error)?
+            .unwrap_or(WebDavAuth::None);
+        let storage = self.sync_credentials.storage_status(&self.vault_key);
+        let redaction_tokens = auth.redaction_secret_tokens();
+        let remote = WebDavRemote::new(self.config, auth)
+            .map_err(|error| SyncError::Remote(error).into_core_error())?;
+        Ok(ResolvedSyncRunStart {
+            config_generation: self.config_generation,
+            redaction_tokens,
+            remote,
+            storage,
+            trigger: self.trigger,
+            vault_epoch: self.vault_epoch,
+        })
+    }
+}
+
+impl Debug for PreparedSyncRunStart {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("PreparedSyncRunStart")
+            .field("config_generation", &self.config_generation)
+            .field("trigger", &self.trigger)
+            .field("vault_epoch", &self.vault_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Off-lock resolved sync run bundle ready to register redaction tokens and begin the active run
+/// on [`CoreApi`] after re-verifying `vault_epoch` and `config_generation`.
+pub struct ResolvedSyncRunStart {
+    config_generation: u64,
+    redaction_tokens: Vec<SecretString>,
+    remote: WebDavRemote,
+    storage: CredentialStorageStatus,
+    trigger: String,
+    vault_epoch: u64,
+}
+
+impl Debug for ResolvedSyncRunStart {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("ResolvedSyncRunStart")
+            .field("config_generation", &self.config_generation)
+            .field("redaction_token_count", &self.redaction_tokens.len())
+            .field("remote", &self.remote)
+            .field("trigger", &self.trigger)
+            .field("vault_epoch", &self.vault_epoch)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Prepared off-lock synchronization handle constructed under a short [`CoreApi`] lock so
 /// transport bridges (`CoreBridge`) can execute all remote `WebDAV` I/O and local file scans off
@@ -62,12 +140,56 @@ impl CoreApi {
     /// Returns [`CoreError::VaultNotOpen`], [`CoreError::SyncNotConfigured`],
     /// [`CoreError::SyncInProgress`], or [`CoreError::SyncConfigInvalid`].
     pub fn prepare_sync_run(&mut self, trigger: &str) -> Result<PreparedSyncRun, CoreError> {
-        let remote = self.build_configured_webdav_remote()?;
-        let run_id = self.begin_sync_run(trigger)?;
+        let prepared = self.prepare_sync_run_off_lock(trigger)?;
+        let resolved = prepared.execute_off_lock()?;
+        self.finish_sync_run_prepare(resolved)
+    }
+
+    /// Captures validated `WebDAV` sync configuration and credential provider access under a short
+    /// read lock so OS keyring resolution can execute off `Mutex<CoreApi>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`], [`CoreError::SyncNotConfigured`], or
+    /// [`CoreError::SyncInProgress`].
+    pub fn prepare_sync_run_off_lock(
+        &self,
+        trigger: &str,
+    ) -> Result<PreparedSyncRunStart, CoreError> {
+        let inputs = self.capture_sync_run_webdav_inputs()?;
+        Ok(PreparedSyncRunStart {
+            config: inputs.config,
+            config_generation: inputs.config_generation,
+            sync_credentials: inputs.sync_credentials,
+            trigger: trigger.to_owned(),
+            vault_epoch: inputs.vault_epoch,
+            vault_key: inputs.vault_key,
+        })
+    }
+
+    /// Finalizes an off-lock sync run start after re-verifying `vault_epoch` and config
+    /// generation, registering secret redaction tokens, marking `sync_in_progress`, and emitting
+    /// `SyncStarted`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`], [`CoreError::SyncConfigInvalid`],
+    /// [`CoreError::SyncInProgress`], or [`CoreError::VaultNotOpen`].
+    pub fn finish_sync_run_prepare(
+        &mut self,
+        resolved: ResolvedSyncRunStart,
+    ) -> Result<PreparedSyncRun, CoreError> {
+        self.finish_sync_run_webdav_prepare(
+            resolved.vault_epoch,
+            resolved.config_generation,
+            &resolved.storage,
+            &resolved.redaction_tokens,
+        )?;
+        let run_id = self.begin_sync_run(&resolved.trigger)?;
         Ok(PreparedSyncRun {
-            remote,
+            remote: resolved.remote,
             run_id,
-            vault_epoch: self.vault_epoch(),
+            vault_epoch: resolved.vault_epoch,
         })
     }
 
@@ -194,7 +316,7 @@ impl CoreApi {
         engine: &SyncEngine,
         remote: &dyn SyncRemote,
         trigger: &str,
-        extra_secrets: &[String],
+        extra_secrets: &[SecretString],
         webdav_remote: Option<&WebDavRemote>,
     ) -> Result<SyncCycleSummary, CoreError> {
         let _ = self.begin_sync_run(trigger)?;

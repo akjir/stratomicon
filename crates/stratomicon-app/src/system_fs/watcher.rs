@@ -5,15 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use stratomicon_core::{CoreApi, PluginPermission};
+use stratomicon_core::{CoreApi, LogLevel, LogSubsystem, PluginPermission};
 use stratomicon_library::is_forbidden_control_or_bidi;
 
 use crate::error::IpcError;
@@ -39,6 +39,7 @@ const WATCH_EVENT_QUEUE_CAPACITY: usize = 1_024;
 /// `inotify` file descriptors. Lock ordering is strictly `core -> watcher_driver -> watches`,
 /// and dropping [`RecommendedWatcher`] always happens outside all locks.
 pub(super) struct WatchRegistry {
+    dropped_events: Arc<AtomicUsize>,
     revocation_signal: Arc<RevocationSignal>,
     watch_counter: AtomicU64,
     watch_event_sender: Mutex<Option<SyncSender<WatchWorkerMessage>>>,
@@ -51,6 +52,7 @@ impl WatchRegistry {
     #[must_use]
     pub(super) fn new() -> Self {
         Self {
+            dropped_events: Arc::new(AtomicUsize::new(0)),
             revocation_signal: Arc::new(RevocationSignal::new()),
             watch_counter: AtomicU64::new(1),
             watch_event_sender: Mutex::new(None),
@@ -230,10 +232,16 @@ impl WatchRegistry {
             if driver_guard.is_none() {
                 let weak_table = Arc::downgrade(&self.watches);
                 let callback_sender = event_sender.clone();
+                let callback_dropped = Arc::clone(&self.dropped_events);
                 let shared_driver =
                     notify::recommended_watcher(move |event_result: notify::Result<Event>| {
                         if let Ok(event) = event_result {
-                            enqueue_shared_notify_event(&callback_sender, &weak_table, &event);
+                            enqueue_shared_notify_event(
+                                &callback_sender,
+                                &weak_table,
+                                &callback_dropped,
+                                &event,
+                            );
                         }
                     })
                     .map_err(|_| IpcError::SystemFsOperationFailed)?;
@@ -309,11 +317,19 @@ impl WatchRegistry {
             return Ok(existing.clone());
         }
         let (sender, receiver) = mpsc::sync_channel(WATCH_EVENT_QUEUE_CAPACITY);
+        let dropped_events = Arc::clone(&self.dropped_events);
         let revocation_signal = Arc::clone(&self.revocation_signal);
         let weak_watches = Arc::downgrade(&self.watches);
         thread::Builder::new()
             .name("stratomicon-watch-coalescer".to_owned())
-            .spawn(move || run_watch_event_coalescer(&receiver, &revocation_signal, &weak_watches))
+            .spawn(move || {
+                run_watch_event_coalescer(
+                    &receiver,
+                    &revocation_signal,
+                    &weak_watches,
+                    &dropped_events,
+                );
+            })
             .map_err(|_| IpcError::SystemFsOperationFailed)?;
         *guard = Some(sender.clone());
         Ok(sender)
@@ -575,13 +591,15 @@ fn drain_pending_revocation(revocation_signal: &RevocationSignal) {
     }
 }
 
-/// Acquires `core` once, reconciles any pending plugin revocation against `core`, filters `events`
-/// against currently active watchers while holding `core`, and emits surviving events.
+/// Acquires `core` once, reconciles any pending plugin revocation against `core`, logs any
+/// bounded queue-full drops at `Warn`, filters `events` against currently active watchers while
+/// holding `core`, and emits surviving events.
 fn emit_watch_event_batch(
     core: &Arc<Mutex<CoreApi>>,
     events: Vec<WatchEmitRecord>,
     watches: &Mutex<WatchTable>,
     revocation_signal: &RevocationSignal,
+    dropped_events: &AtomicUsize,
 ) {
     let mut detached_driver = None;
     let mut deferred_revocation = None;
@@ -589,6 +607,18 @@ fn emit_watch_event_batch(
         let Ok(mut core_guard) = core.lock() else {
             return;
         };
+        let dropped_count = dropped_events.swap(0, Ordering::AcqRel);
+        if dropped_count > 0 {
+            let mut fields = BTreeMap::new();
+            fields.insert("dropped_events".to_owned(), dropped_count.to_string());
+            let _ = core_guard.log_event(
+                LogLevel::Warn,
+                LogSubsystem::Transport,
+                "system_fs.watcher.queue_full",
+                &fields,
+                None,
+            );
+        }
         if let Some(target) = revocation_signal.take_pending() {
             if Arc::ptr_eq(&target.core, core) {
                 if let Some(target_registry) = target.registry.upgrade() {
@@ -630,10 +660,11 @@ fn emit_watch_event_batch(
 }
 
 /// Translates one raw OS `notify` event from the shared watcher into per-watch queued messages
-/// without locking `CoreApi` or `watcher_driver`.
+/// without locking `CoreApi` or `watcher_driver`, counting queue-full drops for `Warn` diagnostics.
 fn enqueue_shared_notify_event(
     sender: &SyncSender<WatchWorkerMessage>,
     weak_watches: &Weak<Mutex<WatchTable>>,
+    dropped_events: &AtomicUsize,
     event: &Event,
 ) {
     let Some(change_kind) = map_notify_event_kind(event.kind) else {
@@ -649,12 +680,17 @@ fn enqueue_shared_notify_event(
         table.matching_targets_for_event(event)
     };
     for (watch_id, core, path) in targets {
-        let _ = sender.try_send(WatchWorkerMessage::Event(PendingWatchEvent {
-            change_kind,
-            core,
-            path,
-            watch_id,
-        }));
+        if matches!(
+            sender.try_send(WatchWorkerMessage::Event(PendingWatchEvent {
+                change_kind,
+                core,
+                path,
+                watch_id,
+            })),
+            Err(TrySendError::Full(_))
+        ) {
+            dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -664,6 +700,7 @@ fn flush_coalesced_watch_events(
     batch: &mut WatchEventBatch,
     revocation_signal: &RevocationSignal,
     weak_watches: &Weak<Mutex<WatchTable>>,
+    dropped_events: &AtomicUsize,
 ) {
     let drained = std::mem::take(batch);
     if drained.is_empty() {
@@ -692,7 +729,13 @@ fn flush_coalesced_watch_events(
         }
     }
     for group in grouped {
-        emit_watch_event_batch(&group.core, group.events, &watches, revocation_signal);
+        emit_watch_event_batch(
+            &group.core,
+            group.events,
+            &watches,
+            revocation_signal,
+            dropped_events,
+        );
     }
 }
 
@@ -762,6 +805,7 @@ fn run_watch_event_coalescer(
     receiver: &Receiver<WatchWorkerMessage>,
     revocation_signal: &RevocationSignal,
     weak_watches: &Weak<Mutex<WatchTable>>,
+    dropped_events: &AtomicUsize,
 ) {
     let mut batch: WatchEventBatch = BTreeMap::new();
     while let Ok(message) = receiver.recv() {
@@ -771,7 +815,12 @@ fn run_watch_event_coalescer(
                 insert_pending_watch_event(&mut batch, first_event);
                 collect_coalesced_watch_events(receiver, revocation_signal, &mut batch);
                 drain_pending_revocation(revocation_signal);
-                flush_coalesced_watch_events(&mut batch, revocation_signal, weak_watches);
+                flush_coalesced_watch_events(
+                    &mut batch,
+                    revocation_signal,
+                    weak_watches,
+                    dropped_events,
+                );
             }
             WatchWorkerMessage::WakeReconcile => {
                 drain_pending_revocation(revocation_signal);
@@ -925,7 +974,12 @@ mod tests {
         );
 
         let weak_watches = Arc::downgrade(&registry.watches);
-        flush_coalesced_watch_events(&mut batch, &registry.revocation_signal, &weak_watches);
+        flush_coalesced_watch_events(
+            &mut batch,
+            &registry.revocation_signal,
+            &weak_watches,
+            &registry.dropped_events,
+        );
 
         let emitted = captured.lock().expect("lock captured").clone();
         assert_eq!(
@@ -988,7 +1042,12 @@ mod tests {
             *slot = None;
         }
         let weak_watches = Arc::downgrade(&registry.watches);
-        run_watch_event_coalescer(&receiver, &registry.revocation_signal, &weak_watches);
+        run_watch_event_coalescer(
+            &receiver,
+            &registry.revocation_signal,
+            &weak_watches,
+            &registry.dropped_events,
+        );
 
         assert!(
             !registry.has_active_watch(&watch_id),
@@ -1051,9 +1110,15 @@ mod tests {
 
         let weak_watches = Arc::downgrade(&registry.watches);
         let revocation_signal = Arc::clone(&registry.revocation_signal);
+        let dropped_events = Arc::clone(&registry.dropped_events);
         let core_guard = core.lock().expect("hold core lock");
         let flush_thread = thread::spawn(move || {
-            flush_coalesced_watch_events(&mut batch, &revocation_signal, &weak_watches);
+            flush_coalesced_watch_events(
+                &mut batch,
+                &revocation_signal,
+                &weak_watches,
+                &dropped_events,
+            );
         });
 
         thread::sleep(Duration::from_millis(30));
@@ -1128,9 +1193,15 @@ mod tests {
 
         let weak_watches = Arc::downgrade(&registry.watches);
         let revocation_signal = Arc::clone(&registry.revocation_signal);
+        let dropped_events = Arc::clone(&registry.dropped_events);
         let core_guard = core.lock().expect("hold core lock");
         let flush_thread = thread::spawn(move || {
-            flush_coalesced_watch_events(&mut batch, &revocation_signal, &weak_watches);
+            flush_coalesced_watch_events(
+                &mut batch,
+                &revocation_signal,
+                &weak_watches,
+                &dropped_events,
+            );
         });
 
         thread::sleep(Duration::from_millis(30));
@@ -1258,10 +1329,11 @@ mod tests {
 
         let (sender, receiver) = mpsc::sync_channel::<WatchWorkerMessage>(16);
         let weak_watches = Arc::downgrade(&registry.watches);
+        let dropped = AtomicUsize::new(0);
 
         let file_in_a = dir_a.join("child.txt");
         let event_a = Event::new(EventKind::Create(CreateKind::File)).add_path(file_in_a.clone());
-        enqueue_shared_notify_event(&sender, &weak_watches, &event_a);
+        enqueue_shared_notify_event(&sender, &weak_watches, &dropped, &event_a);
 
         let mut received_ids = BTreeSet::new();
         while let Ok(WatchWorkerMessage::Event(pending)) = receiver.try_recv() {
@@ -1277,7 +1349,7 @@ mod tests {
 
         let file_in_b = dir_b.join("note.txt");
         let event_b = Event::new(EventKind::Remove(RemoveKind::File)).add_path(file_in_b.clone());
-        enqueue_shared_notify_event(&sender, &weak_watches, &event_b);
+        enqueue_shared_notify_event(&sender, &weak_watches, &dropped, &event_b);
 
         let mut received_b = Vec::new();
         while let Ok(WatchWorkerMessage::Event(pending)) = receiver.try_recv() {
@@ -1286,6 +1358,91 @@ mod tests {
         assert_eq!(
             received_b,
             vec![(watch_b, "deleted", file_in_b.to_string_lossy().into_owned())]
+        );
+
+        registry.unwatch_all();
+        drop(registry);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enqueue_shared_notify_event_counts_queue_full_drops_and_logs_warn_on_flush() {
+        use stratomicon_core::{
+            SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+        };
+
+        let root = unique_temp_dir("queue-full-warn");
+        let watched_dir = root.join("watched");
+        fs::create_dir_all(&watched_dir).expect("create watched dir");
+
+        let registry = Arc::new(WatchRegistry::new());
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        {
+            let mut guard = core.lock().expect("lock core");
+            let scope = SettingsScope::global("logging").expect("logging scope");
+            let _ = guard
+                .settings_set(
+                    &scope,
+                    "enabled",
+                    SettingsValue::Bool(true),
+                    SettingsWriteOptions::new(SettingsBucket::Device),
+                )
+                .expect("enable logging");
+            let _ = guard
+                .settings_set(
+                    &scope,
+                    "level",
+                    SettingsValue::String("warn".into()),
+                    SettingsWriteOptions::new(SettingsBucket::Device),
+                )
+                .expect("set warn level");
+        }
+
+        let watch_id = registry
+            .watch_directory(
+                "plugin-one",
+                watched_dir.to_str().expect("utf8 watched"),
+                Arc::clone(&core),
+            )
+            .expect("register watch");
+
+        // Saturate a capacity-1 channel so subsequent events are dropped and counted.
+        let (sender, _receiver) = mpsc::sync_channel::<WatchWorkerMessage>(1);
+        let weak_watches = Arc::downgrade(&registry.watches);
+        let dropped = AtomicUsize::new(0);
+        let file_path = watched_dir.join("burst.txt");
+        let fs_event = Event::new(EventKind::Create(CreateKind::File)).add_path(file_path.clone());
+        enqueue_shared_notify_event(&sender, &weak_watches, &dropped, &fs_event);
+        enqueue_shared_notify_event(&sender, &weak_watches, &dropped, &fs_event);
+        enqueue_shared_notify_event(&sender, &weak_watches, &dropped, &fs_event);
+        assert_eq!(dropped.load(Ordering::Acquire), 2);
+
+        let mut batch = BTreeMap::new();
+        batch.insert(
+            (
+                watch_id,
+                "created",
+                file_path.to_string_lossy().into_owned(),
+            ),
+            Arc::clone(&core),
+        );
+        flush_coalesced_watch_events(
+            &mut batch,
+            &registry.revocation_signal,
+            &weak_watches,
+            &dropped,
+        );
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+
+        let snapshot = core.lock().expect("lock core").get_log_snapshot();
+        assert!(
+            snapshot.lines.iter().any(|line| {
+                line.event.as_deref() == Some("system_fs.watcher.queue_full")
+                    && line.level == Some(LogLevel::Warn)
+                    && line.fields.get("dropped_events").map(String::as_str) == Some("2")
+            }),
+            "expected system_fs.watcher.queue_full warn log: {:?}",
+            snapshot.lines
         );
 
         registry.unwatch_all();

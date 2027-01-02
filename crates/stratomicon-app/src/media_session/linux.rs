@@ -23,6 +23,8 @@ use dbus::channel::{MatchingReceiver, Sender as DbusSender};
 use dbus::message::{MatchRule, Message};
 use dbus::strings::{Interface, Member};
 use dbus::{MethodErr, Path as DbusPath};
+use stratomicon_core::{LogLevel, LogSubsystem};
+use stratomicon_protocol::CoreBridge;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::dto::OsMediaSessionCommandDto;
@@ -202,7 +204,12 @@ impl LinuxMprisService {
     }
 
     /// Updates active MPRIS2 metadata/playback state, lazily spawning the worker thread on first call.
-    pub(crate) fn update(&self, app_handle: AppHandle, state: SanitizedMediaSessionState) {
+    pub(crate) fn update(
+        &self,
+        app_handle: AppHandle,
+        bridge: &CoreBridge,
+        state: SanitizedMediaSessionState,
+    ) {
         if self.session_bus_unavailable.load(Ordering::Relaxed) {
             return;
         }
@@ -231,14 +238,27 @@ impl LinuxMprisService {
             return;
         }
         let bus_unavailable = Arc::clone(&self.session_bus_unavailable);
+        let worker_bridge = bridge.clone();
         let spawn_result = thread::Builder::new()
             .name("stratomicon-mpris".to_owned())
-            .spawn(move || run_mpris_worker(&app_handle, &receiver, &bus_unavailable));
-        if let Ok(join_handle) = spawn_result {
-            *guard = Some(MprisWorkerHandle {
-                join_handle: Some(join_handle),
-                sender,
+            .spawn(move || {
+                run_mpris_worker(&app_handle, &worker_bridge, &receiver, &bus_unavailable);
             });
+        match spawn_result {
+            Ok(join_handle) => {
+                *guard = Some(MprisWorkerHandle {
+                    join_handle: Some(join_handle),
+                    sender,
+                });
+            }
+            Err(error) => {
+                log_mpris_diagnostic(
+                    bridge,
+                    LogLevel::Warn,
+                    "media_session.worker_spawn_failed",
+                    &format!("{:?}", error.kind()),
+                );
+            }
         }
     }
 }
@@ -246,25 +266,42 @@ impl LinuxMprisService {
 /// Runs the dedicated session D-Bus loop serving MPRIS2 requests until [`MprisControlMessage::Shutdown`].
 fn run_mpris_worker(
     app_handle: &AppHandle,
+    bridge: &CoreBridge,
     receiver: &Receiver<MprisControlMessage>,
     session_bus_unavailable: &AtomicBool,
 ) {
-    let Ok(connection) = Connection::new_session() else {
-        // Degrade gracefully without respawning threads when no session D-Bus exists (for example headless CI).
-        session_bus_unavailable.store(true, Ordering::Relaxed);
-        return;
+    let connection = match Connection::new_session() {
+        Ok(conn) => conn,
+        Err(error) => {
+            // Degrade gracefully without respawning threads when no session D-Bus exists (for example headless CI).
+            session_bus_unavailable.store(true, Ordering::Relaxed);
+            log_mpris_diagnostic(
+                bridge,
+                LogLevel::Debug,
+                "media_session.dbus_unavailable",
+                error.name().unwrap_or("dbus_connect_failed"),
+            );
+            return;
+        }
     };
 
     let shared_state = Arc::new(Mutex::new(MprisThreadState::new()));
     let handler_state = Arc::clone(&shared_state);
     let handler_app = app_handle.clone();
+    let handler_bridge = bridge.clone();
 
     let mut rule = MatchRule::new_method_call();
     rule.path = Some(DbusPath::from(MPRIS_OBJECT_PATH));
     let _token = connection.start_receive(
         rule,
         Box::new(move |message, conn| {
-            handle_mpris_method_call(&message, conn, &handler_app, &handler_state);
+            handle_mpris_method_call(
+                &message,
+                conn,
+                &handler_app,
+                &handler_bridge,
+                &handler_state,
+            );
             true
         }),
     );
@@ -274,13 +311,13 @@ fn run_mpris_worker(
         loop {
             match receiver.try_recv() {
                 Ok(MprisControlMessage::Update(next_state)) => {
-                    apply_mpris_update(&connection, &shared_state, next_state);
+                    apply_mpris_update(&connection, bridge, &shared_state, next_state);
                 }
                 Ok(MprisControlMessage::Clear) => {
-                    apply_mpris_clear(&connection, &shared_state);
+                    apply_mpris_clear(&connection, bridge, &shared_state);
                 }
                 Ok(MprisControlMessage::Shutdown) | Err(TryRecvError::Disconnected) => {
-                    apply_mpris_clear(&connection, &shared_state);
+                    apply_mpris_clear(&connection, bridge, &shared_state);
                     should_exit = true;
                     break;
                 }
@@ -290,7 +327,13 @@ fn run_mpris_worker(
         if should_exit {
             break;
         }
-        if connection.process(MPRIS_POLL_INTERVAL).is_err() {
+        if let Err(error) = connection.process(MPRIS_POLL_INTERVAL) {
+            log_mpris_diagnostic(
+                bridge,
+                LogLevel::Warn,
+                "media_session.dbus_process_failed",
+                error.name().unwrap_or("dbus_process_failed"),
+            );
             break;
         }
     }
@@ -299,6 +342,7 @@ fn run_mpris_worker(
 /// Acquires the MPRIS2 bus name on first playback and broadcasts changed player properties.
 fn apply_mpris_update(
     connection: &Connection,
+    bridge: &CoreBridge,
     shared_state: &Arc<Mutex<MprisThreadState>>,
     next_state: SanitizedMediaSessionState,
 ) {
@@ -306,7 +350,7 @@ fn apply_mpris_update(
         return;
     };
     if state.active_bus_name.is_none() {
-        state.active_bus_name = claim_mpris_bus_name(connection);
+        state.active_bus_name = claim_mpris_bus_name(connection, bridge);
         if state.active_bus_name.is_none() {
             return;
         }
@@ -323,26 +367,37 @@ fn apply_mpris_update(
     state.active_session = Some(next_state);
     let props = build_player_properties(&state);
     drop(state);
-    emit_player_properties_changed(connection, props);
+    emit_player_properties_changed(connection, bridge, props);
 }
 
 /// Emits `"Stopped"` and releases the MPRIS2 bus name so idle Stratomicon leaves no dead widget.
-fn apply_mpris_clear(connection: &Connection, shared_state: &Arc<Mutex<MprisThreadState>>) {
+fn apply_mpris_clear(
+    connection: &Connection,
+    bridge: &CoreBridge,
+    shared_state: &Arc<Mutex<MprisThreadState>>,
+) {
     let Ok(mut state) = shared_state.lock() else {
         return;
     };
     let had_session = state.active_session.take().is_some();
     if had_session {
         let props = build_player_properties(&state);
-        emit_player_properties_changed(connection, props);
+        emit_player_properties_changed(connection, bridge, props);
     }
     if let Some(bus_name) = state.active_bus_name.take() {
-        let _ = connection.release_name(bus_name);
+        if let Err(error) = connection.release_name(bus_name) {
+            log_mpris_diagnostic(
+                bridge,
+                LogLevel::Debug,
+                "media_session.dbus_release_failed",
+                error.name().unwrap_or("dbus_release_failed"),
+            );
+        }
     }
 }
 
 /// Claims `org.mpris.MediaPlayer2.stratomicon` or an instance-scoped fallback bus name.
-fn claim_mpris_bus_name(connection: &Connection) -> Option<String> {
+fn claim_mpris_bus_name(connection: &Connection, bridge: &CoreBridge) -> Option<String> {
     let primary_bus_name = format!("{MPRIS_ROOT_INTERFACE}.{MPRIS_DESKTOP_ENTRY}");
     if matches!(
         connection.request_name(&primary_bus_name, false, true, false),
@@ -351,13 +406,27 @@ fn claim_mpris_bus_name(connection: &Connection) -> Option<String> {
         return Some(primary_bus_name);
     }
     let instance_name = format!("{primary_bus_name}.instance{}", process::id());
-    if matches!(
-        connection.request_name(&instance_name, false, true, false),
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner)
-    ) {
-        return Some(instance_name);
+    match connection.request_name(&instance_name, false, true, false) {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(instance_name),
+        Ok(reply) => {
+            log_mpris_diagnostic(
+                bridge,
+                LogLevel::Debug,
+                "media_session.dbus_claim_failed",
+                &format!("{reply:?}"),
+            );
+            None
+        }
+        Err(error) => {
+            log_mpris_diagnostic(
+                bridge,
+                LogLevel::Debug,
+                "media_session.dbus_claim_failed",
+                error.name().unwrap_or("dbus_request_name_failed"),
+            );
+            None
+        }
     }
-    None
 }
 
 /// Dispatches one incoming D-Bus method call addressed to `/org/mpris/MediaPlayer2`.
@@ -365,6 +434,7 @@ fn handle_mpris_method_call(
     message: &Message,
     connection: &Connection,
     app_handle: &AppHandle,
+    bridge: &CoreBridge,
     shared_state: &Arc<Mutex<MprisThreadState>>,
 ) {
     let interface_name = message.interface();
@@ -383,38 +453,39 @@ fn handle_mpris_method_call(
         }
         (MPRIS_ROOT_INTERFACE, "Raise") => {
             raise_main_window(app_handle);
-            emit_media_command(app_handle, "raise", None);
+            emit_media_command(app_handle, bridge, "raise", None);
             message.method_return()
         }
         (MPRIS_ROOT_INTERFACE, "Quit") => message.method_return(),
         (MPRIS_PLAYER_INTERFACE, "Play") => {
-            emit_media_command(app_handle, "play", None);
+            emit_media_command(app_handle, bridge, "play", None);
             message.method_return()
         }
         (MPRIS_PLAYER_INTERFACE, "Pause") => {
-            emit_media_command(app_handle, "pause", None);
+            emit_media_command(app_handle, bridge, "pause", None);
             message.method_return()
         }
         (MPRIS_PLAYER_INTERFACE, "PlayPause") => {
-            emit_media_command(app_handle, "play_pause", None);
+            emit_media_command(app_handle, bridge, "play_pause", None);
             message.method_return()
         }
         (MPRIS_PLAYER_INTERFACE, "Stop") => {
-            emit_media_command(app_handle, "stop", None);
+            emit_media_command(app_handle, bridge, "stop", None);
             message.method_return()
         }
         (MPRIS_PLAYER_INTERFACE, "Next") => {
-            emit_media_command(app_handle, "next", None);
+            emit_media_command(app_handle, bridge, "next", None);
             message.method_return()
         }
         (MPRIS_PLAYER_INTERFACE, "Previous") => {
-            emit_media_command(app_handle, "previous", None);
+            emit_media_command(app_handle, bridge, "previous", None);
             message.method_return()
         }
         (MPRIS_PLAYER_INTERFACE, "Seek") => match message.read1::<i64>() {
             Ok(offset_micros) => {
                 emit_media_command(
                     app_handle,
+                    bridge,
                     "seek_by",
                     Some(microseconds_to_seconds(offset_micros)),
                 );
@@ -431,6 +502,7 @@ fn handle_mpris_method_call(
                 if matches_current && position_micros >= 0 {
                     emit_media_command(
                         app_handle,
+                        bridge,
                         "seek_to",
                         Some(microseconds_to_seconds(position_micros)),
                     );
@@ -441,7 +513,14 @@ fn handle_mpris_method_call(
         },
         _ => MethodErr::no_method(&member_str).to_message(message),
     };
-    let _ = connection.send(reply);
+    if connection.send(reply).is_err() {
+        log_mpris_diagnostic(
+            bridge,
+            LogLevel::Debug,
+            "media_session.dbus_send_failed",
+            "method_reply",
+        );
+    }
 }
 
 /// Handles `org.freedesktop.DBus.Properties.Get(interface, property)`.
@@ -601,20 +680,50 @@ fn build_track_metadata(state: &MprisThreadState, session: &SanitizedMediaSessio
 }
 
 /// Emits `org.freedesktop.DBus.Properties.PropertiesChanged` for `org.mpris.MediaPlayer2.Player`.
-fn emit_player_properties_changed(connection: &Connection, props: PropMap) {
+fn emit_player_properties_changed(connection: &Connection, bridge: &CoreBridge, props: PropMap) {
     let signal = Message::signal(
         &DbusPath::from(MPRIS_OBJECT_PATH),
         &Interface::from(DBUS_PROPERTIES_INTERFACE),
         &Member::from("PropertiesChanged"),
     )
     .append3(MPRIS_PLAYER_INTERFACE, props, Vec::<String>::new());
-    let _ = connection.send(signal);
+    if connection.send(signal).is_err() {
+        log_mpris_diagnostic(
+            bridge,
+            LogLevel::Debug,
+            "media_session.dbus_send_failed",
+            "properties_changed",
+        );
+    }
 }
 
 /// Emits one sanitized external OS media command to the frontend Shell over Tauri IPC events.
-fn emit_media_command(app_handle: &AppHandle, action: &'static str, seconds: Option<f64>) {
+fn emit_media_command(
+    app_handle: &AppHandle,
+    bridge: &CoreBridge,
+    action: &'static str,
+    seconds: Option<f64>,
+) {
     let payload = OsMediaSessionCommandDto { action, seconds };
-    let _ = app_handle.emit(MEDIA_SESSION_COMMAND_IPC_CHANNEL, payload);
+    if app_handle
+        .emit(MEDIA_SESSION_COMMAND_IPC_CHANNEL, payload)
+        .is_err()
+    {
+        log_mpris_diagnostic(
+            bridge,
+            LogLevel::Warn,
+            "media_session.ipc_emit_failed",
+            action,
+        );
+    }
+}
+
+/// Records a sanitized MPRIS2 D-Bus or IPC transport diagnostic without leaking track metadata.
+fn log_mpris_diagnostic(bridge: &CoreBridge, level: LogLevel, event: &'static str, detail: &str) {
+    let _ = bridge.log_event_lazy(level, LogSubsystem::Transport, event, None, |fields| {
+        fields.insert("detail".to_owned(), detail.to_owned());
+        fields.insert("platform".to_owned(), "linux-mpris".to_owned());
+    });
 }
 
 /// Unminimizes, shows, and focuses the main Stratomicon window when requested via MPRIS2 `Raise`.

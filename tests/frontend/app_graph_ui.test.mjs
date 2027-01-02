@@ -983,13 +983,13 @@ test("app-graph cancels stale in-flight fetches on vault close, matches facet fi
     pauseButton.dispatchEvent({ type: "click" });
     assert.equal(pauseButton.textContent, "Resume");
 
-    const showOrphansCheckbox = findAllDescendants(
+    const showOrphansToggle = findAllDescendants(
         filtersRoot,
-        (element) => element.tagName === "INPUT" && element.type === "checkbox"
+        (element) => element.getAttribute?.("role") === "switch"
     )[1];
-    assert.ok(showOrphansCheckbox);
-    showOrphansCheckbox.checked = false;
-    showOrphansCheckbox.dispatchEvent({ type: "change" });
+    assert.ok(showOrphansToggle);
+    showOrphansToggle.checked = false;
+    showOrphansToggle.dispatchEvent({ type: "change" });
     assert.equal(
         pauseButton.textContent,
         "Resume",
@@ -1048,11 +1048,20 @@ test("app-graph canvas handles hidden 0x0 tiles, tile-visibility, non-primary mo
     // ResizeObserver firing while hidden (0x0) must not clobber canvas dimensions.
     const widthWhileHidden = canvas.width;
     resizeCallback?.();
+    rafCallbacks.at(-1)?.(8);
     assert.equal(canvas.width, widthWhileHidden);
 
-    // Becoming visible with real dimensions updates canvas cleanly.
+    // Becoming visible with real dimensions updates canvas cleanly via coalesced rAF.
     stageRect = { height: 420, left: 0, top: 0, width: 640 };
+    const rafCountBeforeResize = rafCallbacks.length;
     resizeCallback?.();
+    resizeCallback?.();
+    assert.equal(
+        rafCallbacks.length,
+        rafCountBeforeResize + 1,
+        "burst ResizeObserver callbacks must coalesce into a single requestAnimationFrame"
+    );
+    rafCallbacks.at(-1)?.(16);
     assert.equal(canvas.width, 640);
     assert.equal(canvas.height, 420);
 
@@ -1970,23 +1979,23 @@ test("app-graph 0.7.0-0.10.0 physics drawer, dynamic field refetch, local direct
 
     // 3. Global Show orphans toggle refetches with includeOrphans: false.
     const filtersRoot = mounted.drawers.left.get("filters").container;
-    const orphanCheckbox = findAllDescendants(filtersRoot, (element) => {
-        if (element.tagName !== "LABEL") {
-            return false;
-        }
-        return element.textContent.includes("Show orphans");
-    })[0]?.children?.find((child) => child.tagName === "INPUT");
-    assert.ok(orphanCheckbox);
-    orphanCheckbox.checked = false;
-    orphanCheckbox.dispatchEvent({ type: "change" });
+    const orphanToggle = findAllDescendants(
+        filtersRoot,
+        (element) =>
+            element.getAttribute?.("role") === "switch" &&
+            element.getAttribute?.("data-graph-toggle") === "showOrphans"
+    )[0];
+    assert.ok(orphanToggle);
+    orphanToggle.checked = false;
+    orphanToggle.dispatchEvent({ type: "change" });
     await flushMicrotasks();
     assert.equal(
         harness.graphRequests.at(-1).includeOrphans,
         false,
         "Toggling Show orphans off in Global mode must pass includeOrphans: false to backend"
     );
-    orphanCheckbox.checked = true;
-    orphanCheckbox.dispatchEvent({ type: "change" });
+    orphanToggle.checked = true;
+    orphanToggle.dispatchEvent({ type: "change" });
     await flushMicrotasks();
 
     // 4. Structured field query debounces rapid typing and dynamically updates selectFields.
@@ -2979,4 +2988,197 @@ test("graph_canvas_render uses deterministic ASCII Base62 ID ordering, reuses fr
         afterFontChangeCalls + viewModel.nodes.length,
         "changing palette theme must clear measureText cache"
     );
+});
+
+test("app-graph adopts bubble switches everywhere, coalesces/cancels ResizeObserver rAF, cleans remounts and export revoke timers, trims hidden backing store, sanitizes warnings, and emits trace spans", async (t) => {
+    let resizeCallback = null;
+    const rafMap = new Map();
+    let nextRafId = 1;
+    const cancelledRafs = [];
+    const traceEvents = [];
+    const warnEvents = [];
+    const blobCreates = [];
+    const blobRevokes = [];
+    const activeTimers = new Map();
+    let nextTimerId = 1;
+    let bodyAppendCount = 0;
+
+    const harness = createFakeGraphHarness();
+    harness.context.globalObject.ResizeObserver = class {
+        constructor(callback) {
+            resizeCallback = callback;
+        }
+        disconnect() {}
+        observe() {}
+    };
+    harness.context.globalObject.requestAnimationFrame = (callback) => {
+        const id = nextRafId;
+        nextRafId += 1;
+        rafMap.set(id, callback);
+        return id;
+    };
+    harness.context.globalObject.cancelAnimationFrame = (id) => {
+        cancelledRafs.push(id);
+        rafMap.delete(id);
+    };
+    harness.context.globalObject.Blob = Blob;
+    harness.context.globalObject.URL = {
+        createObjectURL(blob) {
+            blobCreates.push(blob.type);
+            return `blob:graph-${blobCreates.length}`;
+        },
+        revokeObjectURL(url) {
+            blobRevokes.push(url);
+        },
+    };
+    harness.context.globalObject.setTimeout = (callback, delayMs) => {
+        const id = nextTimerId;
+        nextTimerId += 1;
+        activeTimers.set(id, { callback, delayMs });
+        return id;
+    };
+    harness.context.globalObject.clearTimeout = (id) => {
+        activeTimers.delete(id);
+    };
+    harness.context.log = {
+        debug: async () => ({ recorded: false }),
+        error: async () => ({ recorded: false }),
+        info: async () => ({ recorded: false }),
+        trace: async (event, fields = {}) => {
+            traceEvents.push({ event, fields });
+            return { recorded: true };
+        },
+        warn: async (event, fields = {}, message = null) => {
+            warnEvents.push({ event, fields, message });
+            return { recorded: true };
+        },
+    };
+    const origBodyAppend = harness.documentObject.body.appendChild.bind(harness.documentObject.body);
+    harness.documentObject.body.appendChild = (node) => {
+        if (node?.tagName === "A") {
+            bodyAppendCount += 1;
+        }
+        return origBodyAppend(node);
+    };
+
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    // 1. Settings fallback toggle (without context.ui) uses <button role="switch" class="skit-toggle">.
+    const settingsContainer = harness.documentObject.createElement("div");
+    const unmountSettings = harness.getRegisteredSettingsSection().mount(settingsContainer);
+    t.after(() => unmountSettings());
+    const orphansSettingsToggle = findAllDescendants(
+        settingsContainer,
+        (el) => el.id === "settings-graph-show-orphans"
+    )[0];
+    assert.ok(orphansSettingsToggle);
+    assert.equal(orphansSettingsToggle.tagName, "BUTTON");
+    assert.equal(orphansSettingsToggle.getAttribute("role"), "switch");
+    assert.equal(orphansSettingsToggle.classList.contains("skit-toggle"), true);
+
+    // 2. Preference save failure sanitizes raw error.message in warn log.
+    const originalSettingsSet = harness.context.settings.set;
+    harness.context.settings.set = async () => {
+        const failure = new Error("Failed writing /Users/secret/graph.json");
+        /** @type {any} */ (failure).code = "storage_denied";
+        throw failure;
+    };
+    orphansSettingsToggle.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    harness.context.settings.set = originalSettingsSet;
+    const prefWarn = warnEvents.find((entry) => entry.event === "graph.preference_save_failed");
+    assert.ok(prefWarn !== undefined);
+    assert.equal(prefWarn.fields.code, "storage_denied");
+    assert.equal(JSON.stringify(prefWarn.fields).includes("/Users/secret"), false);
+
+    // 3. Filters drawer renders all 6 visibility toggles as role="switch" bubble toggles (0 raw checkboxes).
+    const firstMount = harness.mountWindow("graph-reused-id");
+    await flushMicrotasks();
+    const filtersRoot = firstMount.drawers.left.get("filters").container;
+    const rawCheckboxes = findAllDescendants(
+        filtersRoot,
+        (el) => el.tagName === "INPUT" && el.type === "checkbox"
+    );
+    assert.equal(rawCheckboxes.length, 0, "graph_drawer_filters must not render raw checkbox inputs");
+    const filterSwitches = findAllDescendants(
+        filtersRoot,
+        (el) => el.getAttribute?.("role") === "switch" && el.classList?.contains("skit-toggle")
+    );
+    assert.equal(filterSwitches.length, 6, "all 6 visibility controls must use bubble switches");
+
+    // 4. graph.load and graph.layout_settle trace spans are emitted with duration_ms & node/edge counts.
+    assert.equal(
+        traceEvents.some(
+            (entry) =>
+                entry.event === "graph.load" &&
+                typeof entry.fields.duration_ms === "number" &&
+                typeof entry.fields.node_count === "number" &&
+                typeof entry.fields.edge_count === "number"
+        ),
+        true,
+        "graph data load must emit graph.load trace span"
+    );
+    assert.equal(
+        traceEvents.some(
+            (entry) =>
+                entry.event === "graph.layout_settle" &&
+                typeof entry.fields.duration_ms === "number" &&
+                typeof entry.fields.node_count === "number"
+        ),
+        true,
+        "graph layout settle must emit graph.layout_settle trace span"
+    );
+
+    // 5. Remounting same windowId disposes previous pane cleanly.
+    const secondMount = harness.mountWindow("graph-reused-id");
+    await flushMicrotasks();
+    assert.equal(
+        firstMount.headerState.actions.length,
+        0,
+        "remounting same windowId must dispose existing pane"
+    );
+
+    // 6. Export attaches anchor to document.body, emits graph.export trace span, and cleans up revoke timer on dispose.
+    const exportBtn = secondMount.headerState.actions[3];
+    exportBtn.dispatchEvent({ type: "click" });
+    const exportMenu = harness.contextMenus.at(-1);
+    const svgExportItem = exportMenu.items.find((item) => item?.label?.includes("SVG"));
+    assert.ok(svgExportItem);
+    svgExportItem.onSelect();
+    await flushMicrotasks();
+    assert.equal(bodyAppendCount >= 1, true, "export download must attach anchor to document.body");
+    assert.equal(
+        traceEvents.some(
+            (entry) =>
+                entry.event === "graph.export" &&
+                entry.fields.format === "svg" &&
+                typeof entry.fields.duration_ms === "number" &&
+                typeof entry.fields.node_count === "number"
+        ),
+        true,
+        "SVG export must emit graph.export trace span"
+    );
+    assert.equal(blobRevokes.length, 0, "blob revoke must be deferred while pane is alive");
+
+    // 7. ResizeObserver rAF cancelled on trimMemory, and hidden pane trim releases backing store.
+    resizeCallback?.();
+    assert.equal(rafMap.size >= 1, true);
+    const canvas = findAllDescendants(secondMount.container, (el) => el.tagName === "CANVAS")[0];
+    canvas.width = 400;
+    canvas.height = 300;
+    secondMount.container.dispatchEvent({
+        detail: { visible: false },
+        type: "stratomicon:tile-visibility",
+    });
+    pluginHandle.trimMemory();
+    assert.equal(canvas.width, 0, "trimMemory on hidden graph pane must release canvas backing store");
+    assert.equal(cancelledRafs.length >= 1, true, "hiding/trimming must cancel pending rAF handles");
+
+    // Disposing pane flushes pending export revoke timer cleanly.
+    secondMount.disposeWindow();
+    assert.equal(blobRevokes.length, 1, "pane disposal must cancel timer and revoke pending export blob URL");
 });

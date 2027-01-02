@@ -597,7 +597,7 @@ export function createSyncSettingsViewController(options) {
             onClick: () => void handleTriggerSync(),
             signal,
             size: "md",
-            variant: "primary",
+            variant: "default",
         });
         syncNowButton.dataset.syncAction = "trigger-sync";
 
@@ -808,7 +808,12 @@ export function createSyncSettingsViewController(options) {
         cloudSyncWarningBanner.dataset.syncWarning = "parallel-cloud-sync";
 
         const configSection = ui.components.createSection(documentObject, {
-            actions: createSettingsScopeBadge(documentObject, "vault_local", "This vault (local)"),
+            actions: createSettingsScopeBadge(
+                documentObject,
+                ui,
+                "vault_local",
+                "This vault (local)"
+            ),
             children: [
                 cloudSyncWarningBanner,
                 enabledToggle.root,
@@ -856,7 +861,7 @@ export function createSyncSettingsViewController(options) {
             onClick: () => void handleSaveRetention(),
             signal,
             size: "md",
-            variant: "primary",
+            variant: "default",
         });
         saveRetentionButton.dataset.syncAction = "save-tombstone-retention";
 
@@ -867,6 +872,7 @@ export function createSyncSettingsViewController(options) {
         const policySection = ui.components.createSection(documentObject, {
             actions: createSettingsScopeBadge(
                 documentObject,
+                ui,
                 "vault_shared",
                 "Synced with vault"
             ),
@@ -942,7 +948,15 @@ export function createSyncSettingsViewController(options) {
     };
 }
 
-function createSettingsScopeBadge(documentObject, bucket, label) {
+function createSettingsScopeBadge(documentObject, ui, bucket, label) {
+    if (typeof ui?.components?.createBadge === "function") {
+        return ui.components.createBadge(documentObject, {
+            attrs: { "data-settings-scope-badge": bucket },
+            className: "settings-scope-badge",
+            label,
+            tone: bucket === "vault_shared" ? "accent" : "neutral",
+        });
+    }
     const badge = documentObject.createElement("span");
     badge.className = "settings-scope-badge";
     badge.setAttribute("data-settings-scope-badge", bucket);

@@ -1532,8 +1532,11 @@ plugin 9dEvIpC001 2026-12-30T00:00:00Z {
     );
 
     // Verify desktop disk space and enriched places return populated capacity on temp dir.
-    let space = crate::system_fs::get_disk_space(vault_dir.to_str().expect("utf8 vault"))
-        .expect("get disk space");
+    let space = crate::system_fs::get_disk_space(
+        vault_dir.to_str().expect("utf8 vault"),
+        Some(state.core()),
+    )
+    .expect("get disk space");
     assert!(space.total_bytes > 0, "expected positive total_bytes");
     assert!(space.available_bytes <= space.total_bytes);
 

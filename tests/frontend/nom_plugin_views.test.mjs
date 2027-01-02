@@ -1818,3 +1818,89 @@ test("nom_views and file_views guard read-only mutations, forward bridge diagnos
     );
     disposeAllLazyPluginRuntimes();
 });
+
+test("mountNomPluginElement emits optional Core mountMs trace diagnostic and forwards handle.trimMemory to defineNomElement", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const fakeGlobal = {
+        HTMLElement: doc.createElement("div").constructor,
+        customElements: doc.customElements,
+    };
+    let nowMs = 5_000;
+    const traces = [];
+    let trimCount = 0;
+
+    const corePlugin = {
+        active: true,
+        blockHandlers: [{ appliesTo: ["*"], directive: "app-trace::card", priority: 100, tagName: "strat-trace-nom-card" }],
+        enabled: true,
+        entityHandlers: [],
+        id: "app-trace",
+        name: "Trace Core",
+        origin: "core",
+        packageSha256: "f".repeat(64),
+        permissions: ["file:read"],
+        status: "active",
+        ui: { entry: "ui/trace_card.js" },
+    };
+    const match = {
+        handler: corePlugin.blockHandlers[0],
+        matchedWildcard: true,
+        plugin: corePlugin,
+    };
+    const handle = await mountNomPluginElement(
+        container,
+        /** @type {any} */ (match),
+        /** @type {any} */ ({
+            block: { attributes: {}, children: [], directive: "app-trace::card", id: "1cArDtRc01" },
+            readOnly: false,
+        }),
+        {
+            globalObject: /** @type {any} */ (fakeGlobal),
+            importModule: async () => {
+                nowMs += 24;
+                return {
+                    registerNomComponents(targetGlobal, uiKit) {
+                        uiKit.dom.defineNomElement(
+                            "strat-trace-nom-card",
+                            {
+                                mount() {
+                                    return {
+                                        trimMemory() {
+                                            trimCount += 1;
+                                        },
+                                    };
+                                },
+                            },
+                            targetGlobal
+                        );
+                    },
+                };
+            },
+            logDiagnostic: (level, tag, eventName, fields) => {
+                traces.push({ eventName, fields, level, tag });
+            },
+            now: () => nowMs,
+            transport: /** @type {any} */ ({
+                kind: "tauri",
+                resolvePluginAssetUrl: (id, rel) => `plugin://${id}/${rel}`,
+            }),
+        }
+    );
+    assert.ok(handle);
+    t.after(() => {
+        handle.dispose();
+        disposeAllLazyPluginRuntimes();
+    });
+
+    assert.equal(traces.length, 1);
+    assert.equal(traces[0].level, "trace");
+    assert.equal(traces[0].tag, "nom");
+    assert.equal(traces[0].eventName, "nom_view.mounted");
+    assert.equal(traces[0].fields?.mountMs, 24);
+    assert.equal(traces[0].fields?.pluginId, "app-trace");
+
+    handle.trimMemory();
+    assert.equal(trimCount, 1, "nom_views handle.trimMemory must invoke StratomiconNomElement.trimMemory");
+});

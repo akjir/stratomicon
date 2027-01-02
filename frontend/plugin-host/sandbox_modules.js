@@ -9,6 +9,7 @@
  */
 
 import { TransportError } from "../transport/errors.js";
+import { ByteBoundedLruMap } from "./helpers.js";
 
 const CONTROL_OR_BIDI_PATTERN = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]/;
 const EXCLUDED_TOP_DIRS = new Set(["node_modules", "target", "tests", "wasm"]);
@@ -132,8 +133,10 @@ export async function loadPluginModuleGraph(options) {
         }
         const cachedGraph = graphCache.get(graphCacheKey);
         if (cachedGraph !== undefined) {
-            graphCache.delete(graphCacheKey);
-            graphCache.set(graphCacheKey, cachedGraph);
+            if (!(graphCache instanceof ByteBoundedLruMap)) {
+                graphCache.delete(graphCacheKey);
+                graphCache.set(graphCacheKey, cachedGraph);
+            }
             /** @type {Array<string>} */
             const cachedBudgetPaths = [];
             let cachedBudgetBytes = 0;
@@ -255,7 +258,7 @@ export async function loadPluginModuleGraph(options) {
         const cacheKey = useRewriteCache ? `${cachePrefix}${modulePath}` : "";
         let rewritten = useRewriteCache ? rewriteCache.get(cacheKey) : undefined;
         if (rewritten !== undefined) {
-            if (useRewriteCache) {
+            if (useRewriteCache && !(rewriteCache instanceof ByteBoundedLruMap)) {
                 rewriteCache.delete(cacheKey);
                 rewriteCache.set(cacheKey, rewritten);
             }
@@ -301,7 +304,10 @@ export async function loadPluginModuleGraph(options) {
 
             rewritten = rewritePluginModuleSource(rawSource, modulePath);
             if (useRewriteCache) {
-                if (rewriteCache.size >= MAX_PLUGIN_MODULE_GRAPH_FILES) {
+                if (
+                    !(rewriteCache instanceof ByteBoundedLruMap) &&
+                    rewriteCache.size >= MAX_PLUGIN_MODULE_GRAPH_FILES
+                ) {
                     const oldestKey = rewriteCache.keys().next().value;
                     if (oldestKey !== undefined) {
                         rewriteCache.delete(oldestKey);
@@ -337,7 +343,10 @@ export async function loadPluginModuleGraph(options) {
             entryPath: normalizedEntryPath,
             modules: Object.freeze(orderedModules),
         });
-        if (graphCache.size >= MAX_CACHED_PLUGIN_GRAPHS) {
+        if (
+            !(graphCache instanceof ByteBoundedLruMap) &&
+            graphCache.size >= MAX_CACHED_PLUGIN_GRAPHS
+        ) {
             const oldestKey = graphCache.keys().next().value;
             if (oldestKey !== undefined) {
                 graphCache.delete(oldestKey);

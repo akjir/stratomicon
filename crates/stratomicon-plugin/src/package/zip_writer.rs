@@ -4,7 +4,7 @@
 //! Deterministic pure-Rust `.nomp` PKWARE ZIP archive writer and canonical runtime file scanner
 //! matching [`crate::NompArchive`] reader invariants.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirEntry, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ use crate::manifest::types::{PluginManifest, MAX_MANIFEST_BYTES, PLUGIN_MANIFEST
 use crate::package::archive::{
     self, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES,
 };
+use crate::package::path_tracker::PathCollisionTracker;
 use crate::package::safe_fs::{
     self, FileIdentity, PackageHashSummary, RegularFileOpenPolicy, VerifiedPackageFile,
 };
@@ -186,88 +187,12 @@ impl ManifestRuntimeAllowlist {
     }
 }
 
-/// Case-folding path collision tracker mirroring `zip_codec` Central Directory rules.
-struct PackPathTracker {
-    lowercase_dirs: HashMap<String, String>,
-    lowercase_files: HashSet<String>,
-}
-
-impl PackPathTracker {
-    /// Creates an empty collision tracker.
-    fn new() -> Self {
-        Self {
-            lowercase_dirs: HashMap::new(),
-            lowercase_files: HashSet::new(),
-        }
-    }
-
-    /// Records a directory path and rejects file-vs-directory or case-conflicting collisions.
-    fn record_directory(&mut self, relative_path: &str) -> Result<(), PluginError> {
-        let folded = relative_path.to_ascii_lowercase();
-        if self.lowercase_files.contains(&folded) {
-            return Err(PluginError::InvalidArchive {
-                reason: "plugin directory contains conflicting file and directory paths".into(),
-            });
-        }
-        self.record_directory_spelling(relative_path, &folded)
-    }
-
-    /// Records a regular file path and all implicit ancestor directories, rejecting duplicates
-    /// and case-colliding spellings.
-    fn record_file(&mut self, relative_path: &str) -> Result<(), PluginError> {
-        let folded = relative_path.to_ascii_lowercase();
-        if self.lowercase_dirs.contains_key(&folded) || !self.lowercase_files.insert(folded.clone())
-        {
-            return Err(PluginError::InvalidArchive {
-                reason: "plugin directory contains duplicate or case-colliding entry paths".into(),
-            });
-        }
-        for (index, byte) in folded.bytes().enumerate() {
-            if byte != b'/' {
-                continue;
-            }
-            let Some(folded_ancestor) = folded.get(..index) else {
-                return Err(PluginError::InvalidRelativePath);
-            };
-            let Some(original_ancestor) = relative_path.get(..index) else {
-                return Err(PluginError::InvalidRelativePath);
-            };
-            if self.lowercase_files.contains(folded_ancestor) {
-                return Err(PluginError::InvalidArchive {
-                    reason: "plugin directory contains conflicting file and directory paths".into(),
-                });
-            }
-            self.record_directory_spelling(original_ancestor, folded_ancestor)?;
-        }
-        Ok(())
-    }
-
-    /// Records canonical original casing for `folded_dir` or rejects case-conflicting spellings.
-    fn record_directory_spelling(
-        &mut self,
-        original_dir: &str,
-        folded_dir: &str,
-    ) -> Result<(), PluginError> {
-        if let Some(existing) = self.lowercase_dirs.get(folded_dir) {
-            if existing != original_dir {
-                return Err(PluginError::InvalidArchive {
-                    reason: "plugin directory contains case-conflicting directory paths".into(),
-                });
-            }
-            return Ok(());
-        }
-        self.lowercase_dirs
-            .insert(folded_dir.to_owned(), original_dir.to_owned());
-        Ok(())
-    }
-}
-
 /// Mutable state maintained while walking a plugin directory for packaging or validation.
 struct PackScanState {
     allowlist: ManifestRuntimeAllowlist,
     collected: Vec<ScannedPackFile>,
     options: PackOptions,
-    path_tracker: PackPathTracker,
+    path_tracker: PathCollisionTracker,
     pending: Vec<(String, PathBuf)>,
     scanned_entries: usize,
     total_declared_bytes: u64,
@@ -803,7 +728,7 @@ fn scan_plugin_directory(
         allowlist,
         collected: Vec::new(),
         options,
-        path_tracker: PackPathTracker::new(),
+        path_tracker: PathCollisionTracker::for_directory(),
         pending: vec![(String::new(), canonical_root.clone())],
         scanned_entries: 0,
         total_declared_bytes: 0,
@@ -1040,7 +965,7 @@ mod tests {
 
     #[test]
     fn pack_path_tracker_rejects_case_and_file_dir_collisions() {
-        let mut tracker = PackPathTracker::new();
+        let mut tracker = PathCollisionTracker::for_directory();
         tracker.record_file("ui/view.js").expect("first file");
         assert!(matches!(
             tracker.record_file("ui/View.js"),

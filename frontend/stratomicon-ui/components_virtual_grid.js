@@ -338,6 +338,7 @@ export function createVirtualGrid(documentObject, options) {
         const desiredNodes = [];
         /** @type {Map<number, { item: T, node: Node }>} */
         const newlyRenderedEntries = new Map();
+        let committedNewlyRendered = false;
         try {
             if (renderItem !== null) {
                 for (let index = startIndex; index <= endIndex; index += 1) {
@@ -355,11 +356,16 @@ export function createVirtualGrid(documentObject, options) {
                 }
             }
             if (disposed) {
+                for (const [index, entry] of newlyRenderedEntries.entries()) {
+                    evictCellEntry(index, entry);
+                }
+                newlyRenderedEntries.clear();
                 return;
             }
             for (const [index, entry] of newlyRenderedEntries.entries()) {
                 renderedCellEntries.set(index, entry);
             }
+            committedNewlyRendered = true;
 
             spacer.hidden = false;
             if (emptyNode !== null) {
@@ -374,6 +380,12 @@ export function createVirtualGrid(documentObject, options) {
             );
             reconcileViewportCells(documentObject, viewport, desiredNodes, fullRebuild);
         } catch (error) {
+            if (!committedNewlyRendered && newlyRenderedEntries.size > 0) {
+                for (const [index, entry] of newlyRenderedEntries.entries()) {
+                    evictCellEntry(index, entry);
+                }
+                newlyRenderedEntries.clear();
+            }
             visibleStartIndex = 0;
             visibleEndIndex = -1;
             throw error;
@@ -688,13 +700,6 @@ function reconcileViewportCells(documentObject, viewport, desiredNodes, fullRebu
         return;
     }
 
-    /** @type {Set<Node>} */
-    const desiredSet = new Set(desiredNodes);
-    for (const existing of [...viewport.childNodes]) {
-        if (!desiredSet.has(existing)) {
-            viewport.removeChild(existing);
-        }
-    }
     let index = 0;
     while (index < desiredNodes.length) {
         const currentAtIndex = viewport.childNodes[index] ?? null;
@@ -720,6 +725,13 @@ function reconcileViewportCells(documentObject, viewport, desiredNodes, fullRebu
             }
         }
         index = runEnd;
+    }
+    while (viewport.childNodes.length > desiredNodes.length) {
+        const trailingNode = viewport.childNodes[viewport.childNodes.length - 1];
+        if (!trailingNode) {
+            break;
+        }
+        viewport.removeChild(trailingNode);
     }
 }
 

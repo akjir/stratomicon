@@ -707,6 +707,9 @@ export function createShellClipboardController(deps) {
             run: spec.run,
         };
         registeredActions.set(record.actionId, record);
+        if (!isDisposed()) {
+            emit("clipboard:actions-changed");
+        }
 
         let disposed = false;
         return () => {
@@ -716,8 +719,41 @@ export function createShellClipboardController(deps) {
             disposed = true;
             if (registeredActions.get(record.actionId) === record) {
                 registeredActions.delete(record.actionId);
+                if (!isDisposed()) {
+                    emit("clipboard:actions-changed");
+                }
             }
         };
+    };
+
+    const listRegisteredActions = () => {
+        /** @type {Array<Readonly<ClipboardRegisteredActionSnapshot>>} */
+        const snapshots = [];
+        for (const action of registeredActions.values()) {
+            snapshots.push(
+                Object.freeze({
+                    accepts: action.accepts,
+                    actionId: action.actionId,
+                    icon: action.icon,
+                    id: action.id,
+                    isCore: action.isCore,
+                    label: action.label,
+                    pluginId: action.pluginId,
+                    priority: action.priority,
+                    surfaces: action.surfaces,
+                })
+            );
+        }
+        snapshots.sort((left, right) => {
+            if (right.priority !== left.priority) {
+                return right.priority - left.priority;
+            }
+            if (left.isCore !== right.isCore) {
+                return left.isCore ? -1 : 1;
+            }
+            return left.actionId.localeCompare(right.actionId);
+        });
+        return Object.freeze(snapshots);
     };
 
     /**
@@ -1099,10 +1135,15 @@ export function createShellClipboardController(deps) {
         if (typeof pluginId !== "string" || pluginId.length === 0) {
             return;
         }
+        let removedActions = false;
         for (const [actionId, entry] of [...registeredActions.entries()]) {
             if (entry.pluginId === pluginId) {
                 registeredActions.delete(actionId);
+                removedActions = true;
             }
+        }
+        if (removedActions && !isDisposed()) {
+            emit("clipboard:actions-changed");
         }
         for (const [windowId, set] of [...targetsByWindow.entries()]) {
             for (const target of [...set]) {
@@ -1173,6 +1214,7 @@ export function createShellClipboardController(deps) {
         getCutState,
         getDiagnosticsSnapshot,
         getInfo,
+        listRegisteredActions,
         onVaultEpochChanged,
         read,
         registerAction,

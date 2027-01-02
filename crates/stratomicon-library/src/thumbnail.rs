@@ -25,8 +25,8 @@ pub const MAX_THUMBNAIL_OUTPUT_EDGE_PX: u32 = 2048;
 /// Maximum number of PNG chunks scanned during validation or metadata extraction.
 pub const MAX_THUMBNAIL_PNG_CHUNKS: usize = 2048;
 
-/// Precomputed IEEE 802.3 CRC32 lookup table generated at compile time.
-const CRC32_IEEE_TABLE: [u32; 256] = build_crc32_ieee_table();
+/// Precomputed slicing-by-8 IEEE 802.3 CRC32 lookup tables generated at compile time.
+const CRC32_IEEE_TABLES: [[u32; 256]; 8] = build_crc32_ieee_tables();
 
 /// Maximum leading byte span inspected when scanning GIF frames for animation detection.
 const MAX_GIF_ANIMATION_SCAN_BYTES: usize = 128 * 1024;
@@ -36,6 +36,10 @@ const MAX_JPEG_HEADER_SCAN_BYTES: usize = 64 * 1024;
 
 /// Maximum byte length accepted for a single PNG `tEXt` metadata chunk (`4 KiB`).
 const MAX_PNG_TEXT_CHUNK_BYTES: usize = 4096;
+
+/// Maximum decoded pixel footprint (`width * height * channels * bytes_per_channel`) permitted
+/// for a validated thumbnail PNG (`16 MiB`).
+const MAX_THUMBNAIL_DECODED_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Canonical 8-byte PNG file signature.
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -266,6 +270,27 @@ impl Display for ThumbnailFormatError {
 
 impl Error for ThumbnailFormatError {}
 
+/// Strict PNG chunk ordering phase tracked while validating thumbnail chunks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PngChunkPhase {
+    /// After `IHDR` and before `PLTE`, `tRNS`, and `IDAT`.
+    PrePlte,
+    /// After `PLTE` or `tRNS` and before the first `IDAT`.
+    PreIdat,
+    /// Actively reading one or more consecutive `IDAT` chunks.
+    InIdat,
+    /// After the contiguous `IDAT` run has ended (ancillary post-`IDAT` chunks or `IEND`).
+    PostIdat,
+}
+
+/// Validated `IHDR` fields used for downstream PNG chunk structural verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PngIhdrInfo {
+    color_type: u8,
+    height: u32,
+    width: u32,
+}
+
 /// Computes a deterministic 64-character lowercase SHA-256 hex cache key with length-prefixed
 /// domain separation so distinct targets or providers can never collide.
 #[must_use]
@@ -461,9 +486,14 @@ pub fn sanitize_png_thumbnail(
 
     let mut offset: usize = 8;
     let mut chunk_count: usize = 0;
-    let mut dimensions: Option<(u32, u32)> = None;
+    let mut ihdr_info: Option<PngIhdrInfo> = None;
+    let mut phase = PngChunkPhase::PrePlte;
+    let mut plte_entries: Option<usize> = None;
+    let mut saw_gama = false;
     let mut saw_idat = false;
     let mut saw_iend = false;
+    let mut saw_srgb = false;
+    let mut saw_trns = false;
 
     while offset < bytes.len() {
         if saw_iend {
@@ -505,19 +535,76 @@ pub fn sanitize_png_thumbnail(
             if &chunk_type != b"IHDR" {
                 return Err(ThumbnailFormatError::MissingRequiredChunk);
             }
-            dimensions = Some(parse_and_validate_png_ihdr(chunk_data)?);
-        } else if &chunk_type == b"IHDR" {
-            return Err(ThumbnailFormatError::InvalidHeader);
-        }
-
-        if &chunk_type == b"IDAT" {
-            saw_idat = true;
-        }
-        if &chunk_type == b"IEND" {
-            if chunk_len != 0 {
-                return Err(ThumbnailFormatError::InvalidHeader);
+            ihdr_info = Some(parse_and_validate_png_ihdr(chunk_data)?);
+        } else {
+            let Some(ihdr) = ihdr_info else {
+                return Err(ThumbnailFormatError::MissingRequiredChunk);
+            };
+            match &chunk_type {
+                b"IHDR" => return Err(ThumbnailFormatError::InvalidHeader),
+                b"sRGB" => {
+                    if saw_srgb || phase != PngChunkPhase::PrePlte || chunk_len != 1 {
+                        return Err(ThumbnailFormatError::InvalidHeader);
+                    }
+                    saw_srgb = true;
+                }
+                b"gAMA" => {
+                    if saw_gama || phase != PngChunkPhase::PrePlte || chunk_len != 4 {
+                        return Err(ThumbnailFormatError::InvalidHeader);
+                    }
+                    saw_gama = true;
+                }
+                b"PLTE" => {
+                    if plte_entries.is_some()
+                        || saw_trns
+                        || phase != PngChunkPhase::PrePlte
+                        || !matches!(ihdr.color_type, 2 | 3 | 6)
+                        || chunk_len == 0
+                        || chunk_len > 768
+                        || !chunk_len.is_multiple_of(3)
+                    {
+                        return Err(ThumbnailFormatError::InvalidHeader);
+                    }
+                    plte_entries = Some(chunk_len / 3);
+                    phase = PngChunkPhase::PreIdat;
+                }
+                b"tRNS" => {
+                    if saw_trns || !matches!(phase, PngChunkPhase::PrePlte | PngChunkPhase::PreIdat)
+                    {
+                        return Err(ThumbnailFormatError::InvalidHeader);
+                    }
+                    let valid_trns = match ihdr.color_type {
+                        0 => chunk_len == 2,
+                        2 => chunk_len == 6,
+                        3 => plte_entries
+                            .is_some_and(|entries| chunk_len > 0 && chunk_len <= entries),
+                        _ => false,
+                    };
+                    if !valid_trns {
+                        return Err(ThumbnailFormatError::InvalidHeader);
+                    }
+                    saw_trns = true;
+                }
+                b"IDAT" => {
+                    if phase == PngChunkPhase::PostIdat {
+                        return Err(ThumbnailFormatError::InvalidHeader);
+                    }
+                    saw_idat = true;
+                    phase = PngChunkPhase::InIdat;
+                }
+                b"IEND" => {
+                    if chunk_len != 0 {
+                        return Err(ThumbnailFormatError::InvalidHeader);
+                    }
+                    saw_iend = true;
+                    phase = PngChunkPhase::PostIdat;
+                }
+                _ => {
+                    if phase == PngChunkPhase::InIdat {
+                        phase = PngChunkPhase::PostIdat;
+                    }
+                }
             }
-            saw_iend = true;
         }
 
         if is_safe_png_display_chunk(chunk_type) {
@@ -528,10 +615,10 @@ pub fn sanitize_png_thumbnail(
         offset = next_offset;
     }
 
-    let Some((width, height)) = dimensions else {
+    let Some(ihdr) = ihdr_info else {
         return Err(ThumbnailFormatError::MissingRequiredChunk);
     };
-    if !saw_idat || !saw_iend {
+    if !saw_idat || !saw_iend || (ihdr.color_type == 3 && plte_entries.is_none()) {
         return Err(ThumbnailFormatError::MissingRequiredChunk);
     }
     if sanitized.len() > effective_limit {
@@ -540,14 +627,14 @@ pub fn sanitize_png_thumbnail(
 
     Ok(SanitizedPng {
         bytes: sanitized,
-        height,
-        width,
+        height: ihdr.height,
+        width: ihdr.width,
     })
 }
 
-/// Generates the 256-entry IEEE 802.3 CRC32 lookup table at compile time.
-const fn build_crc32_ieee_table() -> [u32; 256] {
-    let mut table = [0_u32; 256];
+/// Generates the 8x256 slicing-by-8 IEEE 802.3 CRC32 lookup tables at compile time.
+const fn build_crc32_ieee_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0_u32; 256]; 8];
     let mut index: usize = 0;
     let mut entry_value: u32 = 0;
     while index < 256 {
@@ -558,18 +645,42 @@ const fn build_crc32_ieee_table() -> [u32; 256] {
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
             bit += 1;
         }
-        table[index] = crc;
+        tables[0][index] = crc;
         index += 1;
         entry_value += 1;
     }
-    table
+
+    let mut table_idx: usize = 1;
+    while table_idx < 8 {
+        let mut byte_idx: usize = 0;
+        while byte_idx < 256 {
+            let previous = tables[table_idx - 1][byte_idx];
+            tables[table_idx][byte_idx] = (previous >> 8) ^ tables[0][(previous & 0xFF) as usize];
+            byte_idx += 1;
+        }
+        table_idx += 1;
+    }
+    tables
 }
 
-/// Updates an IEEE 802.3 CRC32 accumulator over `bytes` using [`CRC32_IEEE_TABLE`].
+/// Updates an IEEE 802.3 CRC32 accumulator over `bytes` using slicing-by-8 [`CRC32_IEEE_TABLES`].
 fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let low =
+            (crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])).to_le_bytes();
+        crc = CRC32_IEEE_TABLES[7][usize::from(low[0])]
+            ^ CRC32_IEEE_TABLES[6][usize::from(low[1])]
+            ^ CRC32_IEEE_TABLES[5][usize::from(low[2])]
+            ^ CRC32_IEEE_TABLES[4][usize::from(low[3])]
+            ^ CRC32_IEEE_TABLES[3][usize::from(chunk[4])]
+            ^ CRC32_IEEE_TABLES[2][usize::from(chunk[5])]
+            ^ CRC32_IEEE_TABLES[1][usize::from(chunk[6])]
+            ^ CRC32_IEEE_TABLES[0][usize::from(chunk[7])];
+    }
+    for &byte in remainder {
         let table_index = usize::from(crc.to_le_bytes()[0] ^ byte);
-        crc = (crc >> 8) ^ CRC32_IEEE_TABLE[table_index];
+        crc = (crc >> 8) ^ CRC32_IEEE_TABLES[0][table_index];
     }
     crc
 }
@@ -884,8 +995,9 @@ fn md5_compress(state: &mut [u32; 4], block: &[u8; 64]) {
     state[3] = state[3].wrapping_add(reg_d);
 }
 
-/// Validates a 13-byte PNG `IHDR` payload against PNG spec combinations and dimension limits.
-fn parse_and_validate_png_ihdr(data: &[u8]) -> Result<(u32, u32), ThumbnailFormatError> {
+/// Validates a 13-byte PNG `IHDR` payload against PNG spec combinations, edge bounds, and the
+/// [`MAX_THUMBNAIL_DECODED_BYTES`] decoded pixel footprint cap.
+fn parse_and_validate_png_ihdr(data: &[u8]) -> Result<PngIhdrInfo, ThumbnailFormatError> {
     if data.len() != 13 {
         return Err(ThumbnailFormatError::InvalidHeader);
     }
@@ -903,16 +1015,30 @@ fn parse_and_validate_png_ihdr(data: &[u8]) -> Result<(u32, u32), ThumbnailForma
     let compression = data[10];
     let filter_method = data[11];
     let interlace = data[12];
-    let valid_depth = match color_type {
-        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
-        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
-        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
-        _ => false,
+    let (valid_depth, channels): (bool, u64) = match color_type {
+        0 => (matches!(bit_depth, 1 | 2 | 4 | 8 | 16), 1),
+        2 => (matches!(bit_depth, 8 | 16), 3),
+        3 => (matches!(bit_depth, 1 | 2 | 4 | 8), 1),
+        4 => (matches!(bit_depth, 8 | 16), 2),
+        6 => (matches!(bit_depth, 8 | 16), 4),
+        _ => (false, 0),
     };
     if !valid_depth || compression != 0 || filter_method != 0 || interlace > 1 {
         return Err(ThumbnailFormatError::InvalidHeader);
     }
-    Ok((width, height))
+    let bytes_per_channel = u64::from(bit_depth).div_ceil(8);
+    let decoded_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(channels)
+        .saturating_mul(bytes_per_channel);
+    if decoded_bytes > MAX_THUMBNAIL_DECODED_BYTES {
+        return Err(ThumbnailFormatError::InvalidDimensions);
+    }
+    Ok(PngIhdrInfo {
+        color_type,
+        height,
+        width,
+    })
 }
 
 /// Parses one `keyword\0value` PNG `tEXt` chunk into [`FreedesktopThumbnailMeta`].
@@ -1255,5 +1381,229 @@ mod tests {
                 width: 320,
             }
         );
+    }
+
+    #[test]
+    fn sanitize_png_enforces_chunk_phases_singletons_lengths_palette_and_decoded_cap() {
+        fn build_custom_png(
+            width: u32,
+            height: u32,
+            bit_depth: u8,
+            color_type: u8,
+            chunks: &[([u8; 4], &[u8])],
+        ) -> Vec<u8> {
+            let mut png = Vec::from(PNG_SIGNATURE);
+            let mut ihdr = [0_u8; 13];
+            ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+            ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+            ihdr[8] = bit_depth;
+            ihdr[9] = color_type;
+            png.extend_from_slice(&build_png_chunk(*b"IHDR", &ihdr));
+            for &(chunk_type, data) in chunks {
+                png.extend_from_slice(&build_png_chunk(chunk_type, data));
+            }
+            png
+        }
+
+        let idat: &[u8] = &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+        // 1. Valid indexed PNG with sRGB + gAMA + PLTE + tRNS + consecutive IDATs + IEND.
+        let valid_indexed = build_custom_png(
+            64,
+            64,
+            8,
+            3,
+            &[
+                (*b"sRGB", &[0]),
+                (*b"gAMA", &45_455_u32.to_be_bytes()),
+                (*b"PLTE", &[0, 0, 0, 255, 255, 255]),
+                (*b"tRNS", &[0, 255]),
+                (*b"IDAT", idat),
+                (*b"IDAT", idat),
+                (*b"IEND", &[]),
+            ],
+        );
+        assert!(sanitize_png_thumbnail(&valid_indexed, MAX_STANDARD_THUMBNAIL_BYTES).is_ok());
+
+        // 2. Indexed PNG missing mandatory PLTE must fail.
+        let missing_plte = build_custom_png(64, 64, 8, 3, &[(*b"IDAT", idat), (*b"IEND", &[])]);
+        assert_eq!(
+            sanitize_png_thumbnail(&missing_plte, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::MissingRequiredChunk)
+        );
+
+        // 3. Out-of-order sRGB after PLTE, duplicate singletons, and bad chunk lengths must fail.
+        let srgb_after_plte = build_custom_png(
+            16,
+            16,
+            8,
+            3,
+            &[
+                (*b"PLTE", &[0, 0, 0]),
+                (*b"sRGB", &[0]),
+                (*b"IDAT", idat),
+                (*b"IEND", &[]),
+            ],
+        );
+        assert_eq!(
+            sanitize_png_thumbnail(&srgb_after_plte, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::InvalidHeader)
+        );
+
+        let dup_gama = build_custom_png(
+            16,
+            16,
+            8,
+            6,
+            &[
+                (*b"gAMA", &45_455_u32.to_be_bytes()),
+                (*b"gAMA", &45_455_u32.to_be_bytes()),
+                (*b"IDAT", idat),
+                (*b"IEND", &[]),
+            ],
+        );
+        assert_eq!(
+            sanitize_png_thumbnail(&dup_gama, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::InvalidHeader)
+        );
+
+        let bad_srgb_len = build_custom_png(
+            16,
+            16,
+            8,
+            6,
+            &[(*b"sRGB", &[0, 1]), (*b"IDAT", idat), (*b"IEND", &[])],
+        );
+        assert_eq!(
+            sanitize_png_thumbnail(&bad_srgb_len, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::InvalidHeader)
+        );
+
+        let bad_gama_len = build_custom_png(
+            16,
+            16,
+            8,
+            6,
+            &[(*b"gAMA", &[0, 1, 2]), (*b"IDAT", idat), (*b"IEND", &[])],
+        );
+        assert_eq!(
+            sanitize_png_thumbnail(&bad_gama_len, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::InvalidHeader)
+        );
+
+        let bad_plte_mod3 = build_custom_png(
+            16,
+            16,
+            8,
+            3,
+            &[(*b"PLTE", &[0, 1, 2, 3]), (*b"IDAT", idat), (*b"IEND", &[])],
+        );
+        assert_eq!(
+            sanitize_png_thumbnail(&bad_plte_mod3, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::InvalidHeader)
+        );
+
+        let oversized_plte = vec![0_u8; 771];
+        let bad_plte_len = build_custom_png(
+            16,
+            16,
+            8,
+            3,
+            &[
+                (*b"PLTE", &oversized_plte),
+                (*b"IDAT", idat),
+                (*b"IEND", &[]),
+            ],
+        );
+        assert_eq!(
+            sanitize_png_thumbnail(&bad_plte_len, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::InvalidHeader)
+        );
+
+        // 4. Non-consecutive IDAT separated by an ancillary chunk must fail.
+        let split_idat = build_custom_png(
+            16,
+            16,
+            8,
+            6,
+            &[
+                (*b"IDAT", idat),
+                (*b"tEXt", b"k\0v"),
+                (*b"IDAT", idat),
+                (*b"IEND", &[]),
+            ],
+        );
+        assert_eq!(
+            sanitize_png_thumbnail(&split_idat, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::InvalidHeader)
+        );
+
+        // 5. Decoded pixel footprint cap: 2048x2048 16-bit RGBA (32 MiB) fails; 8-bit RGBA (16 MiB) passes.
+        let rgba16_bomb = build_custom_png(2048, 2048, 16, 6, &[(*b"IDAT", idat), (*b"IEND", &[])]);
+        assert_eq!(
+            sanitize_png_thumbnail(&rgba16_bomb, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::InvalidDimensions)
+        );
+        let rgba8_max = build_custom_png(2048, 2048, 8, 6, &[(*b"IDAT", idat), (*b"IEND", &[])]);
+        assert!(sanitize_png_thumbnail(&rgba8_max, MAX_STANDARD_THUMBNAIL_BYTES).is_ok());
+
+        // 6. Per W3C PNG Sec 5.6, tRNS before sRGB/gAMA is valid when PLTE is absent (color types 0/2),
+        // while PLTE after tRNS must still be rejected.
+        let trns_before_srgb_rgb = build_custom_png(
+            16,
+            16,
+            8,
+            2,
+            &[
+                (*b"tRNS", &[0, 1, 0, 2, 0, 3]),
+                (*b"sRGB", &[0]),
+                (*b"gAMA", &[0, 0, 0xB1, 0x8F]),
+                (*b"IDAT", idat),
+                (*b"IEND", &[]),
+            ],
+        );
+        assert!(
+            sanitize_png_thumbnail(&trns_before_srgb_rgb, MAX_STANDARD_THUMBNAIL_BYTES).is_ok()
+        );
+        let trns_before_plte = build_custom_png(
+            16,
+            16,
+            8,
+            2,
+            &[
+                (*b"tRNS", &[0, 1, 0, 2, 0, 3]),
+                (*b"PLTE", &[0, 0, 0]),
+                (*b"IDAT", idat),
+                (*b"IEND", &[]),
+            ],
+        );
+        assert_eq!(
+            sanitize_png_thumbnail(&trns_before_plte, MAX_STANDARD_THUMBNAIL_BYTES),
+            Err(ThumbnailFormatError::InvalidHeader)
+        );
+    }
+
+    #[test]
+    fn crc32_slicing_by_8_matches_reference_across_all_remainder_lengths() {
+        let pattern: Vec<u8> = (0_usize..1024)
+            .map(|index| u8::try_from((index * 37 + 13) & 0xFF).expect("masked to u8"))
+            .collect();
+        for length in 0..=64 {
+            let slice = &pattern[..length];
+            let mut expected: u32 = 0xFFFF_FFFF;
+            for &byte in slice {
+                expected ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (expected & 1).wrapping_neg();
+                    expected = (expected >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            assert_eq!(
+                crc32_ieee(slice),
+                expected ^ 0xFFFF_FFFF,
+                "slicing-by-8 CRC32 mismatch at length {length}"
+            );
+        }
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
     }
 }

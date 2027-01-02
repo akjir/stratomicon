@@ -2279,3 +2279,288 @@ test("app-pdf enforces strict isSafePdfSourceUrl allowlist in loader and viewpor
         "viewport must emit pdf.unsafe_source_blocked warnings for all three unsafe sources"
     );
 });
+
+test("app-pdf hardens iframe policy, verifies Base64 cap and %PDF- magic header, revokes invalid grants, sanitizes error logs, and emits trace logs", async (t) => {
+    t.after(() => disposeAllPdfLoaders(null));
+    const doc = createMockDocument();
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const recordedLogs = [];
+    const logSpy = {
+        error(event, fields) {
+            recordedLogs.push({ event, fields: fields ?? {}, level: "error" });
+        },
+        info(event, fields) {
+            recordedLogs.push({ event, fields: fields ?? {}, level: "info" });
+        },
+        trace(event, fields) {
+            recordedLogs.push({ event, fields: fields ?? {}, level: "trace" });
+        },
+        warn(event, fields) {
+            recordedLogs.push({ event, fields: fields ?? {}, level: "warn" });
+        },
+    };
+
+    // 1. Embedded PDF iframe enforces referrerPolicy="no-referrer" and restrictive feature-policy allow,
+    //    and emits pdf.load trace without leaking paths.
+    const stageHost = doc.createElement("div");
+    const globalStub = /** @type {any} */ ({
+        Blob,
+        URL: { createObjectURL: () => "blob:pdf-hardened-1", revokeObjectURL() {} },
+        atob: globalThis.atob,
+        btoa: globalThis.btoa,
+        document: doc,
+        location: { origin: "http://127.0.0.1:4173" },
+        navigator: { pdfViewerEnabled: true },
+        performance: { now: () => 200 },
+    });
+    const viewport = createPdfViewportController({
+        container: stageHost,
+        documentObject: doc,
+        file: { fileName: "secret-report.pdf", relativePath: "Private/secret-report.pdf", sizeBytes: 128 },
+        globalObject: globalStub,
+        log: /** @type {any} */ (logSpy),
+        transport: /** @type {any} */ ({
+            async invokePluginCommand() {
+                throw Object.assign(new Error("Failed reading /home/stefan/Private/secret-report.pdf"), {
+                    code: "wasm_trap",
+                });
+            },
+            async openFileExternally() {
+                throw Object.assign(new Error("Cannot launch C:\\Users\\Stefan\\secret-report.pdf"), {
+                    code: "os_open_denied",
+                });
+            },
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+            async revealFileInExplorer() {
+                throw Object.assign(new Error("Cannot reveal /home/stefan/Private/secret-report.pdf"), {
+                    code: "os_reveal_denied",
+                });
+            },
+        }),
+        ui: STRATOMICON_UI,
+        wasmEnabled: true,
+    });
+    t.after(() => viewport.dispose());
+    await flushMicrotasks();
+
+    const frame = stageHost.querySelector("iframe.app-pdf-frame");
+    assert.equal(frame !== null, true, "safe PDF URL must mount iframe");
+    assert.equal(frame.referrerPolicy, "no-referrer");
+    assert.equal(frame.getAttribute("referrerpolicy"), "no-referrer");
+    const allowAttr = String(frame.getAttribute("allow") ?? "");
+    assert.equal(allowAttr.includes("camera 'none'"), true);
+    assert.equal(allowAttr.includes("microphone 'none'"), true);
+    assert.equal(allowAttr.includes("geolocation 'none'"), true);
+
+    const loadTrace = recordedLogs.find((entry) => entry.event === "pdf.load" && entry.level === "trace");
+    assert.equal(loadTrace !== undefined, true, "must emit pdf.load trace");
+    assert.equal(typeof loadTrace.fields.duration_ms, "number");
+    assert.equal(JSON.stringify(loadTrace).includes("secret-report"), false);
+
+    // Trigger sanitized warn logs on external open & reveal & wasm inspection.
+    stageHost.querySelector('[data-action="open-externally"]')?.click();
+    stageHost.querySelector('[data-action="reveal-pdf"]')?.click();
+    await flushMicrotasks();
+    for (const eventName of ["pdf.wasm_inspect_failed", "pdf.open_externally_failed", "pdf.reveal_failed"]) {
+        const match = recordedLogs.find((entry) => entry.event === eventName);
+        assert.equal(match !== undefined, true, `expected warn log ${eventName}`);
+        assert.equal(typeof match.fields.code, "string");
+        assert.equal(JSON.stringify(match).includes("secret-report"), false, `${eventName} must not leak raw error.message paths`);
+        assert.equal(JSON.stringify(match).includes("Stefan"), false);
+    }
+
+    // 2. pdf_source_loader enforces Base64 length cap BEFORE atob AND rejects non-%PDF- HTML payloads before Blob creation.
+    let atobCalls = 0;
+    let blobsCreated = 0;
+    const loaderErrors = [];
+    let nextBase64Payload = "A".repeat(45_000_000);
+    const loader = createManagedPdfLoader({
+        documentObject: doc,
+        globalObject: /** @type {any} */ ({
+            Blob,
+            URL: {
+                createObjectURL() {
+                    blobsCreated += 1;
+                    return "blob:should-not-happen";
+                },
+                revokeObjectURL() {},
+            },
+            atob(input) {
+                atobCalls += 1;
+                return globalThis.atob(input);
+            },
+            document: doc,
+        }),
+        log: /** @type {any} */ (logSpy),
+        onError: (msg) => loaderErrors.push(msg),
+        transport: /** @type {any} */ ({
+            async readVaultFileBase64() {
+                return { bytesBase64: nextBase64Payload, mimeType: "application/pdf" };
+            },
+            resolveVaultFileUrl: () => null,
+        }),
+    });
+    t.after(() => loader.dispose());
+
+    loader.load("docs/oversized.pdf");
+    await flushMicrotasks();
+    assert.equal(atobCalls, 0, "oversized PDF Base64 must fail BEFORE calling atob");
+    assert.equal(blobsCreated, 0);
+    assert.equal(recordedLogs.some((entry) => entry.event === "pdf.fallback_size_limit"), true);
+
+    nextBase64Payload = Buffer.from("<html><script>alert(1)</script></html>", "utf8").toString("base64");
+    loader.load("docs/disguised-html.pdf");
+    await flushMicrotasks();
+    assert.equal(blobsCreated, 0, "HTML payload lacking %PDF- header must never become a same-origin Blob URL");
+    assert.equal(recordedLogs.some((entry) => entry.event === "pdf.invalid_magic_header"), true);
+
+    // 3. pdf_viewer_workspace revokes invalid systemFile descriptors (missing displayPath) and disposes overwritten panes.
+    const revokedBad = [];
+    const revokedPrior = [];
+    const workspace = createPdfViewerWorkspaceController({
+        context: /** @type {any} */ ({
+            files: null,
+            log: logSpy,
+            shell: { getVaultEpoch: () => 1, notify() {} },
+            signal: new AbortController().signal,
+            transport: {
+                async listPlugins() {
+                    return [];
+                },
+                async listVaultFiles() {
+                    return [];
+                },
+                resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+            },
+            ui: STRATOMICON_UI,
+        }),
+        documentObject: doc,
+        globalObject: globalStub,
+        onStateChanged() {},
+    });
+    t.after(() => workspace.dispose());
+
+    const makeWinShell = () => ({
+        setHeaderBadge() {},
+        setSubtitle() {},
+        setTitle() {},
+    });
+    workspace.mount({
+        container: doc.createElement("div"),
+        launchParams: {
+            systemFile: {
+                displayPath: "",
+                grantToken: "bad-pdf-launch",
+                async revoke() {
+                    revokedBad.push("launch");
+                },
+            },
+        },
+        restoredState: null,
+        windowId: "win-pdf-bad",
+        windowShell: makeWinShell(),
+    });
+    workspace.openSystemFile({
+        systemFile: {
+            displayPath: "",
+            grantToken: "bad-pdf-open",
+            async revoke() {
+                revokedBad.push("open");
+            },
+        },
+        windowId: "win-pdf-bad",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedBad, ["launch", "open"]);
+
+    workspace.mount({
+        container: doc.createElement("div"),
+        launchParams: {
+            systemFile: {
+                displayPath: "/tmp/one.pdf",
+                fileName: "one.pdf",
+                fileUrl: "stratomicon-plugin://localhost/system-file/pdf-tok-1",
+                grantToken: "pdf-tok-1",
+                mimeType: "application/pdf",
+                async revoke() {
+                    revokedPrior.push("pdf-tok-1");
+                },
+                sizeBytes: 64,
+            },
+        },
+        restoredState: null,
+        windowId: "win-pdf-dup",
+        windowShell: makeWinShell(),
+    });
+    workspace.mount({
+        container: doc.createElement("div"),
+        launchParams: { relativePath: "docs/two.pdf" },
+        restoredState: null,
+        windowId: "win-pdf-dup",
+        windowShell: makeWinShell(),
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedPrior, ["pdf-tok-1"]);
+
+    // 4. pdf_toolkit_panel emits pdf.transform trace on success and sanitized code (never raw error.message) on failure.
+    const toolkitHost = doc.createElement("div");
+    let failWrite = false;
+    const toolkit = createPdfToolkitController({
+        container: toolkitHost,
+        documentObject: doc,
+        files: /** @type {any} */ ({
+            async createBinaryVaultFile() {
+                if (failWrite) {
+                    throw Object.assign(new Error("Disk full writing /secret/vault/docs/out.pdf"), {
+                        code: "io_disk_full",
+                    });
+                }
+            },
+        }),
+        getKnownVaultPaths: () => ["docs/manual.pdf"],
+        getVaultEpoch: () => 1,
+        globalObject: globalStub,
+        log: /** @type {any} */ (logSpy),
+        transport: /** @type {any} */ ({
+            async invokePluginCommand() {
+                return {
+                    objectCount: 2,
+                    outputByteLength: SAMPLE_PDF_BYTES.byteLength,
+                    pageCount: 2,
+                    parts: [{ l: SAMPLE_PDF_BYTES.byteLength, o: 0, t: "slice" }],
+                };
+            },
+            async readVaultFileBase64() {
+                return { bytesBase64: SAMPLE_PDF_BASE64, mimeType: "application/pdf" };
+            },
+        }),
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => toolkit.dispose());
+
+    toolkit.update({
+        error: null,
+        file: { fileName: "manual.pdf", relativePath: "docs/manual.pdf", sizeBytes: SAMPLE_PDF_BYTES.byteLength },
+        loading: false,
+        report: createSampleInspection({ pageCount: 2 }),
+        wasmEnabled: true,
+    });
+    toolkitHost.querySelector('[data-action="extract-pages"]')?.click();
+    await flushMicrotasks();
+
+    const transformTrace = recordedLogs.find(
+        (entry) => entry.event === "pdf.transform" && entry.level === "trace"
+    );
+    assert.equal(transformTrace !== undefined, true, "must emit pdf.transform trace");
+    assert.equal(typeof transformTrace.fields.duration_ms, "number");
+    assert.equal(transformTrace.fields.operation, "extract");
+    assert.equal(transformTrace.fields.fileCount, 1);
+
+    failWrite = true;
+    toolkitHost.querySelector('[data-action="extract-pages"]')?.click();
+    await flushMicrotasks();
+    const failLog = recordedLogs.find((entry) => entry.event === "pdf.transform_failed");
+    assert.equal(failLog !== undefined, true);
+    assert.equal(failLog.fields.code, "io_disk_full");
+    assert.equal(JSON.stringify(failLog).includes("/secret/vault"), false, "pdf.transform_failed must never log raw paths");
+});

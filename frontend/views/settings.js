@@ -4,43 +4,63 @@
 /**
  * Shell-owned Settings modal controller (always available in bare skeleton mode).
  *
- * Core shell tabs (`Appearance`, `File handling`, `Local server`, `Plugins`) stay built into the
- * skeleton while plugins contribute their own option pages dynamically through `registerPluginSection`.
+ * General shell tabs (`Appearance`, `Vault & storage`, `Files & links`, `Context menu`,
+ * `Actions`, `Local server`, `Plugins`) stay built into the skeleton while Core and External
+ * plugins contribute option pages dynamically through `registerPluginSection`.
  */
 
 import { attachModalFocusTrap } from "../shared/dom.js";
+import { createActionsOverviewController } from "./actions_overview.js";
 import { createSettingsFileHandlingController } from "./file_handling.js";
 import { normalizeExternalPluginErrors, normalizeRuntimeErrorsMap } from "./plugins.js";
 import { createRadialMenuEditorController } from "./radial_menu_editor.js";
 import {
+    applyPluginPolicyUpdate,
+    applyWindowStateControls,
+    areExternalPluginErrorsEqual,
+    bindSettingsModalListeners,
+    formatSettingsError,
+    normalizeReducedMotionOption,
+    normalizeThemeOption,
+    resolveSettingsElements,
+    syncRestoreWorkspaceStateControls,
+} from "./settings_bindings.js";
+import {
     SETTINGS_TAB_TITLES,
-    bindSettingsNavKeyboard,
     buildPluginSettingsTabMap,
     createPluginSettingsSectionEntry,
+    normalizeSettingsTabId,
     renderPluginSettingsSections,
     resolveActiveSettingsTabButton,
+    resolveSettingsTabTitle,
     runSectionCleanup,
+    scrollActiveSettingsTabIntoView,
     syncBuiltInSettingsPanes,
 } from "./settings_nav.js";
 import { createSettingsPluginsActionsController } from "./settings_plugins_actions.js";
 import { createSettingsServerPaneController } from "./settings_server_pane.js";
+import { enhanceSwitchElement } from "./switch_helpers.js";
+import { createSettingsVaultStorageController } from "./vault_storage_settings.js";
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, getAvailableActions?: () => ReadonlyArray<Readonly<ShellActionSnapshot>>, getCustomContextMenus?: () => ContextMenusConfig | null, getVaultEpoch?: (() => number | null) | null, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onContextMenuModeChange?: (mode: "classic" | "radial_default" | "radial_trigger") => Promise<void> | void, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onPreviewRadialMenu?: ((items: Array<ContextMenuItem>) => void) | null, onRadialMarkingModeChange?: (enabled: boolean) => Promise<void> | void, onRadialMenuTriggerChange?: (trigger: string) => Promise<void> | void, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetContextMenus?: (() => Promise<ContextMenusSnapshot | null>) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onSaveContextMenus?: ((config: ContextMenusConfig) => Promise<ContextMenusSnapshot | null>) | null, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void, onWindowHoverFocusChange?: (enabled: boolean) => Promise<void> | void }} options Controller dependencies.
- * @returns {ShellSettingsController & { setPluginRuntimeErrors: (errorMap: Map<string, string> | Record<string, string> | null | undefined) => void, setReducedMotion: (mode: string) => void }}
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, getActionsCatalog?: (() => ReadonlyArray<Record<string, any>>) | null, getAvailableActions?: () => ReadonlyArray<Readonly<ShellActionSnapshot>>, getCustomContextMenus?: () => ContextMenusConfig | null, getVaultEpoch?: (() => number | null) | null, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onContextMenuModeChange?: (mode: "classic" | "radial_default" | "radial_trigger") => Promise<void> | void, onCopyText?: ((text: string) => Promise<boolean> | boolean) | null, onExecuteAction?: ((actionId: string) => Promise<boolean> | boolean) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onPreviewRadialMenu?: ((items: Array<ContextMenuItem>) => void) | null, onRadialMarkingModeChange?: (enabled: boolean) => Promise<void> | void, onRadialMenuTriggerChange?: (trigger: string) => Promise<void> | void, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetContextMenus?: (() => Promise<ContextMenusSnapshot | null>) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onSaveContextMenus?: ((config: ContextMenusConfig) => Promise<ContextMenusSnapshot | null>) | null, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void, onWindowHoverFocusChange?: (enabled: boolean) => Promise<void> | void, subscribeActionsCatalog?: ((listener: () => void) => (() => void)) | null }} options Controller dependencies.
+ * @returns {ShellSettingsController & { refreshVaultStorage: () => Promise<void>, setPluginRuntimeErrors: (errorMap: Map<string, string> | Record<string, string> | null | undefined) => void, setReducedMotion: (mode: string) => void }}
  */
 export function createShellSettingsController(options) {
     const {
         addListener,
         documentObject,
-        elements,
+        elements: rawElements,
+        getActionsCatalog = null,
         getAvailableActions = () => [],
         getCustomContextMenus = () => null,
         getVaultEpoch = null,
         isOverlayModalOpen = null,
         onConfirmAction = null,
         onContextMenuModeChange,
+        onCopyText = null,
+        onExecuteAction = null,
         onFileHandlersChanged,
         onLinkHandlersChanged,
         onLinkHandlersSync,
@@ -61,7 +81,10 @@ export function createShellSettingsController(options) {
         onWindowFrameChange,
         onWindowHeaderModeChange,
         onWindowHoverFocusChange,
+        subscribeActionsCatalog = null,
     } = options;
+
+    const elements = resolveSettingsElements(rawElements ?? {}, documentObject);
 
     /** @type {Array<() => void>} */
     const localDisposers = [];
@@ -78,6 +101,12 @@ export function createShellSettingsController(options) {
     const state = {
         activeTab: "appearance",
         allowExternalPlugins: false,
+        /** @type {"persistent" | "temp" | null} */
+        cacheClearingScope: null,
+        /** @type {string | null} */
+        cacheError: null,
+        /** @type {CacheStats | null} */
+        cacheStats: null,
         disposed: false,
         /** @type {Set<string>} */
         expandedPluginIds: new Set(),
@@ -90,15 +119,15 @@ export function createShellSettingsController(options) {
         fileHandlingSearchQuery: "",
         globalWasmEnabled: true,
         hasActiveVault: false,
-        /** @type {Array<LinkHandlerPreference>} */
-        linkHandlers: [],
-        /** @type {Map<string, string>} */
-        pluginRuntimeErrors: new Map(),
         /** @type {string | null} */
         imageTagStorageError: null,
         /** @type {"sidecar" | "embedded"} */
         imageTagStorageMode: "sidecar",
         imageTagStorageSaving: false,
+        /** @type {Array<LinkHandlerPreference>} */
+        linkHandlers: [],
+        /** @type {Map<string, string>} */
+        pluginRuntimeErrors: new Map(),
         /** @type {Array<import("./settings_nav.js").PluginSettingsSectionEntry>} */
         pluginSections: [],
         /** @type {Array<PluginDescriptor>} */
@@ -107,12 +136,6 @@ export function createShellSettingsController(options) {
         searchQuery: "",
         /** @type {ServerStatus | null} */
         serverStatus: null,
-        /** @type {"persistent" | "temp" | null} */
-        cacheClearingScope: null,
-        /** @type {string | null} */
-        cacheError: null,
-        /** @type {CacheStats | null} */
-        cacheStats: null,
         thumbnailCacheClearing: false,
         /** @type {string | null} */
         thumbnailLimitsError: null,
@@ -166,13 +189,31 @@ export function createShellSettingsController(options) {
             !state.disposed && isExternalWarningOpen() && !isExternalOverlayOpen(),
     });
 
+    const closeSettingsInternal = (restoreFocus) => {
+        pluginsActions.closeExternalPluginsWarning(false);
+        radialMenuEditor.discardChanges();
+        if (elements.settingsModal) {
+            elements.settingsModal.hidden = true;
+        }
+        onModalStateChange?.();
+        settingsTrap.deactivate(restoreFocus);
+    };
+
+    const closeSettings = () => closeSettingsInternal(true);
+
     const fileHandlingPane = createSettingsFileHandlingController({
         elements,
         formatError: formatSettingsError,
-        getVaultEpoch,
         onFileHandlersChanged,
         onLinkHandlersChanged,
         onLinkHandlersSync,
+        onNotify,
+        state,
+    });
+    const vaultStoragePane = createSettingsVaultStorageController({
+        elements,
+        formatError: formatSettingsError,
+        getVaultEpoch,
         onNotify,
         state,
     });
@@ -194,31 +235,66 @@ export function createShellSettingsController(options) {
         onResetContextMenus,
         onSaveContextMenus,
     });
+    const actionsOverview = createActionsOverviewController({
+        container: elements.actionsOverviewContainer ?? null,
+        documentObject,
+        formatError: formatSettingsError,
+        getActions: () =>
+            typeof getActionsCatalog === "function"
+                ? (getActionsCatalog() ?? [])
+                : (getAvailableActions?.() ?? []),
+        getPlugins: () => state.plugins,
+        onCloseSettings: (options) => closeSettingsInternal(options?.restoreFocus !== false),
+        onCopyText,
+        onExecuteAction,
+        onNotify,
+    });
 
-    const setActiveSettingsTab = (tabId) => {
+    if (typeof subscribeActionsCatalog === "function") {
+        const unsubscribeCatalog = subscribeActionsCatalog(() => {
+            if (!state.disposed && state.activeTab === "actions") {
+                actionsOverview.refresh();
+            }
+        });
+        if (typeof unsubscribeCatalog === "function") {
+            localDisposers.push(unsubscribeCatalog);
+        }
+    }
+
+    const setActiveSettingsTab = (rawTabId) => {
         if (state.disposed) {
             return;
         }
-        const pluginSection = state.pluginSections.find((entry) => entry.id === tabId) ?? null;
-        const isBuiltIn = SETTINGS_TAB_TITLES.has(tabId);
-        const normalized = isBuiltIn || pluginSection !== null ? tabId : "appearance";
+        const canonicalTabId = normalizeSettingsTabId(rawTabId);
+        const pluginSection =
+            state.pluginSections.find((entry) => entry.id === canonicalTabId) ?? null;
+        const isBuiltIn = SETTINGS_TAB_TITLES.has(canonicalTabId);
+        const normalized = isBuiltIn || pluginSection !== null ? canonicalTabId : "appearance";
         const resolvedPluginSection = isBuiltIn
             ? null
             : state.pluginSections.find((entry) => entry.id === normalized) ?? null;
         state.activeTab = normalized;
 
-        if (elements.settingsActiveTitle) {
-            elements.settingsActiveTitle.textContent =
-                SETTINGS_TAB_TITLES.get(normalized) ?? resolvedPluginSection?.title ?? "Settings";
-        }
         syncBuiltInSettingsPanes(elements, normalized);
         renderPluginSettingsSections(elements, state);
+        if (elements.settingsActiveTitle) {
+            elements.settingsActiveTitle.textContent = resolveSettingsTabTitle(
+                elements,
+                normalized,
+                resolvedPluginSection
+            );
+        }
+        scrollActiveSettingsTabIntoView(elements, state);
         syncRestoreWorkspaceStateControls(elements, state);
 
-        if (normalized === "context_menu") {
-            radialMenuEditor.refresh();
+        if (normalized === "vault_storage") {
+            void vaultStoragePane.refreshVaultStorage();
         } else if (normalized === "file_handling") {
             void fileHandlingPane.refreshFileHandlers();
+        } else if (normalized === "context_menu") {
+            radialMenuEditor.refresh();
+        } else if (normalized === "actions") {
+            actionsOverview.refresh();
         } else if (normalized === "server") {
             void serverPane.refreshServerStatus();
         } else if (normalized === "plugins") {
@@ -248,7 +324,12 @@ export function createShellSettingsController(options) {
             onModalStateChange?.();
         },
         onNotify,
-        onPluginsChanged,
+        async onPluginsChanged(plugins) {
+            await onPluginsChanged(plugins);
+            if (!state.disposed && state.activeTab === "actions") {
+                actionsOverview.refresh();
+            }
+        },
         onReloadPlugins,
         setActiveSettingsTab,
         state,
@@ -272,6 +353,7 @@ export function createShellSettingsController(options) {
         if (vaultTransitioned) {
             state.vaultContextRevision += 1;
             fileHandlingPane.invalidateRefresh();
+            vaultStoragePane.invalidateRefresh();
             state.cacheClearingScope = null;
             state.cacheError = null;
             state.cacheStats = null;
@@ -283,22 +365,12 @@ export function createShellSettingsController(options) {
             state.vaultWatchError = null;
             if (state.activeTab === "file_handling") {
                 void fileHandlingPane.refreshFileHandlers();
+            } else if (state.activeTab === "vault_storage") {
+                void vaultStoragePane.refreshVaultStorage();
             }
         }
         return vaultTransitioned;
     };
-
-    const closeSettingsInternal = (restoreFocus) => {
-        pluginsActions.closeExternalPluginsWarning(false);
-        radialMenuEditor.discardChanges();
-        if (elements.settingsModal) {
-            elements.settingsModal.hidden = true;
-        }
-        onModalStateChange?.();
-        settingsTrap.deactivate(restoreFocus);
-    };
-
-    const closeSettings = () => closeSettingsInternal(true);
 
     const openSettings = (tabId = state.activeTab) => {
         if (state.disposed) {
@@ -403,6 +475,7 @@ export function createShellSettingsController(options) {
             }
             state.disposed = true;
             state.transport = null;
+            actionsOverview.dispose();
             radialMenuEditor.dispose();
             closeSettingsInternal(false);
             externalWarningTrap.deactivate(false);
@@ -436,7 +509,29 @@ export function createShellSettingsController(options) {
         refreshLinkHandlers: fileHandlingPane.refreshLinkHandlers,
         refreshPluginsList: pluginsActions.refreshPluginsList,
         refreshServerStatus: serverPane.refreshServerStatus,
+        refreshVaultStorage: vaultStoragePane.refreshVaultStorage,
         registerPluginSection,
+        setCustomContextMenus(nextConfig) {
+            if (!state.disposed) {
+                radialMenuEditor.setCustomMenus(nextConfig ?? null);
+            }
+        },
+        setContextMenuMode(mode) {
+            if (state.disposed) {
+                return;
+            }
+            const normalized =
+                mode === "radial_default" || mode === "radial_trigger" ? mode : "classic";
+            if (elements.settingsContextMenuModeSelect) {
+                elements.settingsContextMenuModeSelect.value = normalized;
+            }
+            if (elements.settingsRadialMenuTriggerRow) {
+                elements.settingsRadialMenuTriggerRow.hidden = normalized !== "radial_trigger";
+            }
+            if (elements.settingsRadialMarkingModeRow) {
+                elements.settingsRadialMarkingModeRow.hidden = normalized === "classic";
+            }
+        },
         setExternalPluginErrors(entries) {
             if (state.disposed) {
                 return;
@@ -465,6 +560,19 @@ export function createShellSettingsController(options) {
                 fileHandlingPane.renderFileHandlers();
             }
         },
+        setImageTagStorage(mode, hasActiveVault, vaultKey) {
+            if (state.disposed) {
+                return;
+            }
+            applyVaultContextTransition(hasActiveVault, vaultKey);
+            state.imageTagStorageMode =
+                typeof mode === "string" && mode.trim().toLowerCase() === "embedded"
+                    ? "embedded"
+                    : "sidecar";
+            state.imageTagStorageSaving = false;
+            state.imageTagStorageError = null;
+            vaultStoragePane.renderVaultStorage();
+        },
         setLinkHandlers(entries) {
             if (!state.disposed) {
                 state.linkHandlers = Array.isArray(entries) ? entries : [];
@@ -487,6 +595,25 @@ export function createShellSettingsController(options) {
             if (!state.disposed) {
                 state.plugins = Array.isArray(plugins) ? plugins : [];
                 pluginsActions.renderPlugins();
+                if (state.activeTab === "actions") {
+                    actionsOverview.refresh();
+                }
+            }
+        },
+        setRadialMarkingMode(enabled) {
+            if (!state.disposed && elements.settingsRadialMarkingModeCheckbox) {
+                enhanceSwitchElement(elements.settingsRadialMarkingModeCheckbox);
+                elements.settingsRadialMarkingModeCheckbox.checked = Boolean(enabled);
+            }
+        },
+        setRadialMenuTrigger(trigger) {
+            if (
+                !state.disposed &&
+                elements.settingsRadialMenuTriggerSelect &&
+                typeof trigger === "string" &&
+                trigger.length > 0
+            ) {
+                elements.settingsRadialMenuTriggerSelect.value = trigger;
             }
         },
         setReducedMotion(mode) {
@@ -502,51 +629,7 @@ export function createShellSettingsController(options) {
             const transitioned = applyVaultContextTransition(hasActiveVault, vaultKey);
             syncRestoreWorkspaceStateControls(elements, state);
             if (transitioned) {
-                fileHandlingPane.renderFileHandlers();
-            }
-        },
-        setVaultExcludedPaths(patterns, hasActiveVault, vaultKey) {
-            if (state.disposed) {
-                return;
-            }
-            applyVaultContextTransition(hasActiveVault, vaultKey);
-            state.vaultExcludedPaths = Array.isArray(patterns)
-                ? patterns.filter((item) => typeof item === "string")
-                : [];
-            state.vaultExcludedPathsError = null;
-            fileHandlingPane.renderFileHandlers();
-        },
-        setImageTagStorage(mode, hasActiveVault, vaultKey) {
-            if (state.disposed) {
-                return;
-            }
-            applyVaultContextTransition(hasActiveVault, vaultKey);
-            state.imageTagStorageMode =
-                typeof mode === "string" && mode.trim().toLowerCase() === "embedded"
-                    ? "embedded"
-                    : "sidecar";
-            state.imageTagStorageSaving = false;
-            state.imageTagStorageError = null;
-            fileHandlingPane.renderFileHandlers();
-        },
-        setVaultWatchEnabled(enabled, hasActiveVault, vaultKey) {
-            if (state.disposed) {
-                return;
-            }
-            applyVaultContextTransition(hasActiveVault, vaultKey);
-            state.vaultWatchEnabled = Boolean(enabled);
-            state.vaultWatchSaving = false;
-            state.vaultWatchError = null;
-            fileHandlingPane.renderFileHandlers();
-        },
-        setVaultWatchSupported(supported) {
-            if (state.disposed) {
-                return;
-            }
-            const nextSupported = Boolean(supported);
-            if (nextSupported !== state.vaultWatchSupported) {
-                state.vaultWatchSupported = nextSupported;
-                fileHandlingPane.renderFileHandlers();
+                vaultStoragePane.renderVaultStorage();
             }
         },
         setTheme(theme) {
@@ -577,11 +660,42 @@ export function createShellSettingsController(options) {
             }
             if (changed) {
                 state.thumbnailLimitsError = null;
-                fileHandlingPane.renderFileHandlers();
+                vaultStoragePane.renderVaultStorage();
             }
         },
         setTransport(transport) {
             state.transport = state.disposed ? null : transport;
+        },
+        setVaultExcludedPaths(patterns, hasActiveVault, vaultKey) {
+            if (state.disposed) {
+                return;
+            }
+            applyVaultContextTransition(hasActiveVault, vaultKey);
+            state.vaultExcludedPaths = Array.isArray(patterns)
+                ? patterns.filter((item) => typeof item === "string")
+                : [];
+            state.vaultExcludedPathsError = null;
+            vaultStoragePane.renderVaultStorage();
+        },
+        setVaultWatchEnabled(enabled, hasActiveVault, vaultKey) {
+            if (state.disposed) {
+                return;
+            }
+            applyVaultContextTransition(hasActiveVault, vaultKey);
+            state.vaultWatchEnabled = Boolean(enabled);
+            state.vaultWatchSaving = false;
+            state.vaultWatchError = null;
+            vaultStoragePane.renderVaultStorage();
+        },
+        setVaultWatchSupported(supported) {
+            if (state.disposed) {
+                return;
+            }
+            const nextSupported = Boolean(supported);
+            if (nextSupported !== state.vaultWatchSupported) {
+                state.vaultWatchSupported = nextSupported;
+                vaultStoragePane.renderVaultStorage();
+            }
         },
         setWindowHeaderMode(mode) {
             if (!state.disposed && elements.settingsWindowHeaderModeSelect) {
@@ -589,44 +703,9 @@ export function createShellSettingsController(options) {
                     mode === "auto" ? "auto" : "pinned";
             }
         },
-        setCustomContextMenus(nextConfig) {
-            if (!state.disposed) {
-                radialMenuEditor.setCustomMenus(nextConfig ?? null);
-            }
-        },
-        setContextMenuMode(mode) {
-            if (state.disposed) {
-                return;
-            }
-            const normalized =
-                mode === "radial_default" || mode === "radial_trigger" ? mode : "classic";
-            if (elements.settingsContextMenuModeSelect) {
-                elements.settingsContextMenuModeSelect.value = normalized;
-            }
-            if (elements.settingsRadialMenuTriggerRow) {
-                elements.settingsRadialMenuTriggerRow.hidden = normalized !== "radial_trigger";
-            }
-            if (elements.settingsRadialMarkingModeRow) {
-                elements.settingsRadialMarkingModeRow.hidden = normalized === "classic";
-            }
-        },
-        setRadialMarkingMode(enabled) {
-            if (!state.disposed && elements.settingsRadialMarkingModeCheckbox) {
-                elements.settingsRadialMarkingModeCheckbox.checked = Boolean(enabled);
-            }
-        },
-        setRadialMenuTrigger(trigger) {
-            if (
-                !state.disposed &&
-                elements.settingsRadialMenuTriggerSelect &&
-                typeof trigger === "string" &&
-                trigger.length > 0
-            ) {
-                elements.settingsRadialMenuTriggerSelect.value = trigger;
-            }
-        },
         setWindowHoverFocus(enabled) {
             if (!state.disposed && elements.settingsWindowHoverFocusCheckbox) {
+                enhanceSwitchElement(elements.settingsWindowHoverFocusCheckbox);
                 elements.settingsWindowHoverFocusCheckbox.checked = Boolean(enabled);
             }
         },
@@ -636,266 +715,4 @@ export function createShellSettingsController(options) {
             }
         },
     };
-}
-
-/**
- * Applies external-plugin and global-WASM policy changes to state and returns true when mutated.
- * @param {Record<string, any>} state Settings controller state.
- * @param {{ allowExternalPlugins?: boolean, globalWasmEnabled?: boolean } | null | undefined} policy Policy snapshot.
- * @returns {boolean}
- */
-function applyPluginPolicyUpdate(state, policy) {
-    let changed = false;
-    if (
-        typeof policy?.allowExternalPlugins === "boolean" &&
-        policy.allowExternalPlugins !== state.allowExternalPlugins
-    ) {
-        state.allowExternalPlugins = policy.allowExternalPlugins;
-        changed = true;
-    }
-    if (
-        typeof policy?.globalWasmEnabled === "boolean" &&
-        policy.globalWasmEnabled !== state.globalWasmEnabled
-    ) {
-        state.globalWasmEnabled = policy.globalWasmEnabled;
-        changed = true;
-    }
-    return changed;
-}
-
-/**
- * Updates desktop window frame visibility and selector state from the active `WindowState`.
- * @param {Record<string, any>} elements Queried shell DOM elements.
- * @param {Record<string, any>} state Settings controller state.
- * @param {WindowState | null | undefined} windowState Current window chrome state.
- */
-function applyWindowStateControls(elements, state, windowState) {
-    state.windowAvailable = Boolean(windowState?.available);
-    if (elements.settingsWindowFrameRow) {
-        elements.settingsWindowFrameRow.hidden = !state.windowAvailable;
-    }
-    if (elements.settingsWindowFrameSelect && windowState?.frameMode) {
-        elements.settingsWindowFrameSelect.value =
-            windowState.frameMode === "native" ? "native" : "custom";
-    }
-}
-
-/**
- * Registers Settings modal navigation, ARIA tablist keys, appearance, workspace-state, server,
- * warning modal, and Escape listeners.
- * @param {Record<string, any>} context Bound settings listener dependencies.
- */
-function bindSettingsModalListeners(context) {
-    const {
-        bindListener,
-        closeSettings,
-        documentObject,
-        elements,
-        isOverlayModalOpen,
-        onContextMenuModeChange,
-        onRadialMarkingModeChange,
-        onRadialMenuTriggerChange,
-        onRebuildIndex,
-        onReducedMotionChange,
-        onResetWorkspaceState,
-        onRestoreWorkspaceStateChange,
-        onThemeChange,
-        onWindowFrameChange,
-        onWindowHeaderModeChange,
-        onWindowHoverFocusChange,
-        openSettings,
-        pluginsActions,
-        serverPane,
-        setActiveSettingsTab,
-        state,
-    } = context;
-
-    bindListener(elements.ribbonSettingsButton, "click", () => openSettings(state.activeTab));
-    bindListener(elements.settingsCloseButton, "click", closeSettings);
-    bindListener(elements.settingsModal, "click", (event) => {
-        if (event.target === elements.settingsModal) {
-            closeSettings();
-        }
-    });
-    bindSettingsNavKeyboard(bindListener, elements, documentObject, setActiveSettingsTab);
-    bindListener(elements.settingsTabAppearance, "click", () => setActiveSettingsTab("appearance"));
-    bindListener(elements.settingsTabContextMenu, "click", () =>
-        setActiveSettingsTab("context_menu")
-    );
-    bindListener(elements.settingsTabFileHandling, "click", () =>
-        setActiveSettingsTab("file_handling")
-    );
-    bindListener(elements.settingsTabServer, "click", () => setActiveSettingsTab("server"));
-    bindListener(elements.settingsTabPlugins, "click", () => setActiveSettingsTab("plugins"));
-    bindListener(elements.settingsThemeSelect, "change", () => {
-        onThemeChange(normalizeThemeOption(elements.settingsThemeSelect?.value));
-    });
-    bindListener(elements.settingsReducedMotionSelect, "change", () => {
-        void onReducedMotionChange?.(
-            normalizeReducedMotionOption(elements.settingsReducedMotionSelect?.value)
-        );
-    });
-    bindListener(elements.settingsWindowFrameSelect, "change", () => {
-        void onWindowFrameChange(
-            elements.settingsWindowFrameSelect.value === "native" ? "native" : "custom"
-        );
-    });
-    bindListener(elements.settingsWindowHeaderModeSelect, "change", () => {
-        const nextMode =
-            elements.settingsWindowHeaderModeSelect?.value === "auto" ? "auto" : "pinned";
-        void onWindowHeaderModeChange?.(nextMode);
-    });
-    bindListener(elements.settingsContextMenuModeSelect, "change", () => {
-        const raw = elements.settingsContextMenuModeSelect?.value;
-        const nextMode =
-            raw === "radial_default" || raw === "radial_trigger" ? raw : "classic";
-        if (elements.settingsRadialMenuTriggerRow) {
-            elements.settingsRadialMenuTriggerRow.hidden = nextMode !== "radial_trigger";
-        }
-        if (elements.settingsRadialMarkingModeRow) {
-            elements.settingsRadialMarkingModeRow.hidden = nextMode === "classic";
-        }
-        void onContextMenuModeChange?.(nextMode);
-    });
-    bindListener(elements.settingsRadialMenuTriggerSelect, "change", () => {
-        const nextTrigger = String(
-            elements.settingsRadialMenuTriggerSelect?.value ?? "ctrl+right-click"
-        );
-        void onRadialMenuTriggerChange?.(nextTrigger);
-    });
-    bindListener(elements.settingsRadialMarkingModeCheckbox, "change", () => {
-        const nextEnabled = Boolean(elements.settingsRadialMarkingModeCheckbox?.checked);
-        void onRadialMarkingModeChange?.(nextEnabled);
-    });
-    bindListener(elements.settingsWindowHoverFocusCheckbox, "change", () => {
-        const nextEnabled = Boolean(elements.settingsWindowHoverFocusCheckbox?.checked);
-        void onWindowHoverFocusChange?.(nextEnabled);
-    });
-    bindListener(elements.settingsRestoreWorkspaceStateCheckbox, "change", () => {
-        const nextEnabled = Boolean(elements.settingsRestoreWorkspaceStateCheckbox?.checked);
-        void onRestoreWorkspaceStateChange?.(nextEnabled);
-    });
-    bindListener(elements.settingsResetWorkspaceStateButton, "click", () => {
-        void onResetWorkspaceState?.();
-    });
-    bindListener(elements.settingsRebuildIndexButton, "click", () => {
-        if (!state.hasActiveVault || typeof onRebuildIndex !== "function") {
-            return;
-        }
-        const button = elements.settingsRebuildIndexButton;
-        if (button) {
-            button.disabled = true;
-        }
-        void Promise.resolve(onRebuildIndex()).finally(() => {
-            if (!state.disposed && button) {
-                button.disabled = !state.hasActiveVault;
-            }
-        });
-    });
-    bindListener(elements.serverToggleButton, "click", () => {
-        void serverPane.handleToggleEmbeddedServer();
-    });
-    bindListener(elements.serverAutoStartCheckbox, "change", () => {
-        void serverPane.handleToggleServerAutoStart(
-            Boolean(elements.serverAutoStartCheckbox.checked)
-        );
-    });
-    bindListener(elements.serverRemoteVaultSwitchCheckbox, "change", () => {
-        void serverPane.handleToggleRemoteVaultSwitch(
-            Boolean(elements.serverRemoteVaultSwitchCheckbox.checked)
-        );
-    });
-    bindListener(elements.serverBindForm, "submit", (event) => {
-        event.preventDefault();
-        void serverPane.handleSaveServerBindAddress();
-    });
-    bindListener(elements.externalPluginsWarningCancel, "click", () => {
-        pluginsActions.closeExternalPluginsWarning(true);
-    });
-    bindListener(elements.externalPluginsWarningConfirm, "click", () => {
-        pluginsActions.closeExternalPluginsWarning(true);
-        void pluginsActions.handleToggleAllowExternalPlugins(true);
-    });
-    bindListener(elements.externalPluginsWarningModal, "click", (event) => {
-        if (event.target === elements.externalPluginsWarningModal) {
-            pluginsActions.closeExternalPluginsWarning(true);
-        }
-    });
-    bindListener(documentObject, "keydown", (event) => {
-        if (event.defaultPrevented || event.key !== "Escape") {
-            return;
-        }
-        if (typeof isOverlayModalOpen === "function" && isOverlayModalOpen()) {
-            return;
-        }
-        if (elements.externalPluginsWarningModal && !elements.externalPluginsWarningModal.hidden) {
-            event.preventDefault();
-            event.stopImmediatePropagation?.();
-            pluginsActions.closeExternalPluginsWarning(true);
-            return;
-        }
-        if (elements.settingsModal && !elements.settingsModal.hidden) {
-            event.preventDefault();
-            event.stopImmediatePropagation?.();
-            closeSettings();
-        }
-    });
-}
-
-/**
- * Compares two normalized external plugin load-error lists for value equality.
- * @param {ReadonlyArray<ExternalPluginLoadError>} left Existing errors.
- * @param {ReadonlyArray<ExternalPluginLoadError>} right Incoming errors.
- * @returns {boolean}
- */
-function areExternalPluginErrorsEqual(left, right) {
-    if (left.length !== right.length) {
-        return false;
-    }
-    for (let i = 0; i < left.length; i += 1) {
-        const current = left[i];
-        const next = right[i];
-        if (
-            current.candidateName !== next.candidateName ||
-            current.errorCode !== next.errorCode ||
-            current.pluginId !== next.pluginId ||
-            current.reason !== next.reason ||
-            current.version !== next.version
-        ) {
-            return false;
-        }
-    }
-    return true;
-}
-
-function formatSettingsError(error) {
-    return error instanceof Error && error.message.length > 0 ? error.message : "Operation failed.";
-}
-
-function normalizeReducedMotionOption(mode) {
-    return mode === "reduce" || mode === "no-preference" ? mode : "system";
-}
-
-function normalizeThemeOption(theme) {
-    return theme === "light" || theme === "system" ? theme : "dark";
-}
-
-/**
- * Synchronizes the Restore/Reset workspace state controls with active-vault availability.
- * @param {Record<string, any>} elements Queried shell DOM elements.
- * @param {Record<string, any>} state Settings controller state.
- */
-function syncRestoreWorkspaceStateControls(elements, state) {
-    if (elements.settingsRestoreWorkspaceStateCheckbox) {
-        elements.settingsRestoreWorkspaceStateCheckbox.checked = Boolean(
-            state.restoreWorkspaceState
-        );
-        elements.settingsRestoreWorkspaceStateCheckbox.disabled = !state.hasActiveVault;
-    }
-    if (elements.settingsResetWorkspaceStateButton) {
-        elements.settingsResetWorkspaceStateButton.disabled = !state.hasActiveVault;
-    }
-    if (elements.settingsRebuildIndexButton) {
-        elements.settingsRebuildIndexButton.disabled = !state.hasActiveVault;
-    }
 }

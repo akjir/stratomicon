@@ -27,6 +27,9 @@ import { dispatchScopedPluginCall } from "./sandbox_dispatch.js";
 import { createScopedPluginSecretsApi } from "./sandbox_secrets.js";
 import { createScopedPluginSystemFsApi } from "./sandbox_system_fs.js";
 
+/** @type {Set<Readonly<PluginMediaUrlPool>>} */
+const ACTIVE_PLUGIN_MEDIA_URL_POOLS = new Set();
+
 /** @type {ReadonlyArray<readonly [string, (rawTransport: Record<string, any>, ...args: Array<any>) => Promise<any>]>} */
 const OPTIONAL_FILE_READ_METHODS = Object.freeze([
     ["getChangeGroup", (rawTransport, changeGroupId) => rawTransport.getChangeGroup(changeGroupId)],
@@ -406,8 +409,10 @@ export function createScopedPluginFilesApi(scopedTransport, plugin, options = {}
             typeof scopedTransport.pluginCreateBinaryVaultFile === "function"
                 ? scopedTransport.pluginCreateBinaryVaultFile(pluginId, relativePath, bytesBase64)
                 : missingMethodError("pluginCreateBinaryVaultFile"),
-        createMediaUrlPool: (poolOptions = {}) =>
-            createPluginMediaUrlPool({
+        createMediaUrlPool: (poolOptions = {}) => {
+            /** @type {Readonly<PluginMediaUrlPool> | null} */
+            let trackedPool = null;
+            const pool = createPluginMediaUrlPool({
                 globalObject,
                 lifecycleSignal,
                 poolOptions,
@@ -422,7 +427,18 @@ export function createScopedPluginFilesApi(scopedTransport, plugin, options = {}
                         ? (relativePath) =>
                               scopedTransport.resolveVaultFileUrl?.(relativePath) ?? null
                         : null,
-            }),
+                unregisterCleanup: () => {
+                    if (trackedPool !== null) {
+                        ACTIVE_PLUGIN_MEDIA_URL_POOLS.delete(trackedPool);
+                    }
+                },
+            });
+            trackedPool = pool;
+            if (!lifecycleSignal?.aborted && !poolOptions?.signal?.aborted) {
+                ACTIVE_PLUGIN_MEDIA_URL_POOLS.add(pool);
+            }
+            return pool;
+        },
         createRawTextFile: (relativePath, content = "") =>
             scopedTransport.pluginCreateRawTextFile(pluginId, relativePath, content),
         deleteFolder: (relativePath, deleteOptions = {}) =>
@@ -487,6 +503,25 @@ export function createScopedPluginTransport(rawTransport, plugin, getLivePluginD
 }
 
 /**
+ * Returns aggregate active media URL pool count and tracked Blob URL count for host diagnostics.
+ * @returns {Readonly<{ activeBlobUrls: number, poolCount: number }>}
+ */
+export function getActivePluginMediaUrlPoolStats() {
+    let activeBlobUrls = 0;
+    for (const pool of ACTIVE_PLUGIN_MEDIA_URL_POOLS) {
+        try {
+            activeBlobUrls += pool.getStats().activeBlobUrls;
+        } catch {
+            // Isolate stats errors on individual pools.
+        }
+    }
+    return Object.freeze({
+        activeBlobUrls,
+        poolCount: ACTIVE_PLUGIN_MEDIA_URL_POOLS.size,
+    });
+}
+
+/**
  * Returns true when `eventName` is a Shell-owned or Core-mirror event topic that plugins must not forge.
  * Pass `{ external: true }` at external-plugin RPC boundaries to block all `logging:*` topics
  * including the Core-only `logging:changed` broadcast.
@@ -512,6 +547,20 @@ export function isReservedShellEventTopic(eventName, options = {}) {
         }
     }
     return false;
+}
+
+/**
+ * Invokes `trimMemory()` across every live host-realm `context.files.createMediaUrlPool()` instance
+ * to revoke cached full-resolution media Blob URLs during host memory trimming.
+ */
+export function trimAllPluginMediaUrlPools() {
+    for (const pool of [...ACTIVE_PLUGIN_MEDIA_URL_POOLS]) {
+        try {
+            pool.trimMemory();
+        } catch {
+            // Isolate individual media URL pool trim failures.
+        }
+    }
 }
 
 /**

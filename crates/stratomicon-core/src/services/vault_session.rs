@@ -24,7 +24,7 @@ use crate::fs_util::{
 };
 use crate::history::HistoryStore;
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction};
-use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::logging::{LogLevel, LogSource, LogSubsystem, PerfTraceSpan};
 use crate::nom::IndexStats;
 use crate::runtime::{CoreSession, CoreVaultPhase, RuntimeMode, VaultPath};
 use crate::settings::{delete_regular_file_checked, SettingsService, LOCAL_SETTINGS_FILE_NAME};
@@ -319,6 +319,7 @@ impl VaultSession {
             vault.files().exclusions().fingerprint() != built.exclusion_fingerprint()
         });
         let needs_catchup_sync = content_changed || exclusions_changed;
+        let log_queue = logging.deferred_queue();
         let commit_result = {
             let vault = self.active.as_mut().ok_or(CoreError::VaultNotOpen)?;
             let (files, index, _history) = vault.parts_mut();
@@ -334,6 +335,7 @@ impl VaultSession {
                             files.root_directory(),
                             plugins.ruleset_registry(),
                             files.exclusions(),
+                            Some(&log_queue),
                         )
                     } else {
                         Ok(built.stats().clone())
@@ -745,7 +747,8 @@ impl VaultSession {
         };
 
         let open_epoch = self.session.vault_epoch();
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let duration_ms = elapsed_us / 1_000;
         let mut sink = EventLogSink::new(
             deps.events,
             deps.logging.store_mut(),
@@ -772,6 +775,24 @@ impl VaultSession {
                     "index_status".to_owned(),
                     snapshot.index_health.status.as_str().to_owned(),
                 );
+            },
+        );
+        sink.record_log_lazy(
+            LogLevel::Trace,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "vault.open.trace",
+            None,
+            |fields| {
+                fields.insert(
+                    "duration_ms".to_owned(),
+                    crate::logging::format_duration_ms(elapsed_us),
+                );
+                fields.insert("duration_us".to_owned(), elapsed_us.to_string());
+                fields.insert(
+                    "entities".to_owned(),
+                    snapshot.stats.entity_count.to_string(),
+                );
+                fields.insert("files".to_owned(), snapshot.files.len().to_string());
             },
         );
         if stream_switched && !recorded_open {
@@ -1180,6 +1201,7 @@ impl VaultSession {
             vault_epoch,
             vault.files_arc(),
             vault.index().read_pool_arc(),
+            Some(logging.deferred_queue()),
         );
 
         let mut sink = EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
@@ -1256,7 +1278,8 @@ impl VaultSession {
         true
     }
 
-    /// Releases reclaimable runtime caches (WASM LRU cache and `SQLite` page cache).
+    /// Releases reclaimable runtime caches (WASM LRU cache, history manifest cache, and `SQLite`
+    /// page cache).
     ///
     /// # Errors
     ///
@@ -1268,9 +1291,13 @@ impl VaultSession {
         logging: &mut LogService,
         active_source: MutationSource,
     ) -> Result<MemoryTrimReport, CoreError> {
+        let trace_span = PerfTraceSpan::start(&logging.store_mut().filter_gate());
         let cleared_wasm_modules = plugins.cached_wasm_module_count();
         plugins.clear_wasm_cache();
+        let mut trimmed_history = false;
         let trimmed_index = if let Some(vault) = self.active.as_mut() {
+            vault.history_mut().trim_memory();
+            trimmed_history = true;
             if vault.index().is_degraded() {
                 false
             } else {
@@ -1296,9 +1323,28 @@ impl VaultSession {
                     "cleared_wasm_modules".to_owned(),
                     cleared_wasm_modules.to_string(),
                 );
+                fields.insert("trimmed_history".to_owned(), trimmed_history.to_string());
                 fields.insert("trimmed_index".to_owned(), trimmed_index.to_string());
             },
         );
+        trace_span.finish_with(|duration_us, duration_ms| {
+            sink.record_log_lazy(
+                LogLevel::Trace,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "vault.trim_memory",
+                None,
+                |fields| {
+                    fields.insert(
+                        "cleared_wasm_modules".to_owned(),
+                        cleared_wasm_modules.to_string(),
+                    );
+                    fields.insert("duration_ms".to_owned(), duration_ms);
+                    fields.insert("duration_us".to_owned(), duration_us.to_string());
+                    fields.insert("trimmed_history".to_owned(), trimmed_history.to_string());
+                    fields.insert("trimmed_index".to_owned(), trimmed_index.to_string());
+                },
+            );
+        });
         Ok(MemoryTrimReport {
             cleared_wasm_modules,
             trimmed_index,
@@ -1541,22 +1587,21 @@ impl VaultSession {
             }
         }
 
-        let external_count = {
+        let external_result = {
             let mut sink = EventLogSink::new(
                 deps.events,
                 deps.logging.store_mut(),
                 pre_open_epoch,
                 deps.active_source,
             );
-            match deps
-                .plugins
+            deps.plugins
                 .load_external_plugins_dir(&external_plugins_dir, &mut sink)
-            {
-                Ok(count) => count,
-                Err(error) => {
-                    rollback_failed_vault_open(deps, pre_open_epoch);
-                    return Err(error);
-                }
+        };
+        let external_count = match external_result {
+            Ok(count) => count,
+            Err(error) => {
+                rollback_failed_vault_open(deps, pre_open_epoch);
+                return Err(error);
             }
         };
         let _ = deps.plugins.sync_policy_from_settings(deps.settings);
@@ -1584,12 +1629,14 @@ impl VaultSession {
         let exclusions = std::sync::Arc::new(deps.settings.vault_exclusion_rules());
         let runtime_state_target =
             resolve_vault_runtime_state_target(deps.settings, deps.storage_layout, vault_id);
+        let deferred_log_queue = deps.logging.deferred_queue();
         let (opened, recovery) = match OpenVault::open_with_exclusions(
             validated.as_str(),
             runtime_state_target,
             &seeds,
             deps.plugins.ruleset_registry(),
             exclusions,
+            Some(&deferred_log_queue),
         ) {
             Ok(pair) => pair,
             Err(error) => {
@@ -1641,8 +1688,12 @@ impl VaultSession {
         }
         self.session.mark_vault_open(opened_vault_path);
         let open_epoch = self.session.vault_epoch();
-        self.read_handle
-            .publish_active_vault(open_epoch, files_arc, read_pool_arc);
+        self.read_handle.publish_active_vault(
+            open_epoch,
+            files_arc,
+            read_pool_arc,
+            Some(deferred_log_queue),
+        );
         if let Some(cache) = &self.cache {
             cache.sync_vault_epoch(open_epoch);
             cache.bump_plugin_generation();
@@ -2106,13 +2157,15 @@ fn rollback_failed_vault_open(deps: &mut VaultLifecycleDeps<'_>, vault_epoch: u6
     let _ = deps.plugins.clear_external_plugins();
     deps.settings.detach_vault();
     let _ = deps.plugins.sync_policy_from_settings(deps.settings);
-    let mut sink = EventLogSink::new(
-        deps.events,
-        deps.logging.store_mut(),
-        vault_epoch,
-        deps.active_source,
-    );
-    deps.plugins.sync_active_rulesets(None, &mut sink);
+    {
+        let mut sink = EventLogSink::new(
+            deps.events,
+            deps.logging.store_mut(),
+            vault_epoch,
+            deps.active_source,
+        );
+        deps.plugins.sync_active_rulesets(None, &mut sink);
+    }
     let _ = deps.logging.set_vault_context_with_id(None, None);
 }
 

@@ -5,6 +5,7 @@
  * Per-window runtime state factory, reset, and folder-rename path rewrite helpers for `app-docs`.
  */
 
+import { cancelRuntimeTimer } from "./app_docs_runtime.js";
 import { syncRawActiveLineHighlight } from "./raw_editor.js";
 import { createRawWrapMeasureCache, resetRawWrapMeasureCache } from "./raw_editor_wrap.js";
 import { parentFolderPath, rewriteFolderPrefix } from "./workspace_helpers.js";
@@ -168,8 +169,9 @@ export function isPaneRuntimeEmpty(pane) {
  * Clears timers, active drags, plugin hosts, rename state, and document/file state on one window
  * without detaching its DOM container.
  * @param {AppBasePaneRuntimeExtended} pane Target window runtime.
+ * @param {import("./workspace_types.js").AppBaseRuntime | null} [runtime] Optional workspace runtime for scoped timer cancellation.
  */
-export function resetPaneRuntimeState(pane) {
+export function resetPaneRuntimeState(pane, runtime = null) {
     pane.blockDragController?.cancel();
     pane.fileDragController?.cancel();
     if (pane.documentUnsubscribe !== null) {
@@ -183,15 +185,15 @@ export function resetPaneRuntimeState(pane) {
         previousDoc.release(pane.viewId);
     }
     if (pane.autoSaveTimerId !== null) {
-        clearTimeout(pane.autoSaveTimerId);
+        cancelRuntimeTimer(runtime, pane.autoSaveTimerId);
         pane.autoSaveTimerId = null;
     }
     if (pane.rawValidationTimerId !== null) {
-        clearTimeout(pane.rawValidationTimerId);
+        cancelRuntimeTimer(runtime, pane.rawValidationTimerId);
         pane.rawValidationTimerId = null;
     }
     if (pane.wordCountTimerId !== null && pane.wordCountTimerId !== undefined) {
-        clearTimeout(pane.wordCountTimerId);
+        cancelRuntimeTimer(runtime, pane.wordCountTimerId);
         pane.wordCountTimerId = null;
     }
     pane.wordCountPending = false;
@@ -203,7 +205,7 @@ export function resetPaneRuntimeState(pane) {
     pane.displayRenderPromise = null;
     pane.inlineBlurState.pendingTask = null;
     if (pane.inlineBlurState.pendingTimerId !== null) {
-        clearTimeout(pane.inlineBlurState.pendingTimerId);
+        cancelRuntimeTimer(runtime, pane.inlineBlurState.pendingTimerId);
         pane.inlineBlurState.pendingTimerId = null;
     }
     if (pane.activeDisplayView !== null) {

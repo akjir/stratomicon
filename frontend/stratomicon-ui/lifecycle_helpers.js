@@ -411,6 +411,27 @@ export function defineNomElement(tagName, spec, globalObject = globalThis) {
             mountOrUpdateHost(this, state, false);
         }
 
+        trimMemory() {
+            const state = states.get(this);
+            if (!state || !state.context) {
+                return;
+            }
+            if (typeof state.mounted?.trimMemory === "function") {
+                try {
+                    state.mounted.trimMemory();
+                } catch {
+                    // Isolate mounted handle trimMemory errors.
+                }
+            }
+            if (typeof spec.trimMemory === "function") {
+                try {
+                    spec.trimMemory(this, state.context);
+                } catch {
+                    // Isolate spec trimMemory hook errors.
+                }
+            }
+        }
+
         /** @param {any} nextNomContext */
         updateNomContext(nextNomContext) {
             const state = states.get(this);

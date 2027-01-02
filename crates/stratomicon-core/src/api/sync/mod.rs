@@ -12,12 +12,16 @@ mod baseline_reconcile;
 mod strategy_exec;
 
 use std::collections::BTreeMap;
+use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::sync::Arc;
 
+use stratomicon_library::PathExclusionSet;
 use stratomicon_plugin::{
     has_nom_extension, PluginSyncReconcileRequest, ResolvedSyncRules, SyncDecision, SyncRuleSpec,
     SyncStrategy,
 };
 
+use crate::api::webdav_sync::SyncStatusEnrichmentInputs;
 use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, MutationSource};
@@ -37,6 +41,53 @@ use crate::sync::resolution::{
 use crate::sync::store::{extract_nom_baseline_metadata, SyncLocalStore};
 
 use self::strategy_exec::{read_optional_vault_bytes, ConflictExecutionContext};
+
+/// Prepared off-lock sync status handle executing baseline/conflict manifest reads and OS keyring
+/// availability probing outside `Mutex<CoreApi>`.
+pub struct PreparedSyncStatusRead {
+    enrichment: SyncStatusEnrichmentInputs,
+    exclusions: Arc<PathExclusionSet>,
+    sync_store: SyncLocalStore,
+}
+
+impl PreparedSyncStatusRead {
+    /// Reads `baseline.json`/`conflicts.json` and probes `WebDAV` credentials completely off-lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when loading persisted sync manifests fails.
+    pub fn execute_off_lock(self) -> Result<SyncStatusSnapshot, SyncError> {
+        let mut status = self.sync_store.status_snapshot(&self.exclusions)?;
+        let configured = !self.enrichment.config.endpoint_url.trim().is_empty();
+        let has_credentials = self
+            .enrichment
+            .sync_credentials
+            .has_credentials_with_probe(&self.enrichment.vault_key, configured)
+            .unwrap_or(false);
+        status.configured = configured;
+        status.credential_storage = self
+            .enrichment
+            .sync_credentials
+            .storage_status(&self.enrichment.vault_key);
+        status.enabled = self.enrichment.config.enabled;
+        status.has_credentials = has_credentials;
+        status.last_error = self.enrichment.last_error;
+        status.sync_in_progress = self.enrichment.sync_in_progress;
+        status.sync_interval_seconds = self.enrichment.config.sync_interval_seconds;
+        status.sync_mode = self.enrichment.config.sync_mode;
+        Ok(status)
+    }
+}
+
+impl Debug for PreparedSyncStatusRead {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("PreparedSyncStatusRead")
+            .field("sync_in_progress", &self.enrichment.sync_in_progress)
+            .field("vault_key", &self.enrichment.vault_key)
+            .finish_non_exhaustive()
+    }
+}
 
 impl CoreApi {
     /// Removes one resolved synchronization conflict by `conflict_id` from `.stratomicon/sync/conflicts.json`
@@ -218,13 +269,30 @@ impl CoreApi {
     ///
     /// Returns [`SyncError`] when no vault is open or reading `.stratomicon/sync/` fails.
     pub fn get_sync_status(&self) -> Result<SyncStatusSnapshot, SyncError> {
+        self.prepare_get_sync_status()?.execute_off_lock()
+    }
+
+    /// Captures lightweight store/config/credential handles under a brief read lock so transport
+    /// bridges can read sync manifests and probe OS keyring status completely off `Mutex<CoreApi>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when no vault is open.
+    pub fn prepare_get_sync_status(&self) -> Result<PreparedSyncStatusRead, SyncError> {
         let exclusions = self
             .vault_session
             .open_vault_ref()?
             .files()
             .exclusions_arc();
-        let base = self.sync_store()?.status_snapshot(&exclusions)?;
-        self.enrich_sync_status(base).map_err(SyncError::Core)
+        let sync_store = self.sync_store()?.clone();
+        let enrichment = self
+            .capture_sync_status_enrichment_inputs()
+            .map_err(SyncError::Core)?;
+        Ok(PreparedSyncStatusRead {
+            enrichment,
+            exclusions,
+            sync_store,
+        })
     }
 
     /// Invokes an active plugin's byte-based `on_sync_conflict` hook under active trust/WASM policy.

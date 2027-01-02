@@ -233,8 +233,20 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
 
     const playbackRow = documentObject.createElement("div");
     playbackRow.className = "video-block-toggles-row";
-    const loopToggle = buildBlockCheckboxControl(documentObject, "Loop playback", fields.loop);
-    const mutedToggle = buildBlockCheckboxControl(documentObject, "Start muted", fields.muted);
+    const loopToggle = buildBlockCheckboxControl(
+        documentObject,
+        "Loop playback",
+        fields.loop,
+        ui,
+        getContext()?.signal ?? null
+    );
+    const mutedToggle = buildBlockCheckboxControl(
+        documentObject,
+        "Start muted",
+        fields.muted,
+        ui,
+        getContext()?.signal ?? null
+    );
     playbackRow.append(loopToggle.label, mutedToggle.label);
 
     const notifyDraftChanged = () => {

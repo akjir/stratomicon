@@ -22,6 +22,7 @@ import {
     TABLE_BLOCK_TAG_NAME,
     disposePluginRuntime,
     registerNomComponents,
+    trimPluginMemory,
 } from "../../plugins/core/app-table/ui/app-table.js";
 import { mountQueryTableEditorView } from "../../plugins/core/app-table/ui/query_table_editor_view.js";
 import { createStarterQueryTableSpec } from "../../plugins/core/app-table/ui/query_table_model.js";
@@ -131,6 +132,7 @@ function makeTableBlockContext(documentObject, globalObject, overrides = {}) {
         chromes,
         commitModes,
         context: Object.freeze({
+            clipboard: overrides.clipboard ?? null,
             config: {},
             handler: { appliesTo: ["*"], directive: APP_TABLE_BLOCK_DIRECTIVE, priority: 100, tagName: "stratomicon-table-block" },
             log: overrides.log ?? {},
@@ -2466,4 +2468,278 @@ test("StratomiconQueryTableBlock shares listPlugins cache across blocks, filters
         4,
         "disposePluginRuntime must invalidate shared listPlugins cache for reloaded components"
     );
+});
+
+test("app-table fixes query edit sync/stale nom closure, supports trimMemory/trimPluginMemory, delegates resting/query clicks, contains layout/paint, catches grip clipboard errors, and emits table.query.execute trace", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    registerNomComponents(globalObject);
+    t.after(() => disposePluginRuntime());
+
+    // 1. app-table.css enforces contain: layout paint on .table-block-resting and .query-table-resting.
+    const cssText = readFileSync(APP_TABLE_CSS_URL, "utf8");
+    assert.equal(
+        /\.table-block-resting,\s*\.query-table-resting\s*\{[\s\S]*?contain:\s*layout paint;/.test(
+            cssText
+        ),
+        true,
+        "app-table.css must set contain: layout paint on resting table/query blocks"
+    );
+
+    // 2. Resting <stratomicon-table-block> delegates clicks via <table> (0 per-cell listeners) and preserves header/body cell editing.
+    const TableCtor = globalObject.customElements.get(TABLE_BLOCK_TAG_NAME);
+    const tableEl = new TableCtor();
+    tableEl.ownerDocument = documentObject;
+    const startEditHints = [];
+    const restingBlock = {
+        children: [
+            { arguments: [{ kind: "quoted", value: "A" }, { kind: "quoted", value: "B" }], kind: "field", name: "header" },
+            { arguments: [{ kind: "quoted", value: "r0c0" }, { kind: "quoted", value: "r0c1" }], kind: "field", name: "row" },
+            { arguments: [{ kind: "quoted", value: "r1c0" }, { kind: "quoted", value: "r1c1" }], kind: "field", name: "row" },
+        ],
+        directive: APP_TABLE_BLOCK_DIRECTIVE,
+        id: "tblDelRest1",
+        modified: "2026-12-30T00:00:00Z",
+    };
+    const tableBundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: restingBlock,
+            isEditing: false,
+            onStartEdit: (hint) => startEditHints.push(hint),
+            readOnly: false,
+        },
+    });
+    tableEl.setPluginContext(tableBundle.context);
+
+    const headerCells = tableEl.querySelectorAll("th.table-block-th");
+    const bodyCells = tableEl.querySelectorAll("td.table-block-td");
+    assert.equal(headerCells.length, 2);
+    assert.equal(bodyCells.length, 4);
+    for (const cell of [...headerCells, ...bodyCells]) {
+        assert.equal(
+            (cell.listeners.get("click:bubble")?.size ?? 0),
+            0,
+            "resting table cells must not register individual click listeners"
+        );
+    }
+    headerCells[1].click();
+    bodyCells[3].click();
+    assert.deepEqual(startEditHints, [
+        { col: 1, row: 0, section: "header" },
+        { col: 1, row: 1, section: "body" },
+    ]);
+
+    // 3. table_grip_menus catches rejected clipboard.write() / clipboard.read(), logs sanitized table.clipboard_failed, and surfaces Sentence-case notice.
+    const gripWarnings = [];
+    const editTableEl = new TableCtor();
+    editTableEl.ownerDocument = documentObject;
+    const rejectingClipboard = {
+        getInfo: () => ({ hasContent: true, types: ["plugin:app-table/column", "plugin:app-table/row"] }),
+        async read() {
+            throw Object.assign(new Error("Clipboard read denied on /secret/path"), {
+                code: "clipboard_denied",
+            });
+        },
+        async write() {
+            throw Object.assign(new Error("Clipboard write denied on /secret/path"), {
+                code: "clipboard_write_denied",
+            });
+        },
+    };
+    const gripBundle = makeTableBlockContext(documentObject, globalObject, {
+        clipboard: rejectingClipboard,
+        log: /** @type {any} */ ({
+            warn(event, fields, message) {
+                gripWarnings.push({ event, fields, message });
+            },
+        }),
+        nom: {
+            block: restingBlock,
+            isEditing: true,
+            readOnly: false,
+        },
+    });
+    editTableEl.setPluginContext(gripBundle.context);
+
+    // Column copy rejection + paste rejection.
+    editTableEl.querySelector('button[data-col-grip="0"]')?.click();
+    const colMenu = editTableEl.querySelector('[data-table-menu="col-0"]');
+    assert.equal(colMenu !== null, true);
+    Array.from(colMenu.querySelectorAll(".table-grip-menu-item"))
+        .find((btn) => btn.textContent === "Copy column")
+        ?.click();
+    await flushMicrotasks();
+
+    const noticeEl = editTableEl.querySelector(".table-editor-notice");
+    assert.equal(noticeEl !== null && noticeEl.hidden === false, true);
+    assert.equal(noticeEl.textContent, "Could not copy column to clipboard.");
+
+    editTableEl.querySelector('button[data-col-grip="0"]')?.click();
+    const colMenu2 = editTableEl.querySelector('[data-table-menu="col-0"]');
+    Array.from(colMenu2.querySelectorAll(".table-grip-menu-item"))
+        .find((btn) => btn.textContent === "Paste column right")
+        ?.click();
+    await flushMicrotasks();
+    assert.equal(noticeEl.textContent, "Could not paste column from clipboard.");
+
+    // Row copy rejection + paste rejection.
+    editTableEl.querySelector('button[data-row-grip="0"]')?.click();
+    const rowMenu = editTableEl.querySelector('[data-table-menu="row-0"]');
+    assert.equal(rowMenu !== null, true);
+    Array.from(rowMenu.querySelectorAll(".table-grip-menu-item"))
+        .find((btn) => btn.textContent === "Copy row")
+        ?.click();
+    await flushMicrotasks();
+    assert.equal(noticeEl.textContent, "Could not copy row to clipboard.");
+
+    editTableEl.querySelector('button[data-row-grip="0"]')?.click();
+    const rowMenu2 = editTableEl.querySelector('[data-table-menu="row-0"]');
+    Array.from(rowMenu2.querySelectorAll(".table-grip-menu-item"))
+        .find((btn) => btn.textContent === "Paste row below")
+        ?.click();
+    await flushMicrotasks();
+    assert.equal(noticeEl.textContent, "Could not paste row from clipboard.");
+
+    assert.equal(gripWarnings.length, 4);
+    assert.deepEqual(
+        gripWarnings.map((entry) => entry.fields.action),
+        ["copy_column", "paste_column", "copy_row", "paste_row"]
+    );
+    assert.equal(JSON.stringify(gripWarnings).includes("/secret/path"), false);
+
+    // 4. <stratomicon-query-table-block>:
+    //    - fresh edit seeding & onSpecChange keep #mountedEditBlock synced and invoke latest nom.onInputBlock (no stale closure)
+    //    - delegated tbody entity-link clicks (0 per-row click listeners)
+    //    - trimMemory() & trimPluginMemory() clear cached hits and resting rows while hidden and restore on visible
+    //    - emits table.query.execute trace log with duration_ms
+    const QueryCtor = globalObject.customElements.get(QUERY_TABLE_TAG_NAME);
+    const tileSurface = documentObject.createElement("div");
+    tileSurface.className = "tile-window-surface";
+    const queryEl = new QueryCtor();
+    queryEl.ownerDocument = documentObject;
+    tileSurface.appendChild(queryEl);
+    documentObject.body.appendChild(tileSurface);
+
+    const firstInputs = [];
+    const secondInputs = [];
+    const emptyFreshBlock = {
+        children: [],
+        directive: APP_TABLE_QUERY_BLOCK_DIRECTIVE,
+        id: "qryFresh01",
+        modified: null,
+    };
+    const editQueryBundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: emptyFreshBlock,
+            isEditing: true,
+            onInputBlock: (nextBlock) => firstInputs.push(nextBlock),
+            readOnly: false,
+        },
+    });
+    queryEl.setPluginContext(editQueryBundle.context);
+    assert.equal(firstInputs.length, 1, "fresh empty query block must seed default spec once");
+
+    // Simulate app-docs echoing seededBlock back with a refreshed onInputBlock callback.
+    const titleInputBefore = queryEl.querySelector("input.query-editor-input");
+    assert.equal(titleInputBefore !== null, true);
+    queryEl.updateNomContext({
+        ...editQueryBundle.context.nom,
+        block: firstInputs[0],
+        onInputBlock: (nextBlock) => secondInputs.push(nextBlock),
+    });
+    assert.equal(
+        queryEl.querySelector("input.query-editor-input") === titleInputBefore,
+        true,
+        "echoed seededBlock must match #mountedEditBlock without tearing down editor input"
+    );
+    titleInputBefore.value = "Updated Tasks";
+    titleInputBefore.dispatchEvent({ type: "input" });
+    assert.equal(firstInputs.length, 1, "stale nom.onInputBlock closure must not be called");
+    assert.equal(secondInputs.length, 1, "latest context.nom.onInputBlock must be invoked on spec change");
+
+    // Switch to resting mode, verify delegated tbody link clicks, trace log, and trimPluginMemory() while hidden.
+    const navigated = [];
+    const queryTraces = [];
+    let queryExecCount = 0;
+    const restingQueryBlock = secondInputs[0];
+    const restBundle = makeTableBlockContext(documentObject, globalObject, {
+        log: /** @type {any} */ ({
+            trace(event, fields) {
+                queryTraces.push({ event, fields: fields ?? {} });
+            },
+        }),
+        nom: {
+            block: restingQueryBlock,
+            isEditing: false,
+            onNavigateEntity: (entityId, blockId) => navigated.push({ blockId, entityId }),
+            readOnly: false,
+            vaultEpoch: 1,
+        },
+        transport: {
+            async queryVault() {
+                queryExecCount += 1;
+                return {
+                    hasMore: false,
+                    indexStatus: "current",
+                    items: [
+                        {
+                            blockCount: 1,
+                            blockFields: [],
+                            directive: "task",
+                            fields: [],
+                            id: "9eNt000001",
+                            incomingLinkCount: 0,
+                            kind: "entity",
+                            modified: "2026-12-30T00:00:00Z",
+                            outgoingLinkCount: 0,
+                            relativePath: "Tasks/One.nom",
+                            revision: "sha256:11",
+                            titlePlain: "Alpha Task",
+                            validationErrorCount: 0,
+                            validationStatus: "matched",
+                            validationWarningCount: 0,
+                        },
+                    ],
+                    limit: 50,
+                    nextCursor: null,
+                    nextOffset: null,
+                    offset: 0,
+                    target: "entities",
+                    totalCount: 1,
+                };
+            },
+        },
+    });
+    queryEl.setPluginContext(restBundle.context);
+    await flushMicrotasks();
+
+    assert.equal(queryExecCount, 1);
+    const linkBtn = queryEl.querySelector(".query-table-entity-link");
+    assert.equal(linkBtn !== null, true);
+    assert.equal(
+        (linkBtn.listeners.get("click:bubble")?.size ?? 0),
+        0,
+        "query entity-link buttons must rely on delegated tbody click listener"
+    );
+    linkBtn.click();
+    assert.deepEqual(navigated, [{ blockId: null, entityId: "9eNt000001" }]);
+
+    const queryTrace = queryTraces.find((entry) => entry.event === "table.query.execute");
+    assert.equal(queryTrace !== undefined, true, "must emit table.query.execute trace");
+    assert.equal(typeof queryTrace.fields.duration_ms, "number");
+    assert.equal(queryTrace.fields.resultCount, 1);
+    assert.equal(JSON.stringify(queryTrace).includes("Tasks/One.nom"), false);
+
+    // Hide tile and call trimPluginMemory(): clears resting rows while hidden, then reloads on restore.
+    tileSurface.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    trimPluginMemory();
+    assert.equal(
+        queryEl.querySelectorAll(".query-table-row").length,
+        0,
+        "trimPluginMemory must clear resting rows while tile is hidden"
+    );
+    tileSurface.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    await flushMicrotasks();
+    assert.equal(queryExecCount, 2, "restoring a trimmed hidden query table must re-execute query");
+    assert.equal(queryEl.querySelectorAll(".query-table-row").length, 1);
 });

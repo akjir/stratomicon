@@ -2,10 +2,10 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Compact collapsible Excluded vault paths editor for `Settings -> File handling`.
+ * Compact collapsible Excluded vault paths editor for `Settings -> Vault & storage`.
  *
- * Renders as a single compact disclosure row above the file-extension list so long extension
- * catalogs stay uncluttered, expanding in place to edit per-vault `core.excluded_paths` rules.
+ * Renders as a single compact disclosure row that expands in place to edit per-vault
+ * `core.excluded_paths` rules.
  */
 
 import { createShellIcon } from "../shared/icons.js";
@@ -25,7 +25,7 @@ const UTF8_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : nul
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
 
 /**
- * Creates the compact collapsible Excluded vault paths section for `Settings -> File handling`.
+ * Creates the compact collapsible Excluded vault paths section for `Settings -> Vault & storage`.
  * @param {Document} documentObject DOM document factory.
  * @param {{ onSave: (patterns: Array<string>) => void }} callbacks Save callback.
  * @returns {{

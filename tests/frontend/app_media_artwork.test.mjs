@@ -414,3 +414,43 @@ test("extractAudioArtworkForFile falls back to Base64 only when range probe fail
     assert.equal(none, null);
     assert.equal(skippedBase64Reads, 0, "must not read full Base64 after successful range probe");
 });
+
+test("extractAudioArtworkForFile enforces pre-decode Base64 cap even when sizeBytes is 0 and emits media.audio.artwork_probe trace", async () => {
+    const oversizedBase64 = "A".repeat(45_000_000);
+    let atobCalled = 0;
+    /** @type {Array<{ event: string, fields: Record<string, unknown> }>} */
+    const traceLogs = [];
+    const logSpy = {
+        trace(event, fields) {
+            traceLogs.push({ event, fields: fields ?? {} });
+        },
+    };
+
+    const blocked = await extractAudioArtworkForFile({
+        file: { relativePath: "audio/huge-unreported.mp3", sizeBytes: 0, sourceKind: "vault" },
+        globalObject: /** @type {any} */ ({
+            atob(input) {
+                atobCalled += 1;
+                return globalThis.atob(input);
+            },
+            performance: { now: () => 123 },
+        }),
+        log: /** @type {any} */ (logSpy),
+        transport: {
+            async readVaultFileBase64() {
+                return { bytesBase64: oversizedBase64 };
+            },
+            async readVaultFileRange() {
+                return null;
+            },
+        },
+    });
+    assert.equal(blocked, null);
+    assert.equal(atobCalled, 0, "oversized Base64 must be rejected BEFORE calling atob even when sizeBytes is 0");
+
+    const probeTrace = traceLogs.find((entry) => entry.event === "media.audio.artwork_probe");
+    assert.equal(probeTrace !== undefined, true, "must emit media.audio.artwork_probe trace");
+    assert.equal(typeof probeTrace.fields.duration_ms, "number");
+    assert.equal(probeTrace.fields.found, false);
+    assert.equal(JSON.stringify(probeTrace).includes("huge-unreported"), false);
+});

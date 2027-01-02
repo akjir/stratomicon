@@ -40,6 +40,10 @@ pub(super) const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum stderr bytes drained from a bounded subprocess to prevent pipe blocking (`8 KiB`).
 const MAX_SUBPROCESS_STDERR_BYTES: usize = 8 * 1024;
 
+/// Maximum sanitized UTF-8 characters retained from a failed Windows PowerShell stderr excerpt.
+#[cfg(any(target_os = "windows", test))]
+const MAX_POWERSHELL_STDERR_DIAGNOSTIC_CHARS: usize = 200;
+
 /// Polling slice while waiting for a bounded OS subprocess to finish.
 const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
@@ -437,6 +441,78 @@ pub(super) fn run_command_bounded_stdout(
     Ok((status.success(), stdout, stderr))
 }
 
+/// Sanitizes Windows PowerShell stderr bytes for diagnostic logging by stripping control/BiDi
+/// characters, redacting path-like or secret-bearing tokens, collapsing whitespace, and bounding length.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(super) fn sanitize_powershell_stderr_diagnostic(stderr: &[u8]) -> Option<String> {
+    if stderr.is_empty() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(stderr);
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_POWERSHELL_STDERR_DIAGNOSTIC_CHARS));
+    for character in raw.chars() {
+        if is_forbidden_control_or_bidi(character) {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(character);
+        }
+    }
+    let mut sanitized = String::with_capacity(MAX_POWERSHELL_STDERR_DIAGNOSTIC_CHARS);
+    let mut char_count = 0_usize;
+    for token in cleaned.split_whitespace() {
+        let replacement = if token_looks_sensitive_or_path(token) {
+            "[redacted]"
+        } else {
+            token
+        };
+        if !sanitized.is_empty() {
+            if char_count >= MAX_POWERSHELL_STDERR_DIAGNOSTIC_CHARS {
+                break;
+            }
+            sanitized.push(' ');
+            char_count += 1;
+        }
+        for ch in replacement.chars() {
+            if char_count >= MAX_POWERSHELL_STDERR_DIAGNOSTIC_CHARS {
+                break;
+            }
+            sanitized.push(ch);
+            char_count += 1;
+        }
+        if char_count >= MAX_POWERSHELL_STDERR_DIAGNOSTIC_CHARS {
+            break;
+        }
+    }
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Returns true when a PowerShell diagnostic token resembles a local/UNC/Unix path or secret field.
+#[cfg(any(target_os = "windows", test))]
+fn token_looks_sensitive_or_path(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let has_drive_prefix = bytes
+        .windows(2)
+        .any(|pair| pair[0].is_ascii_alphabetic() && pair[1] == b':');
+    if has_drive_prefix || token.contains('\\') || token.contains('/') {
+        return true;
+    }
+    let lower = token.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("bearer")
+        || lower.contains("authorization")
+        || lower.contains("apikey")
+        || lower.contains("api_key")
+}
+
 /// Validates a host-issued device identifier against emptiness, bounds, control/BiDi, whitespace, and `..`.
 ///
 /// # Errors
@@ -822,5 +898,34 @@ mod tests {
             !is_windows_drive_detach_error(&denied),
             "transient access denied must not falsely indicate drive ejection"
         );
+    }
+
+    #[test]
+    fn sanitize_powershell_stderr_diagnostic_strips_paths_secrets_and_control_chars() {
+        assert_eq!(sanitize_powershell_stderr_diagnostic(b""), None);
+        assert_eq!(sanitize_powershell_stderr_diagnostic(b"  \r\n\t\0  "), None);
+
+        let raw = concat!(
+            "Get-CimInstance : Access denied at C:\\Users\\alice\\AppData\\script.ps1\r\n",
+            "UNC \\\\fileserver\\private\\share Unix /home/alice/vault\n",
+            "Authorization=Bearer_xyz token=abc123 \u{202E}bidi"
+        );
+        let sanitized =
+            sanitize_powershell_stderr_diagnostic(raw.as_bytes()).expect("sanitized excerpt");
+        assert!(sanitized.contains("Get-CimInstance"));
+        assert!(sanitized.contains("Access denied"));
+        assert!(!sanitized.contains("alice"));
+        assert!(!sanitized.contains("fileserver"));
+        assert!(!sanitized.contains("Bearer_xyz"));
+        assert!(!sanitized.contains("abc123"));
+        assert!(!sanitized.contains('\u{202E}'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert!(sanitized.contains("[redacted]"));
+
+        let huge = "ErrorCategory ".repeat(64);
+        let bounded =
+            sanitize_powershell_stderr_diagnostic(huge.as_bytes()).expect("bounded excerpt");
+        assert!(bounded.chars().count() <= MAX_POWERSHELL_STDERR_DIAGNOSTIC_CHARS);
     }
 }

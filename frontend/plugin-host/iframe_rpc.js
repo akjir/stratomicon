@@ -7,6 +7,7 @@
  */
 
 import { TransportError } from "../transport/errors.js";
+import { SLOW_RPC_THRESHOLD_MS } from "./bridge_diagnostics.js";
 import { isPluginActive } from "./helpers.js";
 import {
     buildRpcMethodTable,
@@ -90,18 +91,22 @@ const SECURITY_WARN_ERROR_CODES = new Set([
  * scoped capabilities (`ScopedPluginTransport`, settings, files, log, state, systemFs, shell,
  * windowShell, and optional `.nom` or file-handler callbacks).
  * @param {{
+ *   documentObject?: Document | null,
  *   fileCallbacks?: { onOpenExternally?: () => void } | null,
  *   frameId?: string | null,
  *   getFrameClientRect?: (() => { bottom?: number, height: number, left: number, right?: number, top: number, width: number } | null) | null,
  *   getLastTrustedInteractionMs?: (() => number) | null,
  *   getPluginDescriptor?: (() => PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> } | null | undefined) | null,
+ *   getSessionIframe?: (() => HTMLIFrameElement | null) | null,
  *   globalObject?: typeof globalThis | Record<string, any> | null,
  *   isAlive: () => boolean,
  *   isAuthorizedInteractive?: () => boolean,
  *   isCurrentEpoch?: () => boolean,
  *   isModalOpen?: () => boolean,
  *   isPluginActive?: () => boolean,
+ *   isTraceEnabled?: (() => boolean) | null,
  *   loadPluginModule?: ((request: { fromPath: string, knownPaths: Array<string>, specifier: string }) => Promise<{ entryPath: string, modules: Array<any> }>) | null,
+ *   logDiagnostic?: ((level: string, tag: string, eventName: string, fields?: Record<string, unknown> | null, message?: string | null) => void) | null,
  *   maxInflight?: number,
  *   maxPayloadBytes?: number,
  *   maxRequestsPerSecond?: number,
@@ -131,6 +136,7 @@ const SECURITY_WARN_ERROR_CODES = new Set([
  *   slotId?: string | null,
  *   surface?: string,
  *   surfaceCallbacks?: { onReportHeight?: (heightPx: number) => void } | null,
+ *   traceEnabled?: boolean,
  *   windowId?: string | null,
  *   windowShellCallbacks?: { close?: () => void, focus?: () => void, getMetrics?: () => WindowMetrics, setBeforeCloseGuardActive?: (active: boolean) => void, setCaptureCloseStateActive?: (active: boolean) => void, setCapturedCloseState?: (state: unknown) => void, setDirty?: (dirty: boolean) => void, setHeaderActions?: (actions: WindowHeaderActionDescriptor[]) => void, setHeaderBadge?: (text: string | null, tone?: string) => void, setIcon?: (iconName: string) => void, setSubtitle?: (subtitle: string | null) => void, setTitle?: (title: string) => void, syncDrawers?: (payload: Record<string, any>) => void } | null,
  * }} options Bound host capabilities and limits.
@@ -220,8 +226,57 @@ export function createPluginBridgeRpcDispatcher(options) {
         }
     };
 
+    const emitSlowRpcTrace = (record) => {
+        const durationMs =
+            typeof record.durationMs === "number" && Number.isFinite(record.durationMs)
+                ? Math.max(0, Math.round(record.durationMs * 100) / 100)
+                : 0;
+        if (durationMs < SLOW_RPC_THRESHOLD_MS) {
+            return;
+        }
+        const hasHostDiagnostic = typeof options.logDiagnostic === "function";
+        const isScopedTraceActive =
+            (options.traceEnabled === true ||
+                (typeof options.isTraceEnabled === "function" &&
+                    Boolean(options.isTraceEnabled()))) &&
+            typeof options.scopedLog?.trace === "function";
+        if (!hasHostDiagnostic && !isScopedTraceActive) {
+            return;
+        }
+        const safeMethod = clampString(String(record.method || "unknown"), MAX_RPC_METHOD_LENGTH);
+        const traceFields = {
+            durationMs,
+            errorCode: record.errorCode ?? null,
+            method: safeMethod,
+            payloadBytes: record.payloadBytes ?? 0,
+            pluginId,
+            slotId,
+            status: record.status,
+            surface,
+            windowId,
+        };
+        try {
+            if (hasHostDiagnostic) {
+                options.logDiagnostic?.(
+                    "trace",
+                    "plugin",
+                    "plugin_bridge.slow_rpc",
+                    traceFields,
+                    null
+                );
+            } else if (isScopedTraceActive) {
+                void Promise.resolve(
+                    options.scopedLog.trace("plugin_bridge.slow_rpc", traceFields, null)
+                ).catch(() => {});
+            }
+        } catch {
+            // Isolate trace diagnostic failures from RPC responses.
+        }
+    };
+
     const reportRpcDiagnostic = (record) => {
         emitSecurityDenialWarning(record.errorCode ?? null, record.method, record.reason ?? null);
+        emitSlowRpcTrace(record);
         if (diagnosticSink === null) {
             return;
         }

@@ -32,10 +32,15 @@ import {
 } from "../../plugins/core/app-media/ui/image_annotator_model.js";
 import {
     exportAnnotatedPngBytes,
+    releaseAnnotatorScratchCanvas,
     renderAnnotationOverlay,
 } from "../../plugins/core/app-media/ui/image_annotator_renderer.js";
 import { createManagedImageLoader } from "../../plugins/core/app-media/ui/image_source_loader.js";
 import { createImageViewportController } from "../../plugins/core/app-media/ui/image_viewport.js";
+import {
+    MAX_MEDIA_CANVAS_DIMENSION,
+    MAX_MEDIA_CANVAS_PIXELS,
+} from "../../plugins/core/app-media/ui/media_security.js";
 import { createMediaViewerWorkspaceController } from "../../plugins/core/app-media/ui/media_viewer_workspace.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 
@@ -473,7 +478,7 @@ test("image viewport annotator saves collision-free sibling copy, copies PNG nat
             },
         }),
         transport: /** @type {any} */ ({
-            resolveVaultFileUrl: (path) => `stratomicon://vault/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         }),
         ui: STRATOMICON_UI,
     });
@@ -582,7 +587,7 @@ test("media viewer workspace honors launchParams mode='edit', openVaultFile mode
                 },
             },
             transport: {
-                resolveVaultFileUrl: (path) => `stratomicon://vault/${path}`,
+                resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
                 async listVaultFiles() {
                     return [
                         {
@@ -713,7 +718,7 @@ test("media viewer preserves pending edit mode when opening a newly created scre
                 notify() {},
             },
             transport: {
-                resolveVaultFileUrl: (path) => `stratomicon://vault/${path}`,
+                resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
                 async listVaultFiles() {
                     return [...vaultListing];
                 },
@@ -839,7 +844,7 @@ test("annotator handles rapid consecutive saves, cancelled move rollback, inline
             notify() {},
         }),
         transport: /** @type {any} */ ({
-            resolveVaultFileUrl: (path) => `stratomicon://vault/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         }),
         ui: STRATOMICON_UI,
     });
@@ -888,7 +893,7 @@ test("annotator handles rapid consecutive saves, cancelled move rollback, inline
         file: {
             displayPath: "/tmp/external.png",
             fileName: "external.png",
-            fileUrl: "stratomicon-plugin://system-file/token-1",
+            fileUrl: "stratomicon-plugin://localhost/system-file/token-1",
             grantToken: "token-1",
             mimeType: "image/png",
             relativePath: "/tmp/external.png",
@@ -1218,4 +1223,140 @@ test("annotator copy/save and system image copy emit descriptive redacted diagno
     assert.equal(sysNotifications.length, 1);
     assert.equal(sysNotifications[0].tone, "warn");
     assert.equal(sysNotifications[0].message.includes("cross-origin canvas"), true);
+});
+
+test("annotator clamps oversized PNG export canvas, reuses single bounded redact scratch canvas, and emits media.annotator.export trace", async (t) => {
+    const doc = createMockDocument();
+    let createdCanvasCount = 0;
+    /** @type {Array<{ height: number, width: number }>} */
+    const exportedCanvasSizes = [];
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const el = origCreateElement(tagName);
+        if (String(tagName).toLowerCase() === "canvas") {
+            createdCanvasCount += 1;
+            const ctx = createRecordingCanvasContext(el);
+            el.getContext = () => ctx;
+            el.toBlob = (cb) => {
+                exportedCanvasSizes.push({ height: el.height, width: el.width });
+                cb({
+                    async arrayBuffer() {
+                        return SYNTHETIC_PNG_BYTES.buffer;
+                    },
+                });
+            };
+        }
+        return el;
+    };
+
+    // 1. Multiple overlay renders with redact layers reuse ONE scratch canvas instead of allocating per frame.
+    const overlayCanvas = doc.createElement("canvas");
+    overlayCanvas.width = 400;
+    overlayCanvas.height = 300;
+    const overlayCtx = overlayCanvas.getContext("2d");
+    const fakeImage = /** @type {any} */ ({ naturalHeight: 600, naturalWidth: 800 });
+    const redactLayers = [
+        {
+            blockSize: 12,
+            color: "#111827",
+            height: 80,
+            id: "r1",
+            style: "pixelate",
+            type: "redact",
+            width: 120,
+            x: 20,
+            y: 20,
+        },
+    ];
+    const canvasesBeforeRender = createdCanvasCount;
+    for (let frame = 0; frame < 5; frame += 1) {
+        renderAnnotationOverlay(overlayCtx, {
+            activeTool: "redact",
+            crop: null,
+            documentObject: doc,
+            draftCrop: null,
+            draftLayer: null,
+            layers: /** @type {any} */ (redactLayers),
+            naturalHeight: 600,
+            naturalWidth: 800,
+            scaleX: 0.5,
+            scaleY: 0.5,
+            selectedLayerId: null,
+            sourceImage: fakeImage,
+        });
+    }
+    assert.equal(
+        createdCanvasCount - canvasesBeforeRender,
+        1,
+        "drawRedactLayer must reuse a single scratch canvas across frames"
+    );
+    releaseAnnotatorScratchCanvas(doc);
+
+    // 2. exportAnnotatedPngBytes clamps oversized source images to MAX_MEDIA_CANVAS_DIMENSION and MAX_MEDIA_CANVAS_PIXELS.
+    const hugeImage = /** @type {any} */ ({ naturalHeight: 12000, naturalWidth: 16000 });
+    const exported = await exportAnnotatedPngBytes(
+        doc,
+        hugeImage,
+        { crop: null, layers: [] },
+        { globalObject: /** @type {any} */ ({ atob: globalThis.atob }) }
+    );
+    assert.equal(exported !== null && exported.byteLength > 0, true);
+    assert.equal(exportedCanvasSizes.length, 1);
+    assert.equal(exportedCanvasSizes[0].width <= MAX_MEDIA_CANVAS_DIMENSION, true);
+    assert.equal(exportedCanvasSizes[0].height <= MAX_MEDIA_CANVAS_DIMENSION, true);
+    assert.equal(
+        exportedCanvasSizes[0].width * exportedCanvasSizes[0].height <= MAX_MEDIA_CANVAS_PIXELS,
+        true
+    );
+
+    // 3. Annotator export emits privacy-safe media.annotator.export trace log with duration_ms.
+    /** @type {Array<{ event: string, fields: Record<string, unknown> }>} */
+    const traceLogs = [];
+    const container = doc.createElement("div");
+    const controller = createImageViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "secret-diagram.png",
+            relativePath: "Private/secret-diagram.png",
+            sizeBytes: 2048,
+        },
+        globalObject: /** @type {any} */ ({
+            Blob,
+            URL,
+            atob: globalThis.atob,
+            btoa: globalThis.btoa,
+            devicePixelRatio: 1,
+            performance: { now: () => 42 },
+        }),
+        initialEditMode: true,
+        log: /** @type {any} */ ({
+            trace(event, fields) {
+                traceLogs.push({ event, fields: fields ?? {} });
+            },
+            warn() {},
+        }),
+        shell: /** @type {any} */ ({
+            clipboard: { async writeImage() { return true; } },
+            getVaultEpoch: () => 1,
+            notify() {},
+        }),
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    controller.elements.image.naturalWidth = 800;
+    controller.elements.image.naturalHeight = 600;
+    controller.elements.image.dispatchEvent({ type: "load" });
+    const annotator = controller.getAnnotatorController();
+    assert.equal(annotator !== null, true);
+    await annotator.copyAnnotatedPng();
+
+    const exportTrace = traceLogs.find((entry) => entry.event === "media.annotator.export");
+    assert.equal(exportTrace !== undefined, true, "must emit media.annotator.export trace");
+    assert.equal(typeof exportTrace.fields.duration_ms, "number");
+    assert.equal(JSON.stringify(exportTrace).includes("secret-diagram"), false);
 });

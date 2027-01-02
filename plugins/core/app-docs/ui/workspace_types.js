@@ -107,9 +107,9 @@
  *   activeDetail: EntityDetail | null,
  *   activeDisplayView: {
  *     dispose: () => void,
- *     patchBlocks?: (options?: { detail?: EntityDetail, draftFile?: NomFile, draftTitle?: string | null, editingTarget?: AppBaseInlineTarget | null, entityLookup?: Map<string, EntitySummary>, highlightedBlockId?: string | null, readOnly?: boolean }) => { focusTarget: HTMLElement | null, handled: boolean, ready: Promise<HTMLElement | null> | null },
+ *     patchBlocks?: (options?: { catalogRevision?: number, detail?: EntityDetail, draftFile?: NomFile, draftTitle?: string | null, editingTarget?: AppBaseInlineTarget | null, entityLookup?: Map<string, EntitySummary>, highlightedBlockId?: string | null, readOnly?: boolean }) => { focusTarget: HTMLElement | null, handled: boolean, ready: Promise<HTMLElement | null> | null },
  *     rerenderEditingBlock?: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean },
- *     setInlineTarget?: (nextEditingTarget: AppBaseInlineTarget | null, options?: { detail?: EntityDetail, draftFile?: NomFile, draftTitle?: string | null, entityLookup?: Map<string, EntitySummary>, highlightedBlockId?: string | null, readOnly?: boolean }) => { focusTarget: HTMLElement | null, handled: boolean, ready: Promise<HTMLElement | null> | null },
+ *     setInlineTarget?: (nextEditingTarget: AppBaseInlineTarget | null, options?: { catalogRevision?: number, detail?: EntityDetail, draftFile?: NomFile, draftTitle?: string | null, entityLookup?: Map<string, EntitySummary>, highlightedBlockId?: string | null, readOnly?: boolean }) => { focusTarget: HTMLElement | null, handled: boolean, ready: Promise<HTMLElement | null> | null },
  *     trimMemory?: () => void,
  *     updateReadOnly?: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean,
  *     updateTheme?: (nextTheme: string) => void,
@@ -367,6 +367,7 @@
  *   bookmarksCatalogVersion?: number,
  *   catalogResyncInFlight: Promise<void> | null,
  *   catalogResyncQueued: boolean,
+ *   catalogRevision?: number,
  *   collapsedBookmarkGroups: Set<string>,
  *   collapsedFolders: Set<string>,
  *   collapsedTagKeys: Set<string>,
@@ -394,6 +395,7 @@
  *   quickSwitcherOpen: boolean,
  *   reactiveRefreshTimerId: ReturnType<typeof setTimeout> | null,
  *   saveQueueTail: Promise<void>,
+ *   searchCacheEpoch?: number,
  *   searchHasMore: boolean,
  *   searchLoading: boolean,
  *   searchNextCursor: string | null,
@@ -659,6 +661,7 @@
  *   clearEntity: (entityId: string) => void,
  *   recordMutation: (entry: { afterFile: NomFile, beforeFile: NomFile, changeGroupId?: string | null, entityId: string, label: string }) => void,
  *   redo: (paneId?: string) => Promise<boolean>,
+ *   trimMemory?: (keepEntityIds?: Iterable<string> | null) => void,
  *   undo: (paneId?: string) => Promise<boolean>,
  * }} AppBaseUndoController
  */

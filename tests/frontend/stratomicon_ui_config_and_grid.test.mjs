@@ -1602,4 +1602,99 @@ test("createVirtualGrid defers range commit on renderItem throw, skips unchanged
     grid.dispose();
 });
 
+test("createVirtualGrid evicts newly rendered cells when renderItem throws mid-window and preserves node order across scroll up/down", () => {
+    const doc = createMockDocument();
+    const items = Array.from({ length: 30 }, (_, index) => ({ id: `cell-${index}` }));
+    const evictedOnThrow = [];
+    let failIndex = 2;
+
+    assert.throws(
+        () =>
+            STRATOMICON_UI.components.createVirtualGrid(doc, {
+                gap: 10,
+                itemHeight: 100,
+                items,
+                minColumnWidth: 60,
+                onEvictItem(item, index) {
+                    evictedOnThrow.push({ id: item.id, index });
+                },
+                overscanRows: 0,
+                renderItem(item, index) {
+                    if (index === failIndex) {
+                        throw new Error(`render-failed-${index}`);
+                    }
+                    const node = doc.createElement("div");
+                    node.setAttribute("data-cell-id", item.id);
+                    return node;
+                },
+            }),
+        /render-failed-2/
+    );
+    assert.deepEqual(
+        evictedOnThrow.map((entry) => entry.index),
+        [0, 1],
+        "initial render throw at index 2 must evict already-rendered cells 0 and 1"
+    );
+
+    const evicted = [];
+    failIndex = -1;
+    const liveGrid = STRATOMICON_UI.components.createVirtualGrid(doc, {
+        gap: 10,
+        itemHeight: 100,
+        items,
+        minColumnWidth: 100,
+        onEvictItem(item, index) {
+            evicted.push({ id: item.id, index });
+        },
+        overscanRows: 0,
+        renderItem(item, index) {
+            if (index === failIndex) {
+                throw new Error(`mid-window-fail-${index}`);
+            }
+            const node = doc.createElement("div");
+            node.setAttribute("data-cell-id", item.id);
+            return node;
+        },
+    });
+    liveGrid.root.clientWidth = 320; // 3 cols
+    liveGrid.root.clientHeight = 200; // 2 rows -> 6 cells
+    liveGrid.refresh();
+    evicted.length = 0;
+
+    // Scroll to row 5 (indices 15..20) where index 17 throws after rendering 15 and 16.
+    failIndex = 17;
+    liveGrid.root.scrollTop = 550;
+    assert.throws(() => liveGrid.root.dispatchEvent({ type: "scroll" }), /mid-window-fail-17/);
+    assert.equal(
+        evicted.some((entry) => entry.index === 15) && evicted.some((entry) => entry.index === 16),
+        true,
+        "already-rendered cells 15 and 16 must be evicted before rethrowing on cell 17"
+    );
+    assert.equal(
+        evicted.some((entry) => entry.index === 17),
+        false,
+        "throwing index 17 must not be passed to onEvictItem"
+    );
+
+    // Recover cleanly without double-evicting 15/16, then verify scroll up preserves surviving nodes.
+    failIndex = -1;
+    evicted.length = 0;
+    liveGrid.root.dispatchEvent({ type: "scroll" });
+    const viewport = liveGrid.root.querySelector(".skit-virtual-grid-items");
+    assert.deepEqual(liveGrid.getVisibleRange(), { endIndex: 20, startIndex: 15 });
+    const node15BeforeScrollUp = viewport.children[0];
+    liveGrid.root.scrollTop = 440; // row 4..5 -> indices 12..17
+    liveGrid.root.dispatchEvent({ type: "scroll" });
+    assert.deepEqual(liveGrid.getVisibleRange(), { endIndex: 17, startIndex: 12 });
+    assert.equal(
+        viewport.children[3] === node15BeforeScrollUp,
+        true,
+        "scrolling up must reuse surviving cell DOM node in exact sorted order"
+    );
+    assert.deepEqual(
+        viewport.children.map((node) => node.getAttribute("data-cell-id")),
+        ["cell-12", "cell-13", "cell-14", "cell-15", "cell-16", "cell-17"]
+    );
+    liveGrid.dispose();
+});
 

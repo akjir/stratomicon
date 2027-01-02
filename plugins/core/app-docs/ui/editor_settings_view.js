@@ -9,6 +9,7 @@
  */
 
 import { DEFAULT_HISTORY_CONFIG } from "./app_docs_runtime.js";
+import { createAppDocsToggle } from "./block_ui_helpers.js";
 import {
     MAX_EDITOR_TAB_WIDTH,
     MIN_EDITOR_TAB_WIDTH,
@@ -623,80 +624,34 @@ function buildTabWidthSettingsRow(documentObject, components) {
 }
 
 /**
- * Builds one boolean toggle row backed by `ui.components.createToggle` when available.
+ * Builds one boolean toggle row backed by `ui.components.createToggle` (with matching
+ * `<button role="switch" class="skit-toggle">` fallback when `ui` is omitted).
  * Exposes a `.checked` property shim and dispatches `"change"` on switch clicks so both
  * interactive clicks and programmatic `.checked` + `"change"` test harnesses work seamlessly.
  * @param {Document} documentObject DOM factory.
  * @param {Readonly<StratomiconUiApi["components"]> | null} components Optional UI kit component builders.
  * @param {{ checkboxId: string, checkboxLabel: string, checked: boolean, description: string, scopeBadge?: "vault_local" | "vault_shared" | null, title: string }} descriptor Row metadata.
- * @returns {{ checkbox: SettingsToggleControl | HTMLInputElement, row: HTMLElement }}
+ * @returns {{ checkbox: SettingsToggleControl, row: HTMLElement }}
  */
 function buildToggleSettingsRow(documentObject, components, descriptor) {
-    if (typeof components?.createToggle === "function") {
-        const toggle = components.createToggle(documentObject, {
-            ariaLabel: descriptor.title,
-            checked: descriptor.checked,
-            onChange: () => {
-                const EventCtor =
-                    documentObject.defaultView?.Event ?? globalThis.Event;
-                const changeEvent =
-                    typeof EventCtor === "function"
-                        ? new EventCtor("change", { bubbles: true })
-                        : /** @type {Event} */ (
-                              /** @type {unknown} */ ({ bubbles: true, type: "change" })
-                          );
-                toggle.button.dispatchEvent(changeEvent);
-            },
-        });
-        toggle.button.id = descriptor.checkboxId;
-        Object.defineProperty(toggle.button, "checked", {
-            configurable: true,
-            enumerable: true,
-            get() {
-                return toggle.isChecked();
-            },
-            set(nextValue) {
-                toggle.setChecked(Boolean(nextValue));
-            },
-        });
-        const row = buildSettingsFieldRow(documentObject, components, {
-            control: toggle.root,
-            controlId: descriptor.checkboxId,
-            description: descriptor.description,
-            preserveControlId: true,
-            scopeBadge: descriptor.scopeBadge ?? null,
-            title: descriptor.title,
-        });
-        return {
-            checkbox: /** @type {SettingsToggleControl} */ (toggle.button),
-            row,
-        };
-    }
-
-    const toggleLabel = documentObject.createElement("label");
-    toggleLabel.className = "settings-checkbox-toggle";
-    toggleLabel.setAttribute("for", descriptor.checkboxId);
-
-    const checkbox = documentObject.createElement("input");
-    checkbox.id = descriptor.checkboxId;
-    checkbox.type = "checkbox";
-    if (descriptor.checked) {
-        checkbox.checked = true;
-    }
-
-    const toggleText = documentObject.createElement("span");
-    toggleText.textContent = descriptor.checkboxLabel;
-    toggleLabel.append(checkbox, toggleText);
-
+    const uiAdapter = components ? /** @type {Readonly<StratomiconUiApi>} */ ({ components }) : null;
+    const toggle = createAppDocsToggle(documentObject, uiAdapter, {
+        ariaLabel: descriptor.title,
+        checked: descriptor.checked,
+        id: descriptor.checkboxId,
+    });
     const row = buildSettingsFieldRow(documentObject, components, {
-        control: toggleLabel,
+        control: toggle.root,
         controlId: descriptor.checkboxId,
         description: descriptor.description,
         preserveControlId: true,
         scopeBadge: descriptor.scopeBadge ?? null,
         title: descriptor.title,
     });
-    return { checkbox, row };
+    return {
+        checkbox: toggle.button,
+        row,
+    };
 }
 
 /**

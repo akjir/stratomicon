@@ -1,6 +1,6 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.27.0
+**Version:** 0.28.0
 **Status:** Active (Unified Domain-Scoped Settings Store on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `settings` (`vault_shared` synced tier, `settings_spec 1.0.0`)
@@ -197,6 +197,22 @@ Every write runs domain validation against canonical defaults:
 | `server` | `allow_remote_vault_switch` (`false`), `auto_start` (`false`), `bind_address` (loopback `127.0.0.1:<p>`, `[::1]:<p>`, `localhost:<p>`, port `1..=65535`, `"127.0.0.1:3847"`), `mcp_enabled` (`true`, mirrored to `McpEnabledGate`). |
 | `plugins` | `wasm_enabled` (`true`, `device`), `allow_external` (`false`, `device`/`vault_local`), `policies` (`Record` by `<plugin_id>`: `enabled`, hash-pinned `wasm_approved`+`wasm_sha256`+`wasm_approved_at`, hash-pinned `approved_permissions`+`permissions_sha256`+`permissions_approved_at`). Mutated strictly via host trust actions (`set_allow_external_plugins`, `set_global_wasm_enabled`, `set_plugin_enabled`, `set_plugin_wasm_approval`, `set_plugin_host_permissions`). |
 | `vaults` | `active_id` (optional 10-char Base62), `entries` (ordered local `Array` of `<= 64` `{ id, path }` `Record`s). Mutated strictly via host vault lifecycle operations. |
+
+#### Settings Modal Tab Placement (`frontend/views/settings_nav.js`)
+
+The 3-group Settings modal (`General`, `Core plugins`, `Plugin options`) maps built-in domains to host tabs deterministically:
+
+| Settings Tab (`General`) | Hosted Domains & Runtime Controls |
+| :--- | :--- |
+| `Appearance` (`appearance`) | `global.{theme,language}`, `app.{reduced_motion,window_frame,window_header_mode,window_hover_focus}`. |
+| `Vault & storage` (`vault_storage`) | `app.restore_workspace_state` (+ reset saved workspace state), `Rebuild SQLite index`, `app.vault_watch_enabled`, `core.excluded_paths`, `core.image_tag_storage`, `thumbnails.{max_cache_mb,max_source_file_mb}` (+ thumbnail cache clear), disposable application caches (`LOCAL_CACHE` / `LOCAL_TEMP`). |
+| `Files & links` (`file_handling`) | `file-handling`, `link-handling`. |
+| `Context menu` (`context_menu`) | `app.{context_menu_mode,radial_menu_trigger,radial_marking_mode}`, `context-menus`. |
+| `Actions` (`actions`) | Read-only Central Actions Overview inspecting shell and plugin actions, shortcut collisions, and direct global execution. |
+| `Local server` (`server`) | `server.{auto_start,bind_address,mcp_enabled,allow_remote_vault_switch}`. |
+| `Plugins` (`plugins`) | `plugins.{allow_external,wasm_enabled,policies}` plus reload/trust controls. |
+
+Core and External plugins mount under **Core plugins** and **Plugin options** respectively, editing their isolated `plugin:<id>` spaces (and Core-granted Global domains such as `editor`, `history`, `sync`, and `logging`).
 
 ## 4. Plugin Own Spaces, Access Control, and Lifecycle
 

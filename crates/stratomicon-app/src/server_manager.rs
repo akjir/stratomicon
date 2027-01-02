@@ -29,6 +29,18 @@ use tokio::runtime::{
 
 use crate::error::IpcError;
 
+/// Maximum blocking pool threads spawned by the embedded desktop HTTP/MCP server runtime.
+#[cfg(not(target_os = "android"))]
+const EMBEDDED_SERVER_MAX_BLOCKING_THREADS: usize = 16;
+
+/// Idle keep-alive timeout before shrinking embedded server Tokio blocking threads (`15 s`).
+#[cfg(not(target_os = "android"))]
+const EMBEDDED_SERVER_THREAD_KEEP_ALIVE_SECS: u64 = 15;
+
+/// Worker thread count for the embedded desktop HTTP/MCP server Tokio runtime.
+#[cfg(not(target_os = "android"))]
+const EMBEDDED_SERVER_WORKER_THREADS: usize = 2;
+
 /// Maximum duration waited when tearing down the embedded server Tokio runtime on drop.
 #[cfg(not(target_os = "android"))]
 const SERVER_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -191,12 +203,14 @@ impl EmbeddedServerManager {
         }
     }
 
-    /// Lazily builds a compact 2-worker Tokio runtime for the embedded desktop HTTP/MCP server.
+    /// Lazily builds a compact 2-worker, bounded-blocking-pool Tokio runtime for the embedded server.
     #[cfg(not(target_os = "android"))]
     fn ensure_runtime(&mut self) -> Result<&TokioRuntime, IpcError> {
         if self.runtime.is_none() {
             let built = TokioRuntimeBuilder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(EMBEDDED_SERVER_WORKER_THREADS)
+                .max_blocking_threads(EMBEDDED_SERVER_MAX_BLOCKING_THREADS)
+                .thread_keep_alive(Duration::from_secs(EMBEDDED_SERVER_THREAD_KEEP_ALIVE_SECS))
                 .thread_name("stratomicon-embedded-server")
                 .enable_all()
                 .build()

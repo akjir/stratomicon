@@ -37,10 +37,15 @@ const UNIX_ERRNO_ELOOP: i32 = 62;
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 const UNIX_ERRNO_ENXIO: i32 = 6;
 
-/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`/`powerpc`/`powerpc64`.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    any(target_arch = "arm", target_arch = "aarch64")
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
 ))]
 const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
 
@@ -71,6 +76,8 @@ const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
         any(
             target_arch = "arm",
             target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
             target_arch = "x86",
             target_arch = "x86_64",
             target_arch = "riscv32",

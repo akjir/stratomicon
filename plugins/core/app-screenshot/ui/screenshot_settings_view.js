@@ -161,6 +161,7 @@ export function createScreenshotSettingsController(options) {
             control: patternControlWrap,
             description: "Supports {date} (YYYY-MM-DD) and {time} (HH-MM-SS) placeholders.",
             id: "settings-screenshot-filename-pattern",
+            preserveControlId: true,
             scopeBucket: "vault_shared",
             title: "Filename pattern",
         });
@@ -203,10 +204,11 @@ export function createScreenshotSettingsController(options) {
             signal: scope.signal,
         });
         const autoCopyRow = buildPreferenceRow(documentObject, ui, {
-            control: autoCopyToggle.button,
+            control: autoCopyToggle.root,
             description:
                 "Copy captured PNG pixels to the system clipboard immediately without needing to click Copy in the preview card.",
             id: "settings-screenshot-auto-copy",
+            preserveControlId: true,
             scopeBucket: "device",
             title: "Automatically copy to clipboard",
         });
@@ -263,13 +265,13 @@ function buildActionButton(documentObject, ui, config) {
             label: config.label,
             onClick: config.onClick,
             signal: config.signal,
-            size: "sm",
+            size: "md",
             variant: "primary",
         });
     }
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className = "btn btn-sm btn-primary";
+    button.className = "btn btn-primary";
     button.setAttribute("data-action", config.action);
     button.textContent = config.label;
     button.addEventListener("click", config.onClick, config.signal ? { signal: config.signal } : undefined);
@@ -308,6 +310,39 @@ function buildInputControl(documentObject, ui, config) {
 }
 
 function buildPreferenceRow(documentObject, ui, config) {
+    if (config.id && typeof ui?.components?.createField === "function") {
+        const field = ui.components.createField(documentObject, {
+            className: "settings-row settings-ui-field",
+            control: config.control,
+            hint: config.description,
+            id: config.preserveControlId ? undefined : config.id,
+            label: config.title,
+        });
+        field.labelNode.setAttribute("for", config.id);
+        field.labelNode.classList.add("settings-label");
+
+        const info = documentObject.createElement("div");
+        info.className = "settings-row-info";
+        if (config.scopeBucket !== null) {
+            const labelRow = documentObject.createElement("div");
+            labelRow.className = "settings-label-row";
+            labelRow.append(
+                field.labelNode,
+                buildScopeBadge(documentObject, ui, config.scopeBucket)
+            );
+            info.appendChild(labelRow);
+        } else {
+            info.appendChild(field.labelNode);
+        }
+        const hintNode = field.root.querySelector(".skit-field-hint");
+        if (hintNode !== null) {
+            hintNode.classList.add("muted-note");
+            info.appendChild(hintNode);
+        }
+        field.root.replaceChildren(info, config.control, field.errorNode);
+        return field.root;
+    }
+
     const row = documentObject.createElement("div");
     row.className = "settings-row";
 
@@ -335,17 +370,7 @@ function buildPreferenceRow(documentObject, ui, config) {
     note.textContent = config.description;
     info.appendChild(note);
 
-    if (config.id && typeof ui?.components?.createField === "function") {
-        const field = ui.components.createField(documentObject, {
-            control: config.control,
-            id: config.id,
-            label: config.title,
-        });
-        field.labelNode.hidden = true;
-        row.append(info, field.root);
-    } else {
-        row.append(info, config.control);
-    }
+    row.append(info, config.control);
     return row;
 }
 
@@ -430,29 +455,48 @@ function buildToggleControl(documentObject, ui, config) {
         return handle;
     }
     let checked = false;
+    const root = documentObject.createElement("div");
+    root.className = "skit-toggle-row";
     const button = documentObject.createElement("button");
     button.type = "button";
     button.id = config.id;
+    button.className = "skit-toggle";
     button.setAttribute("role", "switch");
     button.setAttribute("aria-label", config.label);
     button.setAttribute("aria-checked", "false");
+    const thumb = documentObject.createElement("span");
+    thumb.className = "skit-toggle-thumb";
+    button.appendChild(thumb);
     const setChecked = (nextValue) => {
         checked = Boolean(nextValue);
         button.setAttribute("aria-checked", checked ? "true" : "false");
     };
+    const setDisabled = (nextDisabled) => {
+        button.disabled = Boolean(nextDisabled);
+        if (button.disabled) {
+            button.setAttribute("aria-disabled", "true");
+        } else {
+            button.removeAttribute("aria-disabled");
+        }
+    };
     button.addEventListener(
         "click",
         () => {
+            if (button.disabled) {
+                return;
+            }
             setChecked(!checked);
             config.onChange(checked);
         },
         config.signal ? { signal: config.signal } : undefined
     );
+    root.appendChild(button);
     return {
         button,
         isChecked: () => checked,
-        root: button,
+        root,
         setChecked,
+        setDisabled,
     };
 }
 

@@ -15,9 +15,12 @@ import { createPdfInspectorController } from "./pdf_inspector_view.js";
 import {
     APP_PDF_PLUGIN_ID,
     extractFileName,
+    extractSafePdfErrorCode,
     formatByteSize,
     isEmbeddedPdfPreviewSupported,
+    measurePdfDurationMs,
     normalizeInspectionResult,
+    readPdfPerfNow,
     resolveSiblingNavigation,
 } from "./pdf_model.js";
 import {
@@ -109,6 +112,7 @@ export function createPdfViewportController(options) {
     let wasmEnabled = Boolean(options.wasmEnabled);
     let disposed = false;
     let inspectionGeneration = 0;
+    let loadStartedAtMs = 0;
     let reportedSourceErrorForCurrentLoad = false;
     /** @type {HTMLIFrameElement | null} */
     let activeFrame = null;
@@ -203,7 +207,16 @@ export function createPdfViewportController(options) {
                 error instanceof Error && error.message.trim().length > 0
                     ? error.message.trim()
                     : "Could not open PDF externally.";
-            void options.log?.warn?.("pdf.open_externally_failed", { reason: detail });
+            emitPdfViewportLog(
+                options.log,
+                "warn",
+                "pdf.open_externally_failed",
+                {
+                    code: extractSafePdfErrorCode(error, "open_externally_failed"),
+                    sourceKind: currentFile.sourceKind,
+                },
+                "Failed to open PDF externally."
+            );
             setStatusError(detail);
             options.notify?.(detail, "error");
         };
@@ -240,7 +253,16 @@ export function createPdfViewportController(options) {
                 error instanceof Error && error.message.trim().length > 0
                     ? error.message.trim()
                     : "Could not reveal PDF in system explorer.";
-            void options.log?.warn?.("pdf.reveal_failed", { reason: detail });
+            emitPdfViewportLog(
+                options.log,
+                "warn",
+                "pdf.reveal_failed",
+                {
+                    code: extractSafePdfErrorCode(error, "reveal_failed"),
+                    sourceKind: currentFile.sourceKind,
+                },
+                "Failed to reveal PDF in system explorer."
+            );
             setStatusError(detail);
             options.notify?.(detail, "error");
         });
@@ -348,14 +370,17 @@ export function createPdfViewportController(options) {
         files: options.files ?? null,
         globalObject,
         log: options.log ?? null,
-        onError: (message) => {
+        onError: (message, errorCode) => {
             reportedSourceErrorForCurrentLoad = true;
             emitPdfViewportLog(
                 options.log,
                 "warn",
                 "pdf.source_load_failed",
                 {
-                    reason: sanitizePdfLogReason(message),
+                    code:
+                        typeof errorCode === "string" && errorCode.length > 0
+                            ? errorCode
+                            : "source_load_failed",
                     sourceKind: currentFile.sourceKind,
                 },
                 "Failed to load PDF preview source."
@@ -368,6 +393,18 @@ export function createPdfViewportController(options) {
             }
             if (!isEmbeddedPdfPreviewSupported(globalObject)) {
                 renderFallbackCard(fallbackReasonForUnavailablePreview());
+                emitPdfViewportLog(
+                    options.log,
+                    "trace",
+                    "pdf.load",
+                    {
+                        duration_ms: measurePdfDurationMs(loadStartedAtMs, globalObject),
+                        previewSupported: false,
+                        sourceKind: currentFile.sourceKind,
+                        viaBlob: false,
+                    },
+                    null
+                );
                 return;
             }
             if (sourceUrl === null) {
@@ -378,7 +415,7 @@ export function createPdfViewportController(options) {
                         "warn",
                         "pdf.source_load_failed",
                         {
-                            reason: "source_unavailable",
+                            code: "source_unavailable",
                             sourceKind: currentFile.sourceKind,
                         },
                         "PDF preview source is unavailable."
@@ -411,9 +448,27 @@ export function createPdfViewportController(options) {
             const frame = documentObject.createElement("iframe");
             frame.className = "app-pdf-frame";
             frame.setAttribute("title", currentFile.fileName || "PDF preview");
+            frame.referrerPolicy = "no-referrer";
+            frame.setAttribute("referrerpolicy", "no-referrer");
+            frame.setAttribute(
+                "allow",
+                "camera 'none'; geolocation 'none'; microphone 'none'; payment 'none'; usb 'none'"
+            );
             frame.setAttribute("src", sourceUrl);
             activeFrame = frame;
             dom.stage.replaceChildren(frame);
+            emitPdfViewportLog(
+                options.log,
+                "trace",
+                "pdf.load",
+                {
+                    duration_ms: measurePdfDurationMs(loadStartedAtMs, globalObject),
+                    previewSupported: true,
+                    sourceKind: currentFile.sourceKind,
+                    viaBlob: sourceUrl.startsWith("blob:"),
+                },
+                null
+            );
         },
         onTrimmed: () => {
             blankActiveFrame();
@@ -639,7 +694,16 @@ export function createPdfViewportController(options) {
                 error instanceof Error && error.message.trim().length > 0
                     ? error.message.trim()
                     : "WASM PDF inspection failed.";
-            void options.log?.warn?.("pdf.wasm_inspect_failed", { reason });
+            emitPdfViewportLog(
+                options.log,
+                "warn",
+                "pdf.wasm_inspect_failed",
+                {
+                    code: extractSafePdfErrorCode(error, "wasm_inspect_failed"),
+                    sourceKind: currentFile.sourceKind,
+                },
+                "WASM PDF inspection failed."
+            );
             inspectionState = {
                 error: reason,
                 file: currentFile,
@@ -672,6 +736,7 @@ export function createPdfViewportController(options) {
     };
 
     const loadCurrentFile = (cacheBustToken = null) => {
+        loadStartedAtMs = readPdfPerfNow(globalObject);
         reportedSourceErrorForCurrentLoad = false;
         setStatusError("");
         syncActionVisibility();
@@ -695,6 +760,18 @@ export function createPdfViewportController(options) {
         } else {
             loader.unload();
             renderFallbackCard(fallbackReasonForUnavailablePreview());
+            emitPdfViewportLog(
+                options.log,
+                "trace",
+                "pdf.load",
+                {
+                    duration_ms: measurePdfDurationMs(loadStartedAtMs, globalObject),
+                    previewSupported: false,
+                    sourceKind: currentFile.sourceKind,
+                    viaBlob: false,
+                },
+                null
+            );
         }
         void runWasmInspection();
     };
@@ -1019,10 +1096,10 @@ function createFallbackToolbar(documentObject, leftGroup, rightGroup) {
 /**
  * Emits a structured PDF viewport log safely without interrupting UI rendering.
  * @param {Readonly<PluginLogApi> | null | undefined} log Scoped plugin log API.
- * @param {"error" | "info" | "warn"} level Severity level.
+ * @param {"error" | "info" | "trace" | "warn"} level Severity level.
  * @param {string} event Event name.
  * @param {Record<string, unknown>} fields Sanitized metadata.
- * @param {string} message Human summary.
+ * @param {string | null} message Human summary.
  */
 function emitPdfViewportLog(log, level, event, fields, message) {
     const emitter = log?.[level];
@@ -1034,14 +1111,6 @@ function emitPdfViewportLog(log, level, event, fields, message) {
     } catch {
         // Isolate logging errors from PDF preview recovery.
     }
-}
-
-function sanitizePdfLogReason(rawReason) {
-    if (typeof rawReason !== "string") {
-        return "unknown_error";
-    }
-    const trimmed = rawReason.trim();
-    return trimmed.length > 0 ? trimmed.slice(0, 160) : "unknown_error";
 }
 
 /**

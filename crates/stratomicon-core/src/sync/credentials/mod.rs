@@ -16,6 +16,7 @@ use std::sync::RwLock;
 
 use stratomicon_library::{encode_base64, is_forbidden_control_or_bidi};
 
+use crate::secret_store::wipe_bytes;
 use crate::sync::error::SyncError;
 use crate::sync::webdav_config::MAX_WEBDAV_USERNAME_BYTES;
 
@@ -201,6 +202,36 @@ impl SyncCredentialProvider for DefaultSyncCredentialProvider {
     }
 }
 
+/// Deferred external OS keyring clear operation executed completely off `Mutex<CoreApi>`.
+pub struct DeferredCredentialClear {
+    task: Box<dyn FnOnce() -> Result<bool, SyncError> + Send>,
+}
+
+impl DeferredCredentialClear {
+    /// Creates a new deferred external credential clear closure.
+    #[must_use]
+    pub(crate) fn new(task: impl FnOnce() -> Result<bool, SyncError> + Send + 'static) -> Self {
+        Self {
+            task: Box::new(task),
+        }
+    }
+
+    /// Executes the pending OS keyring deletion off-lock, returning `true` when an external entry was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when updating credential provider state fails.
+    pub fn execute_off_lock(self) -> Result<bool, SyncError> {
+        (self.task)()
+    }
+}
+
+impl Debug for DeferredCredentialClear {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str("DeferredCredentialClear(..)")
+    }
+}
+
 /// Process-local in-memory credential store keeping secrets strictly in RAM (never persisted to disk).
 #[derive(Default)]
 pub struct InMemoryCredentialStore {
@@ -327,6 +358,21 @@ pub trait SyncCredentialProvider: Send + Sync {
         self.has_credentials(vault_key)
     }
 
+    /// Clears in-memory and environment credentials immediately without blocking on external OS
+    /// keyring IPC, returning `(cleared_locally, optional_deferred_external_clear)`.
+    ///
+    /// Default implementations execute synchronous [`Self::clear`] and return `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] if updating the credential store fails.
+    fn prepare_clear_off_lock(
+        &self,
+        vault_key: &str,
+    ) -> Result<(bool, Option<DeferredCredentialClear>), SyncError> {
+        self.clear(vault_key).map(|cleared| (cleared, None))
+    }
+
     /// Resolves authentication credentials for `vault_key`, optionally pairing with `username`.
     ///
     /// # Errors
@@ -400,12 +446,12 @@ impl WebDavAuth {
                 let encoded = encode_base64(combined.as_bytes());
                 // Wipe temporary concatenated credential buffer immediately.
                 let mut combined_bytes = combined.into_bytes();
-                combined_bytes.fill(0);
+                wipe_bytes(&mut combined_bytes);
                 let mut header = String::with_capacity(6_usize.saturating_add(encoded.len()));
                 header.push_str("Basic ");
                 header.push_str(&encoded);
                 let mut encoded_bytes = encoded.into_bytes();
-                encoded_bytes.fill(0);
+                wipe_bytes(&mut encoded_bytes);
                 SecretString::new_with_limit(header, MAX_WEBDAV_AUTH_HEADER_BYTES)
             }
             Self::Bearer { token } => {
@@ -447,7 +493,7 @@ impl WebDavAuth {
                 combined.push_str(raw_password);
                 let encoded = encode_base64(combined.as_bytes());
                 let mut combined_bytes = combined.into_bytes();
-                combined_bytes.fill(0);
+                wipe_bytes(&mut combined_bytes);
                 if !encoded.is_empty() {
                     tokens.push(encoded);
                 }
@@ -459,6 +505,47 @@ impl WebDavAuth {
                     Vec::new()
                 } else {
                     vec![raw.to_owned()]
+                }
+            }
+            Self::None => Vec::new(),
+        }
+    }
+
+    /// Collects secret redaction tokens wrapped in [`SecretString`] so retained copies are
+    /// redacted in `Debug` and zeroed on drop.
+    #[must_use]
+    pub(crate) fn redaction_secret_tokens(&self) -> Vec<SecretString> {
+        match self {
+            Self::Basic { password, username } => {
+                let mut tokens = Vec::with_capacity(2);
+                if !password.is_empty() {
+                    tokens.push(password.clone());
+                }
+                let raw_password = password.expose_str();
+                let mut combined = String::with_capacity(
+                    username
+                        .len()
+                        .saturating_add(raw_password.len())
+                        .saturating_add(1),
+                );
+                combined.push_str(username);
+                combined.push(':');
+                combined.push_str(raw_password);
+                let encoded = encode_base64(combined.as_bytes());
+                let mut combined_bytes = combined.into_bytes();
+                wipe_bytes(&mut combined_bytes);
+                if let Some(secret_encoded) =
+                    SecretString::new_with_limit(encoded, MAX_WEBDAV_AUTH_HEADER_BYTES)
+                {
+                    tokens.push(secret_encoded);
+                }
+                tokens
+            }
+            Self::Bearer { token } => {
+                if token.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![token.clone()]
                 }
             }
             Self::None => Vec::new(),

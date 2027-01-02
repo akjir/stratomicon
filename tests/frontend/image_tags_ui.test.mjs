@@ -5,13 +5,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-    createSettingsFileHandlingController,
-    renderFileHandlingOverview,
-} from "../../frontend/views/file_handling.js";
-import {
     createImageTagStorageSettingsSection,
     normalizeImageTagStorageMode,
 } from "../../frontend/views/image_tag_storage_settings.js";
+import {
+    createSettingsVaultStorageController,
+    renderVaultStorageSettings,
+} from "../../frontend/views/vault_storage_settings.js";
 import { activate as activateAppGallery } from "../../plugins/core/app-gallery/ui/app-gallery.js";
 import { collectVaultImageFiles } from "../../plugins/core/app-gallery/ui/gallery_model.js";
 import {
@@ -585,7 +585,7 @@ test("app-media collapsible Right Inspector edits vault tags live, handles core:
     assert.equal(revoked, true);
 });
 
-test("Settings -> File handling renders Image tag storage section and persists core.image_tag_storage in vault_shared", async () => {
+test("Settings -> Vault & storage renders Image tag storage section and persists core.image_tag_storage in vault_shared", async () => {
     const documentObject = createMockDocument();
     assert.equal(normalizeImageTagStorageMode("embedded"), "embedded");
     assert.equal(normalizeImageTagStorageMode("EMBEDDED"), "embedded");
@@ -625,17 +625,17 @@ test("Settings -> File handling renders Image tag storage section and persists c
         vaultExcludedPaths: [],
     };
 
-    const controller = createSettingsFileHandlingController({
-        elements: { fileHandlingListContainer: container },
+    const controller = createSettingsVaultStorageController({
+        elements: { vaultStorageSettingsContainer: container },
         formatError: (err) => String(err?.message ?? err),
         getVaultEpoch: () => 5,
         onNotify: (message, tone) => notices.push({ message, tone }),
         state,
     });
-    controller.renderFileHandlers();
+    controller.renderVaultStorage();
 
     const mountedSelect = container.querySelector('[data-action="select-image-tag-storage"]');
-    assert.equal(Boolean(mountedSelect), true, "Image tag storage select must mount in File handling");
+    assert.equal(Boolean(mountedSelect), true, "Image tag storage select must mount in Vault & storage");
     assert.equal(mountedSelect.value, "sidecar");
     assert.equal(mountedSelect.disabled, false);
 
@@ -652,9 +652,9 @@ test("Settings -> File handling renders Image tag storage section and persists c
     assert.equal(state.imageTagStorageMode, "embedded");
     assert.equal(notices.length, 1);
 
-    // Direct renderFileHandlingOverview smoke check with explicit mode.
+    // Direct renderVaultStorageSettings smoke check with explicit mode.
     const standalone = documentObject.createElement("div");
-    renderFileHandlingOverview(standalone, [], {
+    renderVaultStorageSettings(standalone, {
         hasActiveVault: true,
         imageTagStorageMode: "embedded",
     });

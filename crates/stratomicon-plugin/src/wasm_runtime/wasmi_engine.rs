@@ -5,7 +5,8 @@
 //! LRU module caching, strict compile-time limits, deterministic fuel metering, and bounded linear
 //! memory and table allocation.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use serde_json::Value as JsonValue;
 use wasmi::errors::ErrorKind;
@@ -56,10 +57,29 @@ const WASM_ELEMENT_SECTION_ID: u8 = 9;
 /// Conservative per-element host memory accounting (bytes) for WASM table slots.
 const WASM_TABLE_ELEMENT_ACCOUNTING_BYTES: usize = std::mem::size_of::<u64>();
 
+/// Per-invocation resource usage metrics collected after a sandboxed WASM execution completes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WasmExecutionMetrics {
+    /// True when the compiled module was served from the LRU cache without recompiling.
+    pub cache_hit: bool,
+    /// Total host file bytes read by the guest via `stratomicon_host::read_file_slice`.
+    pub file_bytes_read: usize,
+    /// Deterministic `wasmi` instruction fuel units consumed during instantiation and execution.
+    pub fuel_consumed: u64,
+    /// Byte length of the serialized request payload written into guest linear memory.
+    pub input_bytes: usize,
+    /// Byte length of the response slice borrowed from guest linear memory.
+    pub output_bytes: usize,
+    /// Guest linear memory byte size observed at invocation completion.
+    pub peak_linear_memory_bytes: usize,
+}
+
 /// Pure-Rust interpreter-based [`WasmEngine`] powered by `wasmi` with a bounded LRU cache of
-/// per-module isolated engines so eviction and cache clearing immediately reclaim `CodeMap` RAM.
+/// per-module isolated engines so eviction and cache clearing immediately reclaim `CodeMap` RAM,
+/// plus per-key single-flight cold compilation coordination.
 #[derive(Debug)]
 pub struct WasmiEngine {
+    in_flight: Mutex<BTreeMap<WasmModuleCacheKey, Arc<InFlightCompileSlot>>>,
     module_cache: Mutex<LruModuleCache>,
 }
 
@@ -74,73 +94,194 @@ impl WasmiEngine {
     #[must_use]
     pub fn with_cache_capacity(max_cached_modules: usize) -> Self {
         Self {
+            in_flight: Mutex::new(BTreeMap::new()),
             module_cache: Mutex::new(LruModuleCache::new(max_cached_modules)),
         }
     }
 
-    /// Returns a cached compiled [`CompiledModuleEntry`] on hit after checking
-    /// `raw_module_len <= max_module_bytes` without calling `load_module_bytes`, or loads,
-    /// validates, compiles on a fresh isolated [`Engine`], and inserts into the LRU cache on miss
-    /// when no eviction or clear occurred while compiling.
+    /// Invokes a guest command export and returns both the decoded JSON payload and per-invocation
+    /// [`WasmExecutionMetrics`] (`cache_hit`, fuel consumed, peak linear memory, and I/O counters).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when module loading, compilation, limits, host I/O, or guest
+    /// execution fail.
+    pub fn invoke_command_with_metrics(
+        &self,
+        cache_key: &WasmModuleCacheKey,
+        load_module_bytes: WasmModuleLoader<'_>,
+        command: &str,
+        payload: &JsonValue,
+        file_input: &WasmFileInput,
+        limits: &WasmSandboxLimits,
+    ) -> Result<(JsonValue, WasmExecutionMetrics), PluginError> {
+        let request = BorrowedWasmInvocationRequest {
+            abi_version: WASM_ABI_VERSION,
+            command,
+            payload,
+        };
+        let input_bytes =
+            serde_json::to_vec(&request).map_err(|_| PluginError::WasmExecutionFailed {
+                reason: "failed to encode request payload".into(),
+            })?;
+        let (response, metrics): (WasmInvocationResponse, WasmExecutionMetrics) = self
+            .execute_guest_exchange(
+                GuestExchangeRequest {
+                    cache_key,
+                    export_name: GUEST_INVOKE_EXPORT,
+                    file_input,
+                    input_bytes: &input_bytes,
+                    limits,
+                    load_module_bytes,
+                },
+                |output_slice| {
+                    serde_json::from_slice(output_slice).map_err(|_| {
+                        PluginError::WasmExecutionFailed {
+                            reason: "guest returned malformed JSON response".into(),
+                        }
+                    })
+                },
+            )?;
+        if !response.ok {
+            let reason = response.error.as_deref().map_or_else(
+                || "guest command returned failure".into(),
+                abi::sanitize_guest_error,
+            );
+            return Err(PluginError::WasmExecutionFailed { reason });
+        }
+        Ok((response.data.unwrap_or(JsonValue::Null), metrics))
+    }
+
+    /// Test helper returning the compiled entry without cache-hit metadata.
+    #[cfg(test)]
     fn compile_or_get_module(
         &self,
         cache_key: &WasmModuleCacheKey,
         load_module_bytes: WasmModuleLoader<'_>,
         max_module_bytes: usize,
     ) -> Result<Arc<CompiledModuleEntry>, PluginError> {
-        let observed_generation = {
-            let mut cache = self
-                .module_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(hit_result) = cache.get_within_limit(cache_key, max_module_bytes) {
-                return hit_result;
-            }
-            cache.generation()
-        };
-
-        let module_bytes = load_module_bytes()?;
-        let raw_module_len = module_bytes.len();
-        if raw_module_len > max_module_bytes {
-            return Err(PluginError::WasmModuleTooLarge {
-                length: raw_module_len,
-                max_length: max_module_bytes,
-            });
-        }
-
-        let total_element_items = scan_wasm_element_items(&module_bytes)?;
-        let engine = build_sandbox_engine();
-        let module =
-            Module::new(&engine, &module_bytes).map_err(|_| invalid_wasm_module_error())?;
-        let linker = host_fs::build_sandbox_linker(&engine)?;
-        let compiled = Arc::new(CompiledModuleEntry {
-            engine,
-            linker,
-            module,
-            total_element_items,
-        });
-
-        let mut cache = self
-            .module_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if cache.generation() == observed_generation {
-            cache.insert(cache_key.clone(), Arc::clone(&compiled), raw_module_len);
-        }
-        Ok(compiled)
+        self.compile_or_get_module_with_hit(cache_key, load_module_bytes, max_module_bytes)
+            .map(|(compiled, _)| compiled)
     }
 
-    /// Allocates guest memory, writes `input_bytes`, invokes `export_name(ptr, len) -> i64`,
-    /// and reads bounded output bytes before dropping the isolated store.
-    fn execute_guest_exchange(
+    /// Returns `(compiled_entry, cache_hit)` using a fast-path cache lookup and per-key
+    /// single-flight coordination (`Mutex` + `Condvar`) so concurrent cold misses compile each
+    /// `.wasm` module exactly once without holding locks across loader callbacks or compilation.
+    fn compile_or_get_module_with_hit(
         &self,
         cache_key: &WasmModuleCacheKey,
         load_module_bytes: WasmModuleLoader<'_>,
-        export_name: &str,
-        input_bytes: &[u8],
-        file_input: &WasmFileInput,
-        limits: &WasmSandboxLimits,
-    ) -> Result<Vec<u8>, PluginError> {
+        max_module_bytes: usize,
+    ) -> Result<(Arc<CompiledModuleEntry>, bool), PluginError> {
+        loop {
+            {
+                let mut cache = self
+                    .module_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(hit_result) = cache.get_within_limit(cache_key, max_module_bytes) {
+                    return hit_result.map(|compiled| (compiled, true));
+                }
+            }
+
+            let (observed_generation, leader_slot) = {
+                let mut pending = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(existing_slot) = pending.get(cache_key) {
+                    let wait_slot = Arc::clone(existing_slot);
+                    drop(pending);
+                    if let Some((compiled, raw_module_len)) = wait_slot.wait_for_outcome() {
+                        if raw_module_len > max_module_bytes {
+                            return Err(PluginError::WasmModuleTooLarge {
+                                length: raw_module_len,
+                                max_length: max_module_bytes,
+                            });
+                        }
+                        return Ok((compiled, false));
+                    }
+                    continue;
+                }
+
+                // Lock order is strictly `in_flight -> module_cache` to remain deadlock-free.
+                let generation = {
+                    let mut cache = self
+                        .module_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(hit_result) = cache.get_within_limit(cache_key, max_module_bytes) {
+                        return hit_result.map(|compiled| (compiled, true));
+                    }
+                    cache.generation()
+                };
+
+                let slot = Arc::new(InFlightCompileSlot::new());
+                pending.insert(cache_key.clone(), Arc::clone(&slot));
+                (generation, slot)
+            };
+
+            let guard = InFlightCompileGuard::new(&self.in_flight, cache_key.clone(), leader_slot);
+            let module_bytes = load_module_bytes()?;
+            let raw_module_len = module_bytes.len();
+            if raw_module_len > max_module_bytes {
+                return Err(PluginError::WasmModuleTooLarge {
+                    length: raw_module_len,
+                    max_length: max_module_bytes,
+                });
+            }
+
+            let total_element_items = scan_wasm_element_items(&module_bytes)?;
+            let engine = build_sandbox_engine();
+            let module =
+                Module::new(&engine, &module_bytes).map_err(|_| invalid_wasm_module_error())?;
+            let linker = host_fs::build_sandbox_linker(&engine)?;
+            let compiled = Arc::new(CompiledModuleEntry {
+                engine,
+                linker,
+                module,
+                total_element_items,
+            });
+
+            let was_invalidated = {
+                let mut cache = self
+                    .module_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if cache.generation() == observed_generation {
+                    cache.insert(cache_key.clone(), Arc::clone(&compiled), raw_module_len);
+                    false
+                } else {
+                    true
+                }
+            };
+
+            let published = if was_invalidated {
+                None
+            } else {
+                Some((Arc::clone(&compiled), raw_module_len))
+            };
+            guard.complete(published);
+            return Ok((compiled, false));
+        }
+    }
+
+    /// Allocates guest memory, writes `request.input_bytes`, invokes `export_name(ptr, len) -> i64`,
+    /// parses the borrowed guest output slice directly via `decode_output` with zero heap copy,
+    /// and collects [`WasmExecutionMetrics`] before dropping the isolated store.
+    fn execute_guest_exchange<T>(
+        &self,
+        request: GuestExchangeRequest<'_>,
+        decode_output: impl FnOnce(&[u8]) -> Result<T, PluginError>,
+    ) -> Result<(T, WasmExecutionMetrics), PluginError> {
+        let GuestExchangeRequest {
+            cache_key,
+            export_name,
+            file_input,
+            input_bytes,
+            limits,
+            load_module_bytes,
+        } = request;
         if input_bytes.len() > limits.max_input_bytes {
             return Err(PluginError::WasmPayloadTooLarge {
                 length: input_bytes.len(),
@@ -148,7 +289,7 @@ impl WasmiEngine {
             });
         }
 
-        let (mut store, instance, memory) =
+        let (mut store, instance, memory, cache_hit) =
             self.instantiate_sandboxed_module(cache_key, load_module_bytes, file_input, limits)?;
         let alloc_function = instance
             .get_typed_func::<i32, i32>(&store, GUEST_ALLOC_EXPORT)
@@ -189,7 +330,19 @@ impl WasmiEngine {
             .call(&mut store, (input_pointer, input_length_i32))
             .map_err(|error| map_wasmi_trap(&error))?;
 
-        read_packed_guest_output(&store, memory, packed_result, limits)
+        let output_slice = read_packed_guest_output_slice(&store, memory, packed_result, limits)?;
+        let output_bytes = output_slice.len();
+        let decoded = decode_output(output_slice)?;
+        let remaining_fuel = store.get_fuel().unwrap_or(0);
+        let metrics = WasmExecutionMetrics {
+            cache_hit,
+            file_bytes_read: store.data().total_bytes_read,
+            fuel_consumed: limits.max_fuel.saturating_sub(remaining_fuel),
+            input_bytes: input_bytes.len(),
+            output_bytes,
+            peak_linear_memory_bytes: memory.data_size(&store),
+        };
+        Ok((decoded, metrics))
     }
 
     /// Instantiates a fresh isolated sandbox store with fuel metering, memory and table caps, and
@@ -200,9 +353,12 @@ impl WasmiEngine {
         load_module_bytes: WasmModuleLoader<'_>,
         file_input: &WasmFileInput,
         limits: &WasmSandboxLimits,
-    ) -> Result<(Store<SandboxStoreState>, Instance, Memory), PluginError> {
-        let compiled =
-            self.compile_or_get_module(cache_key, load_module_bytes, limits.max_module_bytes)?;
+    ) -> Result<(Store<SandboxStoreState>, Instance, Memory, bool), PluginError> {
+        let (compiled, cache_hit) = self.compile_or_get_module_with_hit(
+            cache_key,
+            load_module_bytes,
+            limits.max_module_bytes,
+        )?;
         let max_table_elements = compute_max_table_elements(limits.max_memory_bytes);
         if compiled.total_element_items > max_table_elements.saturating_mul(MAX_WASM_TABLES) {
             return Err(PluginError::WasmExecutionFailed {
@@ -245,7 +401,7 @@ impl WasmiEngine {
                 reason: "guest module does not export linear memory".into(),
             })?;
 
-        Ok((store, instance, memory))
+        Ok((store, instance, memory, cache_hit))
     }
 }
 
@@ -286,37 +442,15 @@ impl WasmEngine for WasmiEngine {
         file_input: &WasmFileInput,
         limits: &WasmSandboxLimits,
     ) -> Result<JsonValue, PluginError> {
-        let request = BorrowedWasmInvocationRequest {
-            abi_version: WASM_ABI_VERSION,
-            command,
-            payload,
-        };
-        let input_bytes =
-            serde_json::to_vec(&request).map_err(|_| PluginError::WasmExecutionFailed {
-                reason: "failed to encode request payload".into(),
-            })?;
-        let output_bytes = self.execute_guest_exchange(
+        self.invoke_command_with_metrics(
             cache_key,
             load_module_bytes,
-            GUEST_INVOKE_EXPORT,
-            &input_bytes,
+            command,
+            payload,
             file_input,
             limits,
-        )?;
-        let response: WasmInvocationResponse =
-            serde_json::from_slice(&output_bytes).map_err(|_| {
-                PluginError::WasmExecutionFailed {
-                    reason: "guest returned malformed JSON response".into(),
-                }
-            })?;
-        if !response.ok {
-            let reason = response.error.as_deref().map_or_else(
-                || "guest command returned failure".into(),
-                abi::sanitize_guest_error,
-            );
-            return Err(PluginError::WasmExecutionFailed { reason });
-        }
-        Ok(response.data.unwrap_or(JsonValue::Null))
+        )
+        .map(|(data, _)| data)
     }
 
     fn invoke_sync_hook(
@@ -330,17 +464,22 @@ impl WasmEngine for WasmiEngine {
             serde_json::to_vec(context).map_err(|_| PluginError::WasmExecutionFailed {
                 reason: "failed to encode sync hook context".into(),
             })?;
-        let output_bytes = self.execute_guest_exchange(
-            cache_key,
-            load_module_bytes,
-            GUEST_SYNC_HOOK_EXPORT,
-            &input_bytes,
-            &WasmFileInput::None,
-            limits,
-        )?;
-        serde_json::from_slice(&output_bytes).map_err(|_| PluginError::WasmExecutionFailed {
-            reason: "guest returned malformed SyncDecision JSON".into(),
-        })
+        self.execute_guest_exchange(
+            GuestExchangeRequest {
+                cache_key,
+                export_name: GUEST_SYNC_HOOK_EXPORT,
+                file_input: &WasmFileInput::None,
+                input_bytes: &input_bytes,
+                limits,
+                load_module_bytes,
+            },
+            |output_slice| {
+                serde_json::from_slice(output_slice).map_err(|_| PluginError::WasmExecutionFailed {
+                    reason: "guest returned malformed SyncDecision JSON".into(),
+                })
+            },
+        )
+        .map(|(decision, _)| decision)
     }
 
     fn plugin_info(
@@ -349,7 +488,7 @@ impl WasmEngine for WasmiEngine {
         load_module_bytes: WasmModuleLoader<'_>,
         limits: &WasmSandboxLimits,
     ) -> Result<WasmPluginInfo, PluginError> {
-        let (mut store, instance, memory) = self.instantiate_sandboxed_module(
+        let (mut store, instance, memory, _) = self.instantiate_sandboxed_module(
             cache_key,
             load_module_bytes,
             &WasmFileInput::None,
@@ -363,9 +502,9 @@ impl WasmEngine for WasmiEngine {
         let packed = info_function
             .call(&mut store, ())
             .map_err(|error| map_wasmi_trap(&error))?;
-        let raw_json = read_packed_guest_output(&store, memory, packed, limits)?;
+        let raw_json = read_packed_guest_output_slice(&store, memory, packed, limits)?;
         let info: WasmPluginInfo =
-            serde_json::from_slice(&raw_json).map_err(|_| PluginError::WasmExecutionFailed {
+            serde_json::from_slice(raw_json).map_err(|_| PluginError::WasmExecutionFailed {
                 reason: "guest returned malformed plugin info JSON".into(),
             })?;
         if info.abi_version != WASM_ABI_VERSION {
@@ -375,6 +514,102 @@ impl WasmEngine for WasmiEngine {
         }
         Ok(info)
     }
+}
+
+/// Borrowed parameters describing one host-to-guest ABI `v2` memory exchange.
+struct GuestExchangeRequest<'a> {
+    cache_key: &'a WasmModuleCacheKey,
+    export_name: &'a str,
+    file_input: &'a WasmFileInput,
+    input_bytes: &'a [u8],
+    limits: &'a WasmSandboxLimits,
+    load_module_bytes: WasmModuleLoader<'a>,
+}
+
+/// Panic-safe RAII guard ensuring an in-flight compilation slot is always removed and waiters
+/// notified even when compilation errors out or unwinds.
+struct InFlightCompileGuard<'a> {
+    completed: bool,
+    in_flight: &'a Mutex<BTreeMap<WasmModuleCacheKey, Arc<InFlightCompileSlot>>>,
+    key: WasmModuleCacheKey,
+    slot: Arc<InFlightCompileSlot>,
+}
+
+impl<'a> InFlightCompileGuard<'a> {
+    /// Creates an armed guard bound to `slot` for `key`.
+    const fn new(
+        in_flight: &'a Mutex<BTreeMap<WasmModuleCacheKey, Arc<InFlightCompileSlot>>>,
+        key: WasmModuleCacheKey,
+        slot: Arc<InFlightCompileSlot>,
+    ) -> Self {
+        Self {
+            completed: false,
+            in_flight,
+            key,
+            slot,
+        }
+    }
+
+    /// Completes the in-flight compilation, publishing `outcome` to waiting threads.
+    fn complete(mut self, outcome: Option<(Arc<CompiledModuleEntry>, usize)>) {
+        self.completed = true;
+        release_in_flight_slot(self.in_flight, &self.key, &self.slot, outcome);
+    }
+}
+
+impl Drop for InFlightCompileGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            release_in_flight_slot(self.in_flight, &self.key, &self.slot, None);
+        }
+    }
+}
+
+/// Shared synchronization slot for one in-flight cold compilation of a [`WasmModuleCacheKey`].
+#[derive(Debug)]
+struct InFlightCompileSlot {
+    condvar: Condvar,
+    state: Mutex<InFlightCompileState>,
+}
+
+impl InFlightCompileSlot {
+    /// Creates a new in-flight compilation slot initially in [`InFlightCompileState::Compiling`].
+    const fn new() -> Self {
+        Self {
+            condvar: Condvar::new(),
+            state: Mutex::new(InFlightCompileState::Compiling),
+        }
+    }
+
+    /// Blocks until the leader thread finishes compiling and returns the published compiled entry
+    /// paired with its raw module byte length, or `None` when the leader failed or was invalidated.
+    fn wait_for_outcome(&self) -> Option<(Arc<CompiledModuleEntry>, usize)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match &*state {
+                InFlightCompileState::Compiling => {
+                    state = self
+                        .condvar
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                InFlightCompileState::Finished(outcome) => {
+                    return outcome
+                        .as_ref()
+                        .map(|(compiled, raw_len)| (Arc::clone(compiled), *raw_len));
+                }
+            }
+        }
+    }
+}
+
+/// Lifecycle state stored inside [`InFlightCompileSlot`].
+#[derive(Debug)]
+enum InFlightCompileState {
+    /// Leader thread is actively loading, pre-scanning, and compiling the WASM module.
+    Compiling,
+    /// Leader finished and published an optional `(compiled, raw_module_len)` result.
+    Finished(Option<(Arc<CompiledModuleEntry>, usize)>),
 }
 
 /// Zero-allocation linear cursor over raw WebAssembly binary bytes for compile-time pre-scanning.
@@ -525,42 +760,52 @@ fn invalid_wasm_module_error() -> PluginError {
     }
 }
 
-/// Converts a `wasmi` trap or instantiation error into a sanitized [`PluginError`].
+/// Converts a `wasmi` trap or instantiation error into a sanitized, path-free [`PluginError`].
 fn map_wasmi_trap(error: &wasmi::Error) -> PluginError {
-    if error.as_trap_code() == Some(TrapCode::OutOfFuel) {
+    if let Some(trap_code) = error.as_trap_code() {
+        let reason = match trap_code {
+            TrapCode::OutOfFuel => "execution fuel budget exhausted",
+            TrapCode::StackOverflow => "guest call stack overflow",
+            TrapCode::GrowthOperationLimited | TrapCode::OutOfSystemMemory => {
+                "guest memory or table growth limit exceeded"
+            }
+            TrapCode::MemoryOutOfBounds => "guest linear memory access out of bounds",
+            TrapCode::TableOutOfBounds => "guest table access out of bounds",
+            TrapCode::UnreachableCodeReached => "guest executed unreachable instruction",
+            TrapCode::IntegerDivisionByZero => "guest integer division by zero",
+            TrapCode::IntegerOverflow | TrapCode::BadConversionToInteger => {
+                "guest integer arithmetic overflow"
+            }
+            TrapCode::IndirectCallToNull | TrapCode::BadSignature => "guest invalid indirect call",
+        };
         return PluginError::WasmExecutionFailed {
+            reason: reason.into(),
+        };
+    }
+    match error.kind() {
+        ErrorKind::Fuel(_) => PluginError::WasmExecutionFailed {
             reason: "execution fuel budget exhausted".into(),
-        };
-    }
-    if matches!(error.kind(), ErrorKind::Linker(_)) {
-        return PluginError::WasmExecutionFailed {
+        },
+        ErrorKind::Linker(_) => PluginError::WasmExecutionFailed {
             reason: "disallowed host import rejected by sandbox".into(),
-        };
-    }
-    let raw = error.to_string();
-    if raw.contains("fuel") || raw.contains("OutOfFuel") {
-        return PluginError::WasmExecutionFailed {
-            reason: "execution fuel budget exhausted".into(),
-        };
-    }
-    if raw.contains("import") {
-        return PluginError::WasmExecutionFailed {
-            reason: "disallowed host import rejected by sandbox".into(),
-        };
-    }
-    PluginError::WasmExecutionFailed {
-        reason: "guest trapped during sandboxed execution".into(),
+        },
+        ErrorKind::Memory(_) | ErrorKind::Table(_) => PluginError::WasmExecutionFailed {
+            reason: "guest memory or table growth limit exceeded".into(),
+        },
+        _ => PluginError::WasmExecutionFailed {
+            reason: "guest trapped during sandboxed execution".into(),
+        },
     }
 }
 
-/// Reads a packed `(ptr << 32) | len` output buffer from guest linear memory, validating linear
-/// memory bounds before allocating the owned output [`Vec`].
-fn read_packed_guest_output(
-    store: &Store<SandboxStoreState>,
+/// Borrows a packed `(ptr << 32) | len` output slice directly from guest linear memory,
+/// validating output size and linear memory bounds with zero heap allocation or copying.
+fn read_packed_guest_output_slice<'a>(
+    store: &'a Store<SandboxStoreState>,
     memory: Memory,
     packed: i64,
     limits: &WasmSandboxLimits,
-) -> Result<Vec<u8>, PluginError> {
+) -> Result<&'a [u8], PluginError> {
     let bits = u64::from_ne_bytes(packed.to_ne_bytes());
     let output_pointer = usize::try_from(bits >> 32).unwrap_or(usize::MAX);
     let output_length = usize::try_from(bits & 0xFFFF_FFFF).unwrap_or(usize::MAX);
@@ -582,14 +827,34 @@ fn read_packed_guest_output(
             reason: "guest output buffer out of linear memory bounds".into(),
         }
     })?;
-    let slice = memory
+    memory
         .data(store)
         .get(output_pointer..output_end)
         .ok_or_else(|| PluginError::WasmExecutionFailed {
             reason: "guest output buffer out of linear memory bounds".into(),
-        })?;
+        })
+}
 
-    Ok(slice.to_vec())
+/// Removes `key` from `in_flight` when still mapped to `slot`, stores `outcome`, and wakes all
+/// threads waiting on `slot`.
+fn release_in_flight_slot(
+    in_flight: &Mutex<BTreeMap<WasmModuleCacheKey, Arc<InFlightCompileSlot>>>,
+    key: &WasmModuleCacheKey,
+    slot: &Arc<InFlightCompileSlot>,
+    outcome: Option<(Arc<CompiledModuleEntry>, usize)>,
+) {
+    {
+        let mut pending = in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending
+            .get(key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, slot))
+        {
+            pending.remove(key);
+        }
+    }
+    let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+    *state = InFlightCompileState::Finished(outcome);
+    slot.condvar.notify_all();
 }
 
 /// Scans one raw WASM Element section (`id = 9`), bounding segment count and cumulative items
@@ -1610,7 +1875,7 @@ mod tests {
             .plugin_info(&key, &mut || Ok(wasm_bytes.clone()), &limits)
             .expect("plugin_info must succeed");
         assert_eq!(info.plugin_id, "app-pdf");
-        assert_eq!(info.version, "0.14.0");
+        assert_eq!(info.version, "0.15.0");
         assert_eq!(
             info.commands,
             vec!["inspect_pdf".to_owned(), "plan_pdf_transform".to_owned()]
@@ -1887,5 +2152,215 @@ mod tests {
             ),
             "expected out-of-bounds WasmExecutionFailed, got {error:?}"
         );
+    }
+
+    fn build_plugin_info_trap_wasm(body: &[u8]) -> Vec<u8> {
+        let mut module = WASM_BINARY_HEADER.to_vec();
+        // Type section: () -> i64.
+        push_wasm_section(&mut module, 1, &[0x01, 0x60, 0x00, 0x01, 0x7E]);
+        // Function section: 1 function of type 0.
+        push_wasm_section(&mut module, 3, &[0x01, 0x00]);
+        // Memory section: 1 page (64 KiB).
+        push_wasm_section(&mut module, 5, &[0x01, 0x00, 0x01]);
+        // Export section: memory + stratomicon_plugin_info.
+        let mut export_section = vec![0x02];
+        export_section.push(u8::try_from(GUEST_MEMORY_EXPORT.len()).expect("memory export len"));
+        export_section.extend_from_slice(GUEST_MEMORY_EXPORT.as_bytes());
+        export_section.extend_from_slice(&[0x02, 0x00]);
+        export_section.push(u8::try_from(GUEST_PLUGIN_INFO_EXPORT.len()).expect("info export len"));
+        export_section.extend_from_slice(GUEST_PLUGIN_INFO_EXPORT.as_bytes());
+        export_section.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut module, 7, &export_section);
+
+        let mut code_section = vec![0x01];
+        push_uleb128(
+            &mut code_section,
+            u32::try_from(body.len()).expect("body len fits u32"),
+        );
+        code_section.extend_from_slice(body);
+        push_wasm_section(&mut module, 10, &code_section);
+        module
+    }
+
+    #[test]
+    fn wasmi_engine_single_flight_compiles_cold_module_once_across_concurrent_threads() {
+        use std::sync::Barrier;
+        use std::thread;
+        use std::time::Duration;
+
+        let engine = Arc::new(WasmiEngine::with_cache_capacity(4));
+        let key = WasmModuleCacheKey::from_package("plug-sf", "digest-sf", "sf.wasm");
+        let wasm_bytes = Arc::new(minimal_valid_wasm("single-flight-module"));
+        let load_count = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let max_bytes = WasmSandboxLimits::default().max_module_bytes;
+
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let engine_clone = Arc::clone(&engine);
+            let key_clone = key.clone();
+            let bytes_clone = Arc::clone(&wasm_bytes);
+            let loads_clone = Arc::clone(&load_count);
+            let barrier_clone = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier_clone.wait();
+                engine_clone
+                    .compile_or_get_module(
+                        &key_clone,
+                        &mut || {
+                            loads_clone.fetch_add(1, Ordering::SeqCst);
+                            thread::sleep(Duration::from_millis(25));
+                            Ok((*bytes_clone).clone())
+                        },
+                        max_bytes,
+                    )
+                    .expect("single-flight compile must succeed")
+            }));
+        }
+
+        let entries: Vec<Arc<CompiledModuleEntry>> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker thread must not panic"))
+            .collect();
+        assert_eq!(
+            load_count.load(Ordering::SeqCst),
+            1,
+            "concurrent cold misses for the same key must invoke loader and compile exactly once"
+        );
+        for entry in &entries[1..] {
+            assert!(
+                Arc::ptr_eq(&entries[0], entry),
+                "all concurrent callers must receive the shared compiled module entry"
+            );
+        }
+        assert_eq!(engine.cached_module_count(), 1);
+    }
+
+    #[test]
+    fn map_wasmi_trap_differentiates_stack_memory_fuel_and_unreachable_traps() {
+        let engine = WasmiEngine::new();
+        let default_limits = WasmSandboxLimits::default();
+
+        // 1. Unreachable instruction.
+        let unreachable_wasm = build_plugin_info_trap_wasm(&[0x00, 0x00, 0x0B]);
+        let unreachable_key =
+            WasmModuleCacheKey::from_inline(Some("trap-unreach"), &unreachable_wasm);
+        let unreachable_err = engine
+            .plugin_info(
+                &unreachable_key,
+                &mut || Ok(unreachable_wasm.clone()),
+                &default_limits,
+            )
+            .expect_err("unreachable must trap");
+        assert!(
+            matches!(
+                &unreachable_err,
+                PluginError::WasmExecutionFailed { reason } if reason.contains("unreachable")
+            ),
+            "expected unreachable trap classification, got {unreachable_err:?}"
+        );
+
+        // 2. Infinite recursion -> StackOverflow.
+        let stack_wasm = build_plugin_info_trap_wasm(&[0x00, 0x10, 0x00, 0x0B]);
+        let stack_key = WasmModuleCacheKey::from_inline(Some("trap-stack"), &stack_wasm);
+        let stack_err = engine
+            .plugin_info(&stack_key, &mut || Ok(stack_wasm.clone()), &default_limits)
+            .expect_err("infinite recursion must trap with stack overflow");
+        assert!(
+            matches!(
+                &stack_err,
+                PluginError::WasmExecutionFailed { reason } if reason.contains("stack overflow")
+            ),
+            "expected stack overflow trap classification, got {stack_err:?}"
+        );
+
+        // 3. Infinite loop under tight fuel -> OutOfFuel.
+        let fuel_wasm =
+            build_plugin_info_trap_wasm(&[0x00, 0x03, 0x40, 0x0C, 0x00, 0x0B, 0x42, 0x00, 0x0B]);
+        let fuel_key = WasmModuleCacheKey::from_inline(Some("trap-fuel"), &fuel_wasm);
+        let tight_fuel = WasmSandboxLimits {
+            max_fuel: 200,
+            ..default_limits
+        };
+        let fuel_err = engine
+            .plugin_info(&fuel_key, &mut || Ok(fuel_wasm.clone()), &tight_fuel)
+            .expect_err("infinite loop must exhaust fuel");
+        assert!(
+            matches!(
+                &fuel_err,
+                PluginError::WasmExecutionFailed { reason } if reason.contains("fuel")
+            ),
+            "expected fuel trap classification, got {fuel_err:?}"
+        );
+
+        // 4. memory.grow beyond StoreLimits -> memory growth limit trap.
+        let mut grow_body = vec![0x00, 0x41];
+        push_i32_sleb128(&mut grow_body, 100);
+        grow_body.extend_from_slice(&[0x40, 0x00, 0x1A, 0x42, 0x00, 0x0B]);
+        let grow_wasm = build_plugin_info_trap_wasm(&grow_body);
+        let grow_key = WasmModuleCacheKey::from_inline(Some("trap-grow"), &grow_wasm);
+        let one_page_limits = WasmSandboxLimits {
+            max_memory_bytes: 65_536,
+            ..default_limits
+        };
+        let grow_err = engine
+            .plugin_info(&grow_key, &mut || Ok(grow_wasm.clone()), &one_page_limits)
+            .expect_err("memory.grow past max_memory_bytes must trap");
+        assert!(
+            matches!(
+                &grow_err,
+                PluginError::WasmExecutionFailed { reason }
+                    if reason.contains("memory or table growth limit")
+            ),
+            "expected memory growth trap classification, got {grow_err:?}"
+        );
+    }
+
+    #[test]
+    fn invoke_command_with_metrics_reports_cache_hit_fuel_memory_and_io_counters() {
+        let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("core")
+            .join("app-pdf")
+            .join("pdf_toolkit.wasm");
+        let wasm_bytes = fs::read(&wasm_path).expect("read bundled pdf_toolkit.wasm");
+        let engine = WasmiEngine::new();
+        let limits = WasmSandboxLimits::default();
+        let key = WasmModuleCacheKey::from_package("app-pdf", "digest-metrics", "pdf_toolkit.wasm");
+        let sample_pdf = b"%PDF-1.7\n1 0 obj << /Type /Page >> endobj\ntrailer << >>\n%%EOF\n";
+
+        let (first_data, first_metrics) = engine
+            .invoke_command_with_metrics(
+                &key,
+                &mut || Ok(wasm_bytes.clone()),
+                "inspect_pdf",
+                &json!({}),
+                &WasmFileInput::Bytes(Arc::from(sample_pdf.as_slice())),
+                &limits,
+            )
+            .expect("first metrics invocation must succeed");
+        assert_eq!(first_data["isValidPdf"], json!(true));
+        assert!(!first_metrics.cache_hit);
+        assert!(first_metrics.fuel_consumed > 0);
+        assert!(first_metrics.input_bytes > 0);
+        assert!(first_metrics.output_bytes > 0);
+        assert!(first_metrics.file_bytes_read > 0);
+        assert!(first_metrics.peak_linear_memory_bytes >= 65_536);
+
+        let (second_data, second_metrics) = engine
+            .invoke_command_with_metrics(
+                &key,
+                &mut || Err(PluginError::WasmArtifactMissing),
+                "inspect_pdf",
+                &json!({}),
+                &WasmFileInput::Bytes(Arc::from(sample_pdf.as_slice())),
+                &limits,
+            )
+            .expect("second metrics invocation must hit cache");
+        assert_eq!(second_data, first_data);
+        assert!(second_metrics.cache_hit);
+        assert_eq!(second_metrics.output_bytes, first_metrics.output_bytes);
     }
 }

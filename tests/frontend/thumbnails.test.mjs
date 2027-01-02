@@ -40,7 +40,7 @@ import {
     resolveSystemThumbnailUrl,
     resolveVaultThumbnailUrl,
 } from "../../frontend/transport/shared.js";
-import { renderFileHandlingOverview } from "../../frontend/views/file_handling.js";
+import { renderVaultStorageSettings } from "../../frontend/views/vault_storage_settings.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 import {
     createSandboxTestHarness,
@@ -512,13 +512,13 @@ test("sandboxed external iframe plugin-bridge/1 exposes identical context.thumbn
     assert.deepEqual(revokedBlobs, ["blob:sandbox-thumb-1", "blob:sandbox-thumb-2"]);
 });
 
-test("Settings File handling renders Thumbnails cache stats, limits, and Clear cache control", () => {
+test("Settings Vault & storage renders Thumbnails cache stats, limits, and Clear cache control", () => {
     const doc = createMockDocument();
     const container = doc.createElement("div");
     let clearClicks = 0;
     let savedLimits = null;
 
-    renderFileHandlingOverview(container, [], {
+    renderVaultStorageSettings(container, {
         onClearThumbnailCache: () => {
             clearClicks += 1;
         },

@@ -34,11 +34,72 @@ export function createOsMediaSessionBridge(options) {
     } = options;
 
     let disposed = false;
+    let lastActionHandlerStateKey = "";
+    /** @type {any} */
+    let lastMediaSessionRef = null;
     let lastBrowserMetaKey = "";
     let lastNativeStructuralKey = "";
     let lastNativeSentTimeSeconds = -1;
     let lastNativeSentAtMs = 0;
     let hasSentNativeActive = false;
+
+    const handlePlayAction = () => {
+        if (!disposed && !isDisposed()) {
+            mediaLinkController.play();
+        }
+    };
+    const handlePauseAction = () => {
+        if (!disposed && !isDisposed()) {
+            mediaLinkController.pause();
+        }
+    };
+    const handleStopAction = () => {
+        if (!disposed && !isDisposed()) {
+            mediaLinkController.stop();
+        }
+    };
+    const handlePreviousTrackAction = () => {
+        if (!disposed && !isDisposed()) {
+            mediaLinkController.previous();
+        }
+    };
+    const handleNextTrackAction = () => {
+        if (!disposed && !isDisposed()) {
+            mediaLinkController.next();
+        }
+    };
+    const handleSeekBackwardAction = (details) => {
+        if (!disposed && !isDisposed()) {
+            const offset =
+                typeof details?.seekOffset === "number" &&
+                Number.isFinite(details.seekOffset) &&
+                details.seekOffset > 0
+                    ? details.seekOffset
+                    : DEFAULT_SEEK_OFFSET_SECONDS;
+            mediaLinkController.seekBy(-offset);
+        }
+    };
+    const handleSeekForwardAction = (details) => {
+        if (!disposed && !isDisposed()) {
+            const offset =
+                typeof details?.seekOffset === "number" &&
+                Number.isFinite(details.seekOffset) &&
+                details.seekOffset > 0
+                    ? details.seekOffset
+                    : DEFAULT_SEEK_OFFSET_SECONDS;
+            mediaLinkController.seekBy(offset);
+        }
+    };
+    const handleSeekToAction = (details) => {
+        if (
+            !disposed &&
+            !isDisposed() &&
+            typeof details?.seekTime === "number" &&
+            Number.isFinite(details.seekTime)
+        ) {
+            mediaLinkController.seekTo(details.seekTime);
+        }
+    };
 
     const readNavigatorMediaSession = () => {
         const nav = /** @type {Record<string, any> | null | undefined} */ (globalObject?.navigator);
@@ -76,17 +137,21 @@ export function createOsMediaSessionBridge(options) {
                     // Older implementations throw on null; ignore cleanly.
                 }
             }
-            for (const action of [
-                "play",
-                "pause",
-                "stop",
-                "previoustrack",
-                "nexttrack",
-                "seekbackward",
-                "seekforward",
-                "seekto",
-            ]) {
-                setMediaSessionActionHandler(mediaSession, action, null);
+            if (lastActionHandlerStateKey !== "none" || lastMediaSessionRef !== mediaSession) {
+                lastActionHandlerStateKey = "none";
+                lastMediaSessionRef = mediaSession;
+                for (const action of [
+                    "play",
+                    "pause",
+                    "stop",
+                    "previoustrack",
+                    "nexttrack",
+                    "seekbackward",
+                    "seekforward",
+                    "seekto",
+                ]) {
+                    setMediaSessionActionHandler(mediaSession, action, null);
+                }
             }
             lastBrowserMetaKey = "";
             return;
@@ -157,93 +222,42 @@ export function createOsMediaSessionBridge(options) {
             }
         }
 
-        setMediaSessionActionHandler(mediaSession, "play", () => {
-            if (!disposed && !isDisposed()) {
-                mediaLinkController.play();
-            }
-        });
-        setMediaSessionActionHandler(mediaSession, "pause", () => {
-            if (!disposed && !isDisposed()) {
-                mediaLinkController.pause();
-            }
-        });
-        setMediaSessionActionHandler(mediaSession, "stop", () => {
-            if (!disposed && !isDisposed()) {
-                mediaLinkController.stop();
-            }
-        });
-        setMediaSessionActionHandler(
-            mediaSession,
-            "previoustrack",
-            snapshot.canPrevious
-                ? () => {
-                      if (!disposed && !isDisposed()) {
-                          mediaLinkController.previous();
-                      }
-                  }
-                : null
-        );
-        setMediaSessionActionHandler(
-            mediaSession,
-            "nexttrack",
-            snapshot.canNext
-                ? () => {
-                      if (!disposed && !isDisposed()) {
-                          mediaLinkController.next();
-                      }
-                  }
-                : null
-        );
-        setMediaSessionActionHandler(
-            mediaSession,
-            "seekbackward",
-            snapshot.canSeek
-                ? (details) => {
-                      if (!disposed && !isDisposed()) {
-                          const offset =
-                              typeof details?.seekOffset === "number" &&
-                              Number.isFinite(details.seekOffset) &&
-                              details.seekOffset > 0
-                                  ? details.seekOffset
-                                  : DEFAULT_SEEK_OFFSET_SECONDS;
-                          mediaLinkController.seekBy(-offset);
-                      }
-                  }
-                : null
-        );
-        setMediaSessionActionHandler(
-            mediaSession,
-            "seekforward",
-            snapshot.canSeek
-                ? (details) => {
-                      if (!disposed && !isDisposed()) {
-                          const offset =
-                              typeof details?.seekOffset === "number" &&
-                              Number.isFinite(details.seekOffset) &&
-                              details.seekOffset > 0
-                                  ? details.seekOffset
-                                  : DEFAULT_SEEK_OFFSET_SECONDS;
-                          mediaLinkController.seekBy(offset);
-                      }
-                  }
-                : null
-        );
-        setMediaSessionActionHandler(
-            mediaSession,
-            "seekto",
-            snapshot.canSeek
-                ? (details) => {
-                      if (
-                          !disposed &&
-                          !isDisposed() &&
-                          typeof details?.seekTime === "number" &&
-                          Number.isFinite(details.seekTime)
-                      ) {
-                          mediaLinkController.seekTo(details.seekTime);
-                      }
-                  }
-                : null
-        );
+        const nextActionHandlerKey = `active:${snapshot.canPrevious ? 1 : 0}:${snapshot.canNext ? 1 : 0}:${snapshot.canSeek ? 1 : 0}`;
+        if (
+            nextActionHandlerKey !== lastActionHandlerStateKey ||
+            mediaSession !== lastMediaSessionRef
+        ) {
+            lastActionHandlerStateKey = nextActionHandlerKey;
+            lastMediaSessionRef = mediaSession;
+            setMediaSessionActionHandler(mediaSession, "play", handlePlayAction);
+            setMediaSessionActionHandler(mediaSession, "pause", handlePauseAction);
+            setMediaSessionActionHandler(mediaSession, "stop", handleStopAction);
+            setMediaSessionActionHandler(
+                mediaSession,
+                "previoustrack",
+                snapshot.canPrevious ? handlePreviousTrackAction : null
+            );
+            setMediaSessionActionHandler(
+                mediaSession,
+                "nexttrack",
+                snapshot.canNext ? handleNextTrackAction : null
+            );
+            setMediaSessionActionHandler(
+                mediaSession,
+                "seekbackward",
+                snapshot.canSeek ? handleSeekBackwardAction : null
+            );
+            setMediaSessionActionHandler(
+                mediaSession,
+                "seekforward",
+                snapshot.canSeek ? handleSeekForwardAction : null
+            );
+            setMediaSessionActionHandler(
+                mediaSession,
+                "seekto",
+                snapshot.canSeek ? handleSeekToAction : null
+            );
+        }
     };
 
     const syncNativeMediaSession = (snapshot) => {

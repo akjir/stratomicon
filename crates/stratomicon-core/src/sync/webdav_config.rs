@@ -4,6 +4,8 @@
 //! Validated `WebDAV` configuration, TLS enforcement, RFC 3986 path encoding/containment, and
 //! secret-safe error sanitization for [`crate::WebDavRemote`].
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -13,7 +15,7 @@ use stratomicon_library::{
 };
 
 use crate::logging::sanitize_log_text;
-use crate::secret_store::CredentialStorageStatus;
+use crate::secret_store::{CredentialStorageStatus, SecretString};
 use crate::sync::remote::{
     is_allowed_shared_settings_remote_path, validate_remote_path, RemoteError,
     SHARED_VAULT_PLUGIN_SETTINGS_COLLECTION_PATH,
@@ -235,6 +237,24 @@ pub struct WebDavConnectionTestResult {
     pub message: String,
     /// True when the `WebDAV` server responded cleanly with valid authentication and TLS.
     pub ok: bool,
+}
+
+impl WebDavConnectionTestResult {
+    /// Populates structured non-secret diagnostic log fields for `sync.webdav.connection_test`.
+    pub fn populate_log_fields(&self, fields: &mut BTreeMap<String, String>) {
+        fields.insert("ok".to_owned(), self.ok.to_string());
+        fields.insert("duration_ms".to_owned(), self.latency_ms.to_string());
+        fields.insert(
+            "base_collection_exists".to_owned(),
+            self.base_collection_exists.to_string(),
+        );
+        if let Some(status) = self.http_status {
+            fields.insert("status".to_owned(), status.to_string());
+        }
+        if let Some(code) = self.error_code.as_deref() {
+            fields.insert("error_code".to_owned(), code.to_owned());
+        }
+    }
 }
 
 /// Request payload for updating vault-local `WebDAV` sync settings and optional credentials.
@@ -658,6 +678,29 @@ pub fn normalize_webdav_base_path(raw: &str) -> Result<String, RemoteError> {
 #[must_use]
 pub fn sanitize_webdav_error_text(raw: &str, secrets: &[String]) -> String {
     let redacted = sanitize_log_text(raw, secrets);
+    let cleaned = sanitize_single_line_label(&redacted, MAX_WEBDAV_ERROR_BYTES);
+    if cleaned.is_empty() {
+        "WebDAV transport operation failed.".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitizes an arbitrary transport error string against wipe-on-drop [`SecretString`] tokens
+/// without allocating unwiped `String` copies of registered secrets.
+#[must_use]
+pub(crate) fn sanitize_webdav_error_text_with_secrets(
+    raw: &str,
+    secrets: &[SecretString],
+) -> String {
+    let mut pre_redacted = Cow::Borrowed(raw);
+    for secret in secrets {
+        let needle = secret.expose_str();
+        if !needle.is_empty() && pre_redacted.contains(needle) {
+            pre_redacted = Cow::Owned(pre_redacted.replace(needle, "[REDACTED]"));
+        }
+    }
+    let redacted = sanitize_log_text(pre_redacted.as_ref(), &[]);
     let cleaned = sanitize_single_line_label(&redacted, MAX_WEBDAV_ERROR_BYTES);
     if cleaned.is_empty() {
         "WebDAV transport operation failed.".to_owned()

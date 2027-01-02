@@ -65,12 +65,13 @@ import {
 export { MAX_LAYOUT_PRESETS };
 
 const MAX_ICON_NAME_LENGTH = 64;
+const MAX_RETAINED_HISTORY_CAPTURED_STATES = 4;
 const WORKSPACE_SWAP_KEYS = Object.freeze(["focusedWindowId", "label", "layoutMode", "mruWindowIds", "root"]);
 
 /**
  * Creates a reactive multi-workspace tiling state store with zero DOM dependencies.
  * @param {{ windowTypes?: Array<Record<string, any>> }} [options] Initial configuration.
- * @returns {TileWorkspaceStore & { applyLayoutPreset: (presetIdOrName: string, workspaceId?: number, applyOptions?: { capturedStates?: Map<string, unknown> | null }) => boolean, canRedo: () => boolean, deleteLayoutPreset: (presetIdOrName: string) => boolean, getLayoutPresetEvictedWindowIds: (presetIdOrName: string, workspaceId?: number) => Array<string> | null, getLayoutPresets: () => Array<Record<string, any>>, getWorkspaceWindowIds: (workspaceId?: number) => Array<string>, redoLastLayoutAction: () => boolean, resizeFocusedWindow: (direction: "down" | "left" | "right" | "up", delta?: number) => boolean, saveLayoutPreset: (name: string, workspaceId?: number) => Record<string, any> | null, shrinkWorkspaces: () => boolean, swapWorkspaces: (workspaceIdA: number, workspaceIdB: number) => boolean }}
+ * @returns {TileWorkspaceStore & { applyLayoutPreset: (presetIdOrName: string, workspaceId?: number, applyOptions?: { capturedStates?: Map<string, unknown> | null }) => boolean, canRedo: () => boolean, deleteLayoutPreset: (presetIdOrName: string) => boolean, getLayoutPresetEvictedWindowIds: (presetIdOrName: string, workspaceId?: number) => Array<string> | null, getLayoutPresets: () => Array<Record<string, any>>, getWorkspaceWindowIds: (workspaceId?: number) => Array<string>, redoLastLayoutAction: () => boolean, resizeFocusedWindow: (direction: "down" | "left" | "right" | "up", delta?: number) => boolean, saveLayoutPreset: (name: string, workspaceId?: number) => Record<string, any> | null, shrinkWorkspaces: () => boolean, swapWorkspaces: (workspaceIdA: number, workspaceIdB: number) => boolean, trimMemory: () => number }}
  */
 export function createWorkspaceStore(options = {}) {
     /** @type {Map<string, TileWindowTypeRegistration>} */
@@ -104,6 +105,14 @@ export function createWorkspaceStore(options = {}) {
     let nextWindowSequence = 1;
     /** @type {"auto" | "pinned"} */
     let headerVisibility = "pinned";
+    let minSizeTopologyVersion = 0;
+    let cachedMinSizeVersion = -1;
+    /** @type {Map<string, { height: number, width: number }> | null} */
+    let cachedMinSizeMap = null;
+
+    const invalidateMinSizeMap = () => {
+        minSizeTopologyVersion += 1;
+    };
 
     const emit = (reason, workspaceId = activeWorkspaceId) => {
         for (const listener of [...listeners]) {
@@ -146,7 +155,13 @@ export function createWorkspaceStore(options = {}) {
         return fallback;
     };
 
-    const getMinSizeMap = () => buildMinSizeMap(windows, windowTypes);
+    const getMinSizeMap = () => {
+        if (cachedMinSizeMap === null || cachedMinSizeVersion !== minSizeTopologyVersion) {
+            cachedMinSizeMap = buildMinSizeMap(windows, windowTypes);
+            cachedMinSizeVersion = minSizeTopologyVersion;
+        }
+        return cachedMinSizeMap;
+    };
 
     const applySerializedState = (rawSnapshot, recordEmitReason, hydrateOptions = {}) => {
         const hydrated = hydrateWorkspaceStoreState(
@@ -165,6 +180,7 @@ export function createWorkspaceStore(options = {}) {
         for (const [id, record] of hydrated.windows.entries()) {
             windows.set(id, record);
         }
+        invalidateMinSizeMap();
         workspaces.clear();
         for (const [id, workspace] of hydrated.workspaces.entries()) {
             workspaces.set(id, workspace);
@@ -254,6 +270,9 @@ export function createWorkspaceStore(options = {}) {
                 removeWindowFromWorkspace(workspace, record.windowId);
             }
             removedWindowIds.push(record.windowId);
+        }
+        if (removedWindowIds.length > 0) {
+            invalidateMinSizeMap();
         }
         return removedWindowIds;
     };
@@ -393,6 +412,7 @@ export function createWorkspaceStore(options = {}) {
             for (const record of plan.newWindowRecords) {
                 windows.set(record.windowId, record);
             }
+            invalidateMinSizeMap();
             nextWindowSequence = plan.nextWindowSequence;
             targetWorkspace.root = plan.nextTree;
             targetWorkspace.layoutMode = plan.layoutMode;
@@ -430,6 +450,7 @@ export function createWorkspaceStore(options = {}) {
             }
             const workspace = workspaces.get(record.workspaceId);
             windows.delete(windowId);
+            invalidateMinSizeMap();
             if (workspace) {
                 removeWindowFromWorkspace(workspace, windowId);
             }
@@ -656,6 +677,7 @@ export function createWorkspaceStore(options = {}) {
         redoLastLayoutAction: () => applyHistoryTransition(redoStack, undoStack, "redo"),
         registerWindowType(registration) {
             registerTypeInternal(windowTypes, registration);
+            invalidateMinSizeMap();
             emit("types", activeWorkspaceId);
         },
         renameWorkspace(workspaceId, label) {
@@ -673,6 +695,7 @@ export function createWorkspaceStore(options = {}) {
             layoutPresets = [];
             lastDrawerOpenStateByType.clear();
             windows.clear();
+            invalidateMinSizeMap();
             for (let id = 1; id <= MAX_WORKSPACES; id += 1) {
                 workspaces.set(id, createEmptyWorkspace(id));
             }
@@ -864,6 +887,7 @@ export function createWorkspaceStore(options = {}) {
             redoStack.length = 0;
             nextWindowSequence = candidateSequence + 1;
             windows.set(windowId, record);
+            invalidateMinSizeMap();
             workspace.root = candidateTree;
             touchMru(workspace, windowId);
             visibleWorkspaceCount = Math.max(visibleWorkspaceCount, targetWorkspaceId);
@@ -958,6 +982,26 @@ export function createWorkspaceStore(options = {}) {
             emit("layout", record.workspaceId);
             return true;
         },
+        trimMemory() {
+            let trimmedCount = 0;
+            for (const stack of [undoStack, redoStack]) {
+                const cutoff = Math.max(0, stack.length - MAX_RETAINED_HISTORY_CAPTURED_STATES);
+                for (let index = 0; index < cutoff; index += 1) {
+                    const snapshot = stack[index];
+                    if (snapshot && typeof snapshot === "object") {
+                        if ("__restoredStates" in snapshot) {
+                            delete snapshot.__restoredStates;
+                            trimmedCount += 1;
+                        }
+                        if ("__reverseRestoredStates" in snapshot) {
+                            delete snapshot.__reverseRestoredStates;
+                            trimmedCount += 1;
+                        }
+                    }
+                }
+            }
+            return trimmedCount;
+        },
         undoLastLayoutAction: () => applyHistoryTransition(undoStack, redoStack, "undo"),
         unloadPluginWindows(pluginId) {
             const removedWindowIds = removeMatchingWindows((record) => record.pluginId === pluginId);
@@ -978,6 +1022,7 @@ export function createWorkspaceStore(options = {}) {
                 return false;
             }
             windowTypes.delete(typeId);
+            invalidateMinSizeMap();
             const removedWindowIds = removeMatchingWindows((record) => record.typeId === typeId);
             scrubHistoryStacks((item) => item.typeId === typeId, removedWindowIds);
             redoStack.length = 0;

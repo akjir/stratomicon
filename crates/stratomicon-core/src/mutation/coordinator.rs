@@ -20,6 +20,8 @@
 //! 5. **Event & Log Publication (`EventBus` / `LogStore`)** (always runs after Stage 3 commits,
 //!    emitting both the regular domain event and `CoreEvent::IndexHealthChanged` when health changes).
 
+use std::time::Instant;
+
 use stratomicon_library::NomUtcTimestamp;
 use stratomicon_ruleset::CompiledRegistry;
 
@@ -27,7 +29,7 @@ use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus};
 use crate::history::{HistoryCaptureInput, HistoryRetentionPolicy, HistoryStore};
 use crate::index_health::IndexHealthSnapshot;
-use crate::logging::{LogLevel, LogSource, LogStore, LogSubsystem};
+use crate::logging::{format_duration_ms, LogLevel, LogSource, LogStore, LogSubsystem};
 use crate::services::telemetry::EventLogSink;
 use crate::storage::files::FileStore;
 use crate::storage::index::{is_structural_sqlite_error, IndexService, PendingCommitToken};
@@ -246,6 +248,12 @@ impl<'a, R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'a, R, H>
         ) -> Stage4Outcome<Output>,
         PublishFn: FnOnce(&mut EventLogSink<'_>, &Output),
     {
+        let trace_pipeline_start = self
+            .logger
+            .filter_gate()
+            .allows_core(LogLevel::Trace)
+            .then(Instant::now);
+
         // Stage 1: Prepare & Validate (read-only; zero disk, index, or event side effects).
         let prepared = match prepare(self.files, self.index, self.rulesets) {
             Ok(prepared) => prepared,
@@ -271,6 +279,8 @@ impl<'a, R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'a, R, H>
                 return Err(stage1_error);
             }
         };
+
+        let trace_after_prepare = trace_pipeline_start.map(|_| Instant::now());
 
         // Stage 2: Revision Check (strict optimistic-concurrency verification before disk writes).
         if let Err(stage2_error) = self.revision_guard.verify(
@@ -305,6 +315,8 @@ impl<'a, R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'a, R, H>
             );
             return Err(stage2_error);
         }
+
+        let trace_after_revision = trace_pipeline_start.map(|_| Instant::now());
 
         // Crash-safe pre-Stage-3 bracket: durably mark affected paths before disk commit.
         let pending_token =
@@ -386,6 +398,7 @@ impl<'a, R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'a, R, H>
             self.index_observer
                 .on_disk_committed(kind, &prepared.target_path);
         }
+        let trace_after_persist = trace_pipeline_start.map(|_| Instant::now());
 
         // Post-Stage-3 local version history capture (strictly fault-isolated from disk commit).
         let (captured_history_entry_id, history_capture_error) = if committed_to_disk {
@@ -415,6 +428,8 @@ impl<'a, R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'a, R, H>
         } else {
             (None, None)
         };
+
+        let trace_after_history = trace_pipeline_start.map(|_| Instant::now());
 
         // Stage 4: Update SQLite via IndexService (never masks a committed Stage 3 disk write).
         let (mut output, health_change, stage4_error) =
@@ -503,6 +518,7 @@ impl<'a, R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'a, R, H>
                 }
             };
 
+        let trace_after_index = trace_pipeline_start.map(|_| Instant::now());
         output.set_history_entry_id(captured_history_entry_id);
         output.set_index_status(self.index.health_status());
 
@@ -513,6 +529,76 @@ impl<'a, R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'a, R, H>
             self.vault_epoch,
             self.origin.event_source(),
         );
+        if let (
+            Some(started),
+            Some(after_prepare),
+            Some(after_revision),
+            Some(after_persist),
+            Some(after_history),
+            Some(after_index),
+        ) = (
+            trace_pipeline_start,
+            trace_after_prepare,
+            trace_after_revision,
+            trace_after_persist,
+            trace_after_history,
+            trace_after_index,
+        ) {
+            let prepare_us =
+                u64::try_from(after_prepare.saturating_duration_since(started).as_micros())
+                    .unwrap_or(u64::MAX);
+            let revision_check_us = u64::try_from(
+                after_revision
+                    .saturating_duration_since(after_prepare)
+                    .as_micros(),
+            )
+            .unwrap_or(u64::MAX);
+            let persist_us = u64::try_from(
+                after_persist
+                    .saturating_duration_since(after_revision)
+                    .as_micros(),
+            )
+            .unwrap_or(u64::MAX);
+            let history_us = u64::try_from(
+                after_history
+                    .saturating_duration_since(after_persist)
+                    .as_micros(),
+            )
+            .unwrap_or(u64::MAX);
+            let index_us = u64::try_from(
+                after_index
+                    .saturating_duration_since(after_history)
+                    .as_micros(),
+            )
+            .unwrap_or(u64::MAX);
+            let total_us =
+                u64::try_from(after_index.saturating_duration_since(started).as_micros())
+                    .unwrap_or(u64::MAX);
+            sink.record_log_lazy(
+                LogLevel::Trace,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "mutation.pipeline",
+                None,
+                |fields| {
+                    fields.insert(
+                        "committed_to_disk".to_owned(),
+                        committed_to_disk.to_string(),
+                    );
+                    fields.insert("duration_ms".to_owned(), format_duration_ms(total_us));
+                    fields.insert("duration_us".to_owned(), total_us.to_string());
+                    fields.insert("history_us".to_owned(), history_us.to_string());
+                    fields.insert("index_us".to_owned(), index_us.to_string());
+                    fields.insert("kind".to_owned(), kind.as_str().to_owned());
+                    fields.insert("origin".to_owned(), self.origin.as_str().to_owned());
+                    fields.insert("persist_us".to_owned(), persist_us.to_string());
+                    fields.insert("prepare_us".to_owned(), prepare_us.to_string());
+                    fields.insert(
+                        "revision_check_us".to_owned(),
+                        revision_check_us.to_string(),
+                    );
+                },
+            );
+        }
         if let Some(error) = history_capture_error.as_ref() {
             log_history_capture_failure(&mut sink, &prepared.target_path, error);
         }

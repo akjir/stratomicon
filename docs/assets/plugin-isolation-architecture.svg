@@ -166,9 +166,9 @@
   <text x="904" y="418" class="title-sm">Scoped Data &amp; OS Proxies</text>
   <text x="904" y="438" class="mono">• context.transport (pinned)</text>
   <text x="904" y="455" class="mono">• context.settings (0 cross-plugin)</text>
-  <text x="904" y="472" class="mono">• context.files (file:write)</text>
+  <text x="904" y="472" class="mono">• context.files / cache / media</text>
   <text x="904" y="489" class="mono">• context.state (own slice)</text>
-  <text x="904" y="506" class="mono">• context.log (PLUGIN:&lt;id&gt;)</text>
+  <text x="904" y="506" class="mono">• context.log (trace..err)</text>
   <text x="904" y="523" class="mono">• context.systemFs (hash-pin)</text>
 
   <!-- ================= HARD SECURITY BOUNDARY ================= -->
@@ -192,8 +192,8 @@
   <rect x="326" y="644" width="248" height="144" rx="8" class="host-card" />
   <text x="340" y="668" class="title-sm">Unified Transport Layer</text>
   <text x="340" y="688" class="label-muted">• Tauri v2 IPC (Win/Linux/Android)</text>
-  <text x="340" y="706" class="label-muted">• axum HTTP/SSE (Local server)</text>
-  <text x="340" y="724" class="label-muted">• stratomicon-plugin:// (sandbox CSP)</text>
+  <text x="340" y="706" class="label-muted">• axum HTTP/SSE (FileChunkStream)</text>
+  <text x="340" y="724" class="label-muted">• plugin:// (CSP, MediaLimiter)</text>
   <text x="340" y="742" class="label-muted">• 1:1 api-contract.json parity</text>
   <text x="340" y="766" class="mono">frontend/transport/</text>
 

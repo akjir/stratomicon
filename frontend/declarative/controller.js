@@ -36,10 +36,17 @@ import {
 } from "./query.js";
 import { isIndexDegradedError } from "./renderers.js";
 
+const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f-\u009f]+/g;
 const DEFAULT_FILTER_DEBOUNCE_MS = 100;
 const DEFAULT_REFRESH_DEBOUNCE_MS = 150;
+const DIAGNOSTIC_BACKOFF_MS = 2_000;
 const FALLBACK_BOARD_GROUP_KEY = "__uncategorized__";
+const FORBIDDEN_DIAGNOSTIC_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_CONSECUTIVE_DIAGNOSTIC_FAILURES = 3;
 const MAX_DIAGNOSTICS_PER_SECOND = 8;
+const REDACTED_DIAGNOSTIC_KEY_PATTERN =
+    /(?:pass(?:word|phrase)?|secret|token|auth(?:orization)?|credential|cookie|api[_-]?key|private[_-]?key)/i;
 const REACTIVE_EVENT_TOPICS = [
     "core:entity:created",
     "core:entity:deleted",
@@ -49,6 +56,7 @@ const REACTIVE_EVENT_TOPICS = [
     "core:index:rebuilt",
     "core:resync",
 ];
+const URL_USERINFO_PATTERN = /\b(https?:\/\/)([^/\s@]+)@/gi;
 const VAULT_OPENED_EVENT_TOPICS = ["vault:opened", "core:vault:opened"];
 
 /**
@@ -58,7 +66,8 @@ const VAULT_OPENED_EVENT_TOPICS = ["vault:opened", "core:vault:opened"];
  *   getVaultEpoch?: () => number,
  *   globalObject?: StratomiconGlobalObject,
  *   initialState?: { filterQuery?: string, sort?: QuerySort | null } | null,
- *   onDiagnostic?: (level: "info" | "warn" | "error", eventName: string, fields: Record<string, unknown>, message: string | null) => void,
+ *   isTraceEnabled?: () => boolean,
+ *   onDiagnostic?: (level: "trace" | "debug" | "info" | "warn" | "error", eventName: string, fields: Record<string, unknown>, message: string | null) => void,
  *   onEvent?: (eventName: string, handler: (payload: any) => void) => () => void,
  *   onNotify?: (message: string, tone?: "info" | "success" | "warn" | "error") => void,
  *   onOpenEntity?: (entityId: string, blockId: string | null, openOptions?: { newWindow?: boolean }) => void,
@@ -146,7 +155,11 @@ export function mountDeclarativeView(container, viewSpec, options) {
     let refreshTimer = null;
     let diagnosticWindowSecond = 0;
     let diagnosticWindowCount = 0;
+    let diagnosticConsecutiveFailures = 0;
+    let diagnosticBackoffUntilMs = 0;
     let diagnosticReentrant = false;
+    /** @type {number | null} */
+    let lastHandledVaultOpenEpoch = null;
     /** @type {Array<() => void>} */
     const eventUnsubscribers = [];
     /** @type {Array<{ item: QueryResultItem, searchText: string }>} */
@@ -213,8 +226,10 @@ export function mountDeclarativeView(container, viewSpec, options) {
     };
 
     /**
-     * Emits a rate-limited, secret-free diagnostic record for view query, OCC, or creation errors.
-     * @param {"info" | "warn" | "error"} level Diagnostic severity.
+     * Emits a rate-limited, secret-free diagnostic record for view query, perf trace, OCC, or
+     * creation errors, routing through the host `onDiagnostic` (`logShellDiagnostic`) callback when
+     * mounted inside the App Shell.
+     * @param {"trace" | "debug" | "info" | "warn" | "error"} level Diagnostic severity.
      * @param {string} eventName Machine-readable event name.
      * @param {Record<string, unknown>} fields Structured primitive metadata.
      * @param {string | null} [message] Optional concise message.
@@ -234,10 +249,20 @@ export function mountDeclarativeView(container, viewSpec, options) {
             }
             return;
         }
+        if (
+            (level === "trace" || level === "debug") &&
+            !(typeof options.isTraceEnabled === "function" && options.isTraceEnabled())
+        ) {
+            return;
+        }
         if (typeof transport?.logEvent !== "function") {
             return;
         }
-        const nowSecond = Math.floor(Date.now() / 1000);
+        const nowMs = Date.now();
+        if (diagnosticBackoffUntilMs > nowMs) {
+            return;
+        }
+        const nowSecond = Math.floor(nowMs / 1000);
         if (nowSecond !== diagnosticWindowSecond) {
             diagnosticWindowSecond = nowSecond;
             diagnosticWindowCount = 0;
@@ -247,12 +272,29 @@ export function mountDeclarativeView(container, viewSpec, options) {
         }
         diagnosticWindowCount += 1;
         diagnosticReentrant = true;
+        const safeFields = sanitizeViewDiagnosticFields(fields);
+        const safeMessage =
+            typeof message === "string" ? sanitizeViewDiagnosticText(message, 320) || null : null;
         try {
             void Promise.resolve(
-                transport.logEvent(level, "ui", eventName, fields, message)
-            ).catch(() => {});
+                transport.logEvent(level, "ui", eventName, safeFields, safeMessage)
+            ).then(
+                () => {
+                    diagnosticConsecutiveFailures = 0;
+                    diagnosticBackoffUntilMs = 0;
+                },
+                () => {
+                    diagnosticConsecutiveFailures += 1;
+                    if (diagnosticConsecutiveFailures >= MAX_CONSECUTIVE_DIAGNOSTIC_FAILURES) {
+                        diagnosticBackoffUntilMs = Date.now() + DIAGNOSTIC_BACKOFF_MS;
+                    }
+                }
+            );
         } catch {
-            // Isolate transport log errors so view recovery remains intact.
+            diagnosticConsecutiveFailures += 1;
+            if (diagnosticConsecutiveFailures >= MAX_CONSECUTIVE_DIAGNOSTIC_FAILURES) {
+                diagnosticBackoffUntilMs = Date.now() + DIAGNOSTIC_BACKOFF_MS;
+            }
         } finally {
             diagnosticReentrant = false;
         }
@@ -683,6 +725,9 @@ export function mountDeclarativeView(container, viewSpec, options) {
             cursor: requestCursor,
             sort: state.activeSort ? [state.activeSort] : null,
         });
+        const traceActive =
+            typeof options.isTraceEnabled === "function" && options.isTraceEnabled();
+        const queryStartMs = traceActive ? readMonotonicNowMs() : 0;
 
         try {
             const result = await transport.queryVault(query);
@@ -697,10 +742,43 @@ export function mountDeclarativeView(container, viewSpec, options) {
             quickFilterIndex = buildQuickFilterIndex(result, viewSpec);
             state.loading = false;
             state.error = null;
+            if (traceActive) {
+                const durationMs =
+                    Math.max(0, Math.round((readMonotonicNowMs() - queryStartMs) * 100) / 100);
+                emitViewDiagnostic(
+                    "trace",
+                    "ui.perf.declarative_query",
+                    {
+                        duration_ms: durationMs,
+                        item_count: Array.isArray(result?.items) ? result.items.length : 0,
+                        ok: true,
+                        total_count: Number.isFinite(result?.totalCount) ? result.totalCount : 0,
+                        view_id: viewSpec.id,
+                        view_type: viewSpec.viewType,
+                    },
+                    null
+                );
+            }
             renderCurrentState();
         } catch (error) {
             if (isStaleSession(generation, vaultEpochBefore)) {
                 return;
+            }
+            if (traceActive) {
+                const durationMs =
+                    Math.max(0, Math.round((readMonotonicNowMs() - queryStartMs) * 100) / 100);
+                emitViewDiagnostic(
+                    "trace",
+                    "ui.perf.declarative_query",
+                    {
+                        code: extractErrorCode(error),
+                        duration_ms: durationMs,
+                        ok: false,
+                        view_id: viewSpec.id,
+                        view_type: viewSpec.viewType,
+                    },
+                    null
+                );
             }
             emitViewDiagnostic(
                 "error",
@@ -964,10 +1042,22 @@ export function mountDeclarativeView(container, viewSpec, options) {
             }
         }
         for (const topic of VAULT_OPENED_EVENT_TOPICS) {
-            const unsubscribe = options.onEvent(topic, () => {
+            const unsubscribe = options.onEvent(topic, (payload) => {
                 if (state.disposed) {
                     return;
                 }
+                const eventEpoch =
+                    Number.isFinite(payload?.vaultEpoch)
+                        ? payload.vaultEpoch
+                        : readVaultEpoch();
+                if (
+                    eventEpoch !== null &&
+                    lastHandledVaultOpenEpoch !== null &&
+                    lastHandledVaultOpenEpoch === eventEpoch
+                ) {
+                    return;
+                }
+                lastHandledVaultOpenEpoch = eventEpoch;
                 resetVaultViewState();
                 void loadCurrentPage();
             });
@@ -979,6 +1069,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
             if (state.disposed) {
                 return;
             }
+            lastHandledVaultOpenEpoch = null;
             resetVaultViewState();
             renderCurrentState();
         });
@@ -1035,4 +1126,56 @@ function extractErrorCode(error) {
         return /** @type {any} */ (error).code.trim().slice(0, 64);
     }
     return "unknown";
+}
+
+function readMonotonicNowMs() {
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
+}
+
+function sanitizeViewDiagnosticFields(rawFields) {
+    /** @type {Record<string, boolean | number | string>} */
+    const sanitized = {};
+    if (!rawFields || typeof rawFields !== "object" || Array.isArray(rawFields)) {
+        return sanitized;
+    }
+    let count = 0;
+    for (const [key, value] of Object.entries(rawFields)) {
+        if (count >= 16) {
+            break;
+        }
+        if (key.length === 0 || key.length > 64 || FORBIDDEN_DIAGNOSTIC_KEYS.has(key)) {
+            continue;
+        }
+        if (REDACTED_DIAGNOSTIC_KEY_PATTERN.test(key)) {
+            sanitized[key] = "[redacted]";
+            count += 1;
+            continue;
+        }
+        if (typeof value === "boolean") {
+            sanitized[key] = value;
+            count += 1;
+        } else if (typeof value === "number" && Number.isFinite(value)) {
+            sanitized[key] = value;
+            count += 1;
+        } else if (typeof value === "string") {
+            sanitized[key] = sanitizeViewDiagnosticText(value, 200);
+            count += 1;
+        }
+    }
+    return sanitized;
+}
+
+function sanitizeViewDiagnosticText(rawText, maxChars) {
+    if (typeof rawText !== "string" || rawText.length === 0) {
+        return "";
+    }
+    return rawText
+        .replace(URL_USERINFO_PATTERN, "$1[redacted]@")
+        .replace(BEARER_TOKEN_PATTERN, "Bearer [redacted]")
+        .replace(CONTROL_CHARS_PATTERN, " ")
+        .trim()
+        .slice(0, maxChars);
 }

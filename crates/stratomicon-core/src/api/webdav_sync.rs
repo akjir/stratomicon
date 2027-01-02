@@ -9,6 +9,7 @@
 //! webdav_remote}` modules (never `sync::engine`, `sync::orchestrator`, or `sync::mod`) to keep
 //! `stratomicon-core`'s internal module DAG strictly acyclic.
 
+use std::cell::RefCell;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::fs;
 use std::io::ErrorKind;
@@ -26,18 +27,117 @@ use crate::fs_util::{ensure_dir_not_symlinked, is_symlink_or_reparse_point};
 use crate::logging::LogLevel;
 use crate::services::EventLogSink;
 use crate::settings::{SettingsScope, WEBDAV_SYNC_CONFIG_KEYS};
-use crate::sync::conflict::SyncStatusSnapshot;
 use crate::sync::credentials::{
-    CredentialStorageStatus, SecretString, SyncCredentialProvider, WebDavAuth,
+    CredentialStorageStatus, DeferredCredentialClear, SecretString, SyncCredentialProvider,
+    WebDavAuth,
 };
 use crate::sync::error::SyncError;
 use crate::sync::webdav_config::{
-    normalize_webdav_base_path, sanitize_webdav_error_text, validate_sync_interval,
+    normalize_webdav_base_path, sanitize_webdav_error_text_with_secrets, validate_sync_interval,
     validate_webdav_url, validate_webdav_username, webdav_urls_share_origin,
     ConfigureWebDavSyncRequest, TestWebDavConnectionRequest, WebDavConfig,
     WebDavConnectionTestResult, WebDavSyncConfigSnapshot,
 };
 use crate::sync::webdav_remote::{WebDavRemote, WebDavRetryDiagnostic};
+
+thread_local! {
+    /// Active thread-local collector capturing deferred OS keyring origin-change clears inside
+    /// [`CoreApi::capture_deferred_credential_clears`] so transport bridges execute OS keyring
+    /// deletes off `Mutex<CoreApi>` while synchronous RAM/env clearing still happens under lock.
+    static DEFERRED_ORIGIN_CLEARS: RefCell<Option<Vec<DeferredCredentialClear>>> =
+        const { RefCell::new(None) };
+}
+
+/// Batch of off-lock OS keyring delete operations captured during a settings mutation on
+/// [`CoreApi`], executed after releasing the global core mutex.
+#[derive(Default)]
+pub struct DeferredCredentialClearBatch {
+    clears: Vec<DeferredCredentialClear>,
+}
+
+impl DeferredCredentialClearBatch {
+    /// Executes all captured OS keyring deletes off the [`CoreApi`] mutex, returning any
+    /// sanitized `(error_code, public_message)` failure diagnostics for optional warning logs.
+    #[must_use]
+    pub fn execute_off_lock(self) -> Vec<(&'static str, &'static str)> {
+        let mut failures = Vec::new();
+        for deferred in self.clears {
+            if let Err(sync_error) = deferred.execute_off_lock() {
+                let core_error = sync_error.into_core_error();
+                failures.push((core_error.code(), core_error.public_message()));
+            }
+        }
+        failures
+    }
+
+    /// Returns `true` when no deferred OS keyring clears were captured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.clears.is_empty()
+    }
+}
+
+impl Debug for DeferredCredentialClearBatch {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("DeferredCredentialClearBatch")
+            .field("count", &self.clears.len())
+            .finish()
+    }
+}
+
+/// RAII scope guard restoring any enclosing [`DEFERRED_ORIGIN_CLEARS`] state on normal exit or panic.
+struct DeferredClearCaptureGuard {
+    previous: Option<Vec<DeferredCredentialClear>>,
+}
+
+impl DeferredClearCaptureGuard {
+    fn enter() -> Self {
+        let previous = DEFERRED_ORIGIN_CLEARS.with(|cell| cell.borrow_mut().replace(Vec::new()));
+        Self { previous }
+    }
+
+    fn finish(mut self) -> Vec<DeferredCredentialClear> {
+        let previous = self.previous.take();
+        DEFERRED_ORIGIN_CLEARS
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), previous))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for DeferredClearCaptureGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            DEFERRED_ORIGIN_CLEARS.with(|cell| {
+                *cell.borrow_mut() = Some(previous);
+            });
+        } else {
+            DEFERRED_ORIGIN_CLEARS.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+}
+
+/// Internal snapshot of `WebDAV` status inputs captured under a brief `CoreApi` lock for
+/// off-lock credential probing in [`crate::api::sync::PreparedSyncStatusRead`].
+pub(crate) struct SyncStatusEnrichmentInputs {
+    pub(crate) config: WebDavConfig,
+    pub(crate) last_error: Option<String>,
+    pub(crate) sync_credentials: Arc<dyn SyncCredentialProvider>,
+    pub(crate) sync_in_progress: bool,
+    pub(crate) vault_key: String,
+}
+
+/// Internal inputs captured under a brief `CoreApi` lock for off-lock sync run credential
+/// resolution in [`crate::sync::orchestrator::PreparedSyncRunStart`].
+pub(crate) struct SyncRunWebDavInputs {
+    pub(crate) config: WebDavConfig,
+    pub(crate) config_generation: u64,
+    pub(crate) sync_credentials: Arc<dyn SyncCredentialProvider>,
+    pub(crate) vault_epoch: u64,
+    pub(crate) vault_key: String,
+}
 
 /// Prepared off-lock read handle for resolving `WebDAV` credential availability and storage
 /// status without holding the global [`CoreApi`] mutex.
@@ -104,7 +204,7 @@ impl PreparedWebDavConnectionTest {
             }
             None => (WebDavAuth::None, None),
         };
-        let redaction_tokens = auth.redaction_tokens();
+        let redaction_tokens = auth.redaction_secret_tokens();
         let remote = WebDavRemote::new(self.effective_config, auth)
             .map_err(|error| SyncError::Remote(error).into_core_error())?;
         Ok(ResolvedWebDavConnectionTest {
@@ -200,7 +300,7 @@ impl Debug for PreparedWebDavSyncConfigure {
 /// [`CoreApi`] after re-verifying `vault_epoch`.
 pub struct ResolvedWebDavConnectionTest {
     fallback_storage: Option<CredentialStorageStatus>,
-    redaction_tokens: Vec<String>,
+    redaction_tokens: Vec<SecretString>,
     remote: WebDavRemote,
     vault_epoch: u64,
 }
@@ -499,7 +599,7 @@ impl CoreApi {
         let generation = self.webdav_config_generation;
 
         if let Some(ref auth) = new_auth {
-            self.register_sync_redaction_tokens(&auth.redaction_tokens());
+            self.register_sync_redaction_tokens(&auth.redaction_secret_tokens());
         }
 
         let validated_config = WebDavConfig {
@@ -646,6 +746,18 @@ impl CoreApi {
         })
     }
 
+    /// Executes `operation` while capturing any origin-change OS keyring delete operations into a
+    /// `DeferredCredentialClearBatch` so callers holding `Mutex<CoreApi>` can execute OS keyring
+    /// IPC completely off-lock while RAM/env suppression takes effect immediately under lock.
+    pub fn capture_deferred_credential_clears<T>(
+        operation: impl FnOnce() -> T,
+    ) -> (T, DeferredCredentialClearBatch) {
+        let guard = DeferredClearCaptureGuard::enter();
+        let outcome = operation();
+        let clears = guard.finish();
+        (outcome, DeferredCredentialClearBatch { clears })
+    }
+
     /// Executes a non-mutating `WebDAV` connectivity, TLS, and authentication probe against either
     /// the saved vault-local settings or optional unsaved overrides in `request`.
     ///
@@ -668,18 +780,7 @@ impl CoreApi {
         };
         let detail = (!result.ok).then_some(result.message.as_str());
         self.record_sync_log_lazy(level, "sync.webdav.connection_test", detail, |fields| {
-            fields.insert("ok".to_owned(), result.ok.to_string());
-            fields.insert("duration_ms".to_owned(), result.latency_ms.to_string());
-            fields.insert(
-                "base_collection_exists".to_owned(),
-                result.base_collection_exists.to_string(),
-            );
-            if let Some(status) = result.http_status {
-                fields.insert("status".to_owned(), status.to_string());
-            }
-            if let Some(ref error_code) = result.error_code {
-                fields.insert("error_code".to_owned(), error_code.clone());
-            }
+            result.populate_log_fields(fields);
         });
         Ok(result)
     }
@@ -733,23 +834,81 @@ impl CoreApi {
     /// Builds a configured [`WebDavRemote`] for the active open vault after registering secret
     /// redaction tokens with [`crate::logging::LogStore`].
     pub(crate) fn build_configured_webdav_remote(&mut self) -> Result<WebDavRemote, CoreError> {
+        let inputs = self.capture_sync_run_webdav_inputs()?;
+        let auth = inputs
+            .sync_credentials
+            .resolve(&inputs.vault_key, inputs.config.username.as_deref())
+            .map_err(SyncError::into_core_error)?
+            .unwrap_or(WebDavAuth::None);
+        let storage = inputs.sync_credentials.storage_status(&inputs.vault_key);
+        let redaction_tokens = auth.redaction_secret_tokens();
+        let remote = WebDavRemote::new(inputs.config, auth)
+            .map_err(|error| SyncError::Remote(error).into_core_error())?;
+        self.finish_sync_run_webdav_prepare(
+            inputs.vault_epoch,
+            inputs.config_generation,
+            &storage,
+            &redaction_tokens,
+        )?;
+        Ok(remote)
+    }
+
+    /// Captures validated `WebDAV` configuration and credential provider state under a brief
+    /// [`CoreApi`] lock so OS keyring resolution can execute off-lock.
+    pub(crate) fn capture_sync_run_webdav_inputs(&self) -> Result<SyncRunWebDavInputs, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
-        if self.is_webdav_configure_in_progress() {
+        if self.sync_in_progress || self.is_webdav_configure_in_progress() {
             return Err(CoreError::SyncInProgress);
         }
         let config = self.settings.webdav_sync_config();
         if !config.enabled || config.endpoint_url.trim().is_empty() {
             return Err(CoreError::SyncNotConfigured);
         }
-        let auth = self
-            .sync_credentials
-            .resolve(&vault_key, config.username.as_deref())
-            .map_err(SyncError::into_core_error)?
-            .unwrap_or(WebDavAuth::None);
-        let storage = self.sync_credentials.storage_status(&vault_key);
-        self.log_credential_fallback_if_active(&storage, "sync_run");
-        self.register_sync_redaction_tokens(&auth.redaction_tokens());
-        WebDavRemote::new(config, auth).map_err(|error| SyncError::Remote(error).into_core_error())
+        Ok(SyncRunWebDavInputs {
+            config,
+            config_generation: self.webdav_config_generation,
+            sync_credentials: Arc::clone(&self.sync_credentials),
+            vault_epoch: self.vault_session.vault_epoch(),
+            vault_key,
+        })
+    }
+
+    /// Re-verifies `vault_epoch` and `webdav_config_generation`, logs keyring fallback diagnostics,
+    /// and registers redaction tokens after off-lock credential resolution completes.
+    pub(crate) fn finish_sync_run_webdav_prepare(
+        &mut self,
+        expected_vault_epoch: u64,
+        expected_config_generation: u64,
+        storage: &CredentialStorageStatus,
+        redaction_tokens: &[SecretString],
+    ) -> Result<(), CoreError> {
+        if self.vault_session.vault_epoch() != expected_vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        if self.webdav_config_generation != expected_config_generation {
+            return Err(CoreError::SyncConfigInvalid {
+                detail: "WebDAV configuration changed while resolving credentials; retry sync."
+                    .to_owned(),
+            });
+        }
+        self.log_credential_fallback_if_active(storage, "sync_run");
+        self.register_sync_redaction_tokens(redaction_tokens);
+        Ok(())
+    }
+
+    /// Captures non-secret sync status fields and credential provider handle under a brief lock
+    /// so OS keyring availability probing can execute off-lock.
+    pub(crate) fn capture_sync_status_enrichment_inputs(
+        &self,
+    ) -> Result<SyncStatusEnrichmentInputs, CoreError> {
+        let vault_key = self.active_vault_credential_key()?;
+        Ok(SyncStatusEnrichmentInputs {
+            config: self.settings.webdav_sync_config(),
+            last_error: self.sync_last_error.clone(),
+            sync_credentials: Arc::clone(&self.sync_credentials),
+            sync_in_progress: self.sync_in_progress,
+            vault_key,
+        })
     }
 
     /// Captures the active vault's credential key and effective `WebDAV` configuration before a
@@ -762,6 +921,10 @@ impl CoreApi {
 
     /// Clears stored `WebDAV` credentials for the active vault whenever a configuration mutation
     /// or vault-local detachment removes or changes the effective `WebDAV` endpoint origin.
+    ///
+    /// When invoked inside [`Self::capture_deferred_credential_clears`], RAM/env suppression
+    /// executes immediately under lock while blocking OS keyring deletes are queued for off-lock
+    /// execution.
     pub(crate) fn clear_webdav_credentials_if_origin_changed(
         &mut self,
         previous: Option<(String, WebDavConfig)>,
@@ -782,85 +945,73 @@ impl CoreApi {
                 next_url,
                 next_config.allow_insecure_local_http,
             );
-        if origin_changed {
-            self.webdav_config_generation = self.webdav_config_generation.wrapping_add(1);
-            let mut purged_any = false;
-            match self.sync_credentials.clear(&previous_key) {
-                Ok(cleared) => {
-                    purged_any |= cleared;
-                }
-                Err(sync_error) => {
-                    let core_error = sync_error.into_core_error();
-                    self.record_sync_log_lazy(
-                        LogLevel::Warn,
-                        "sync.credentials.cleanup_failed",
-                        Some(core_error.public_message()),
-                        |fields| {
-                            fields.insert("error_code".to_owned(), core_error.code().to_owned());
-                            fields.insert("reason".to_owned(), "origin_changed".to_owned());
-                        },
-                    );
-                }
+        if !origin_changed {
+            return;
+        }
+
+        self.webdav_config_generation = self.webdav_config_generation.wrapping_add(1);
+        let mut keys_to_clear = vec![previous_key];
+        if let Ok(next_key) = self.active_vault_credential_key() {
+            if keys_to_clear.first().map(String::as_str) != Some(next_key.as_str()) {
+                keys_to_clear.push(next_key);
             }
-            if let Ok(next_key) = self.active_vault_credential_key() {
-                if next_key != previous_key {
-                    match self.sync_credentials.clear(&next_key) {
-                        Ok(cleared) => {
-                            purged_any |= cleared;
+        }
+
+        let capturing_deferred = DEFERRED_ORIGIN_CLEARS.with(|cell| cell.borrow().is_some());
+        let mut purged_any = false;
+        for vault_key in keys_to_clear {
+            if capturing_deferred {
+                match self.sync_credentials.prepare_clear_off_lock(&vault_key) {
+                    Ok((cleared_sync, deferred)) => {
+                        purged_any |= cleared_sync;
+                        if let Some(op) = deferred {
+                            DEFERRED_ORIGIN_CLEARS.with(|cell| {
+                                if let Some(list) = cell.borrow_mut().as_mut() {
+                                    list.push(op);
+                                }
+                            });
                         }
-                        Err(sync_error) => {
-                            let core_error = sync_error.into_core_error();
-                            self.record_sync_log_lazy(
-                                LogLevel::Warn,
-                                "sync.credentials.cleanup_failed",
-                                Some(core_error.public_message()),
-                                |fields| {
-                                    fields.insert(
-                                        "error_code".to_owned(),
-                                        core_error.code().to_owned(),
-                                    );
-                                    fields.insert("reason".to_owned(), "origin_changed".to_owned());
-                                },
-                            );
-                        }
+                    }
+                    Err(sync_error) => {
+                        let core_error = sync_error.into_core_error();
+                        self.record_sync_log_lazy(
+                            LogLevel::Warn,
+                            "sync.credentials.cleanup_failed",
+                            Some(core_error.public_message()),
+                            |fields| {
+                                fields
+                                    .insert("error_code".to_owned(), core_error.code().to_owned());
+                                fields.insert("reason".to_owned(), "origin_changed".to_owned());
+                            },
+                        );
+                    }
+                }
+            } else {
+                match self.sync_credentials.clear(&vault_key) {
+                    Ok(cleared) => {
+                        purged_any |= cleared;
+                    }
+                    Err(sync_error) => {
+                        let core_error = sync_error.into_core_error();
+                        self.record_sync_log_lazy(
+                            LogLevel::Warn,
+                            "sync.credentials.cleanup_failed",
+                            Some(core_error.public_message()),
+                            |fields| {
+                                fields
+                                    .insert("error_code".to_owned(), core_error.code().to_owned());
+                                fields.insert("reason".to_owned(), "origin_changed".to_owned());
+                            },
+                        );
                     }
                 }
             }
-            if purged_any {
-                self.record_sync_log_lazy(
-                    LogLevel::Info,
-                    "sync.credentials.purged",
-                    None,
-                    |fields| {
-                        fields.insert("reason".to_owned(), "origin_changed".to_owned());
-                    },
-                );
-            }
         }
-    }
-
-    /// Enriches a baseline/conflict [`SyncStatusSnapshot`] with active `WebDAV` configuration,
-    /// credential availability, and in-memory run status.
-    pub(crate) fn enrich_sync_status(
-        &self,
-        mut status: SyncStatusSnapshot,
-    ) -> Result<SyncStatusSnapshot, CoreError> {
-        let vault_key = self.active_vault_credential_key()?;
-        let config = self.settings.webdav_sync_config();
-        let configured = !config.endpoint_url.trim().is_empty();
-        let has_credentials = self
-            .sync_credentials
-            .has_credentials_with_probe(&vault_key, configured)
-            .unwrap_or(false);
-        status.configured = configured;
-        status.credential_storage = self.sync_credentials.storage_status(&vault_key);
-        status.enabled = config.enabled;
-        status.has_credentials = has_credentials;
-        status.last_error.clone_from(&self.sync_last_error);
-        status.sync_in_progress = self.sync_in_progress;
-        status.sync_interval_seconds = config.sync_interval_seconds;
-        status.sync_mode = config.sync_mode;
-        Ok(status)
+        if purged_any {
+            self.record_sync_log_lazy(LogLevel::Info, "sync.credentials.purged", None, |fields| {
+                fields.insert("reason".to_owned(), "origin_changed".to_owned());
+            });
+        }
     }
 
     /// Returns `true` when an off-lock `WebDAV` configuration update holds the active lease.
@@ -920,7 +1071,11 @@ impl CoreApi {
 
     /// Finalizes a failed sync run, persists the sanitized last error, logs it, and emits
     /// [`CoreEvent::SyncFailed`].
-    pub(crate) fn finish_sync_run_failure(&mut self, error: &CoreError, extra_secrets: &[String]) {
+    pub(crate) fn finish_sync_run_failure(
+        &mut self,
+        error: &CoreError,
+        extra_secrets: &[SecretString],
+    ) {
         let run_id = self.active_sync_run_id.take();
         let duration_ms = self
             .active_sync_started_at
@@ -928,7 +1083,8 @@ impl CoreApi {
             .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let trigger = self.active_sync_trigger.take();
         self.sync_in_progress = false;
-        let sanitized_message = sanitize_webdav_error_text(&error.to_string(), extra_secrets);
+        let sanitized_message =
+            sanitize_webdav_error_text_with_secrets(&error.to_string(), extra_secrets);
         self.sync_last_error = Some(sanitized_message.clone());
 
         self.record_sync_log_lazy(
@@ -1052,13 +1208,7 @@ impl CoreApi {
     ) {
         for retry in diagnostics {
             self.record_sync_log_lazy(LogLevel::Warn, "sync.webdav.retry", None, |fields| {
-                fields.insert("method".to_owned(), retry.method.clone());
-                fields.insert("attempt".to_owned(), retry.attempt.to_string());
-                fields.insert("delay_ms".to_owned(), retry.delay_ms.to_string());
-                fields.insert("reason".to_owned(), retry.reason.clone());
-                if let Some(status) = retry.status {
-                    fields.insert("status".to_owned(), status.to_string());
-                }
+                retry.populate_log_fields(fields);
             });
         }
     }
@@ -1069,11 +1219,12 @@ impl CoreApi {
         self.sync_in_progress && matches!(self.active_sync_run_id, Some(active) if active == run_id)
     }
 
-    /// Registers credential tokens in [`crate::logging::LogStore`] so they are redacted in all logs.
-    pub(crate) fn register_sync_redaction_tokens(&mut self, tokens: &[String]) {
+    /// Registers wipe-on-drop credential tokens in [`crate::logging::LogStore`] so they are
+    /// redacted across all diagnostic logs.
+    pub(crate) fn register_sync_redaction_tokens(&mut self, tokens: &[SecretString]) {
         let store = self.logging.store_mut();
         for token in tokens {
-            store.register_secret(token);
+            store.register_secret(token.expose_str());
         }
     }
 }
@@ -1243,8 +1394,7 @@ mod tests {
         let remote_after_clear = core
             .build_configured_webdav_remote()
             .expect("build remote after clear");
-        let empty_tokens: &[String] = &[];
-        assert_eq!(remote_after_clear.redaction_tokens(), empty_tokens);
+        assert_eq!(remote_after_clear.redaction_tokens().len(), 0);
 
         // 2. Storing explicit credentials lifts suppression, then switching origin via
         //    configure_webdav_sync must suppress env fallback on the new origin.
@@ -1282,7 +1432,7 @@ mod tests {
         let remote_after_switch = core
             .build_configured_webdav_remote()
             .expect("build remote after switch");
-        assert_eq!(remote_after_switch.redaction_tokens(), empty_tokens);
+        assert_eq!(remote_after_switch.redaction_tokens().len(), 0);
 
         // 3. Re-store explicit token on origin-b, then switch origin via generic config option
         //    (exercising clear_webdav_credentials_if_origin_changed) -> env secret must not leak.
@@ -1319,7 +1469,7 @@ mod tests {
         let remote_after_config_change = core
             .build_configured_webdav_remote()
             .expect("build remote after settings_set");
-        assert_eq!(remote_after_config_change.redaction_tokens(), empty_tokens);
+        assert_eq!(remote_after_config_change.redaction_tokens().len(), 0);
 
         let _ = fs::remove_dir_all(&root);
     }

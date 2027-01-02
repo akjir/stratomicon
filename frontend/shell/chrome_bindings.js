@@ -218,10 +218,18 @@ export function createWindowChromeController(context) {
                 return null;
             }
             state.platformCapabilities = capabilities;
-        } catch {
+        } catch (error) {
             if (state.disposed) {
                 return null;
             }
+            logShellDiagnostic(
+                state,
+                "warn",
+                "ui",
+                "shell.platform_capabilities_failed",
+                { error: formatShellError(error) },
+                "Failed to fetch platform capabilities."
+            );
             state.platformCapabilities = null;
         }
         if (!state.disposed) {
@@ -245,10 +253,18 @@ export function createWindowChromeController(context) {
                 return state.windowState;
             }
             state.windowState = windowState;
-        } catch {
+        } catch (error) {
             if (state.disposed) {
                 return state.windowState;
             }
+            logShellDiagnostic(
+                state,
+                "warn",
+                "ui",
+                "shell.window_state_failed",
+                { error: formatShellError(error) },
+                "Failed to fetch desktop window state."
+            );
             state.windowState = createDefaultWindowState();
         }
         if (!state.disposed) {
@@ -287,6 +303,14 @@ export function createWindowChromeController(context) {
             );
         } catch (error) {
             if (!state.disposed) {
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    "shell.window_frame_change_failed",
+                    { error: formatShellError(error), frameMode: normalized },
+                    "Failed to persist desktop window frame preference."
+                );
                 notify(formatShellError(error), "error");
             }
         }
@@ -324,16 +348,12 @@ export function logShellListenerError(state, eventName, error) {
  * @param {unknown} error Caught IPC rejection.
  */
 export function logWindowIpcError(state, action, error) {
-    if (typeof state.transport?.logEvent !== "function") {
-        return;
-    }
-    void state.transport
-        .logEvent(
-            "warn",
-            "ui",
-            "shell.window_ipc_failed",
-            { action, error: formatShellError(error) },
-            null
-        )
-        .catch(() => {});
+    logShellDiagnostic(
+        state,
+        "warn",
+        "ui",
+        "shell.window_ipc_failed",
+        { action, error: formatShellError(error) },
+        null
+    );
 }

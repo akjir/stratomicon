@@ -879,3 +879,299 @@ test("app-infobox: blocks prototype keys, escapes XSS labels/values, and logs em
         true
     );
 });
+
+test("Wave 3A [BUG/MEM/UI/TRACE]: infobox disposes overwritten child handles, clears activeEmbeddedKey and stale focus, prunes collapsed sections, uses bubble switches, and logs trace spans", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createTestRegistry(documentObject);
+    registerNomComponents(globalObject);
+    const ElementCtor = globalObject.customElements.get(INFOBOX_BLOCK_TAG_NAME);
+    const host = new ElementCtor();
+    host.ownerDocument = documentObject;
+    const controller = new AbortController();
+    t.after(() => {
+        controller.abort();
+        disposePluginRuntime();
+    });
+
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const logEntries = [];
+    const log = {
+        debug: async (event, fields) => {
+            logEntries.push({ event, fields: fields ?? {}, level: "debug" });
+            return {};
+        },
+        error: async (event, fields) => {
+            logEntries.push({ event, fields: fields ?? {}, level: "error" });
+            return {};
+        },
+        info: async (event, fields) => {
+            logEntries.push({ event, fields: fields ?? {}, level: "info" });
+            return {};
+        },
+        trace: async (event, fields) => {
+            logEntries.push({ event, fields: fields ?? {}, level: "trace" });
+            return {};
+        },
+        warn: async (event, fields) => {
+            logEntries.push({ event, fields: fields ?? {}, level: "warn" });
+            return {};
+        },
+    };
+
+    // 1. Resting duplicate childKey overwrite disposes prior mounted handle cleanly and emits trace span.
+    /** @type {Array<{ disposed: boolean, id: number }>} */
+    const mountedHandles = [];
+    const duplicateSlotBlock = {
+        children: [
+            {
+                children: [
+                    {
+                        children: [
+                            { arguments: [{ kind: "quoted", value: "assets/a.png" }], kind: "field", name: "src" },
+                        ],
+                        directive: "app-media::image",
+                        id: "dupImg",
+                        kind: "sub_block",
+                        modified: null,
+                    },
+                    {
+                        children: [
+                            { arguments: [{ kind: "quoted", value: "assets/b.png" }], kind: "field", name: "src" },
+                        ],
+                        directive: "app-media::image",
+                        id: "dupImg",
+                        kind: "sub_block",
+                        modified: null,
+                    },
+                ],
+                directive: "slot",
+                id: "dupSlot",
+                kind: "sub_block",
+                modified: null,
+            },
+            {
+                children: [
+                    { arguments: [{ kind: "quoted", value: "Section A" }], kind: "field", name: "title" },
+                    { arguments: [{ kind: "bare", value: "false" }], kind: "field", name: "collapsed" },
+                ],
+                directive: "section",
+                id: "secA",
+                kind: "sub_block",
+                modified: null,
+            },
+            {
+                arguments: [{ kind: "quoted", value: "Val A" }],
+                kind: "field",
+                name: "field_a",
+            },
+        ],
+        directive: APP_INFOBOX_BLOCK_DIRECTIVE,
+        id: "ibWave3a1",
+        modified: "2027-01-01T00:00:00Z",
+    };
+
+    const mountChildBlock = async () => {
+        const record = { disposed: false, id: mountedHandles.length + 1 };
+        mountedHandles.push(record);
+        return {
+            dispose() {
+                record.disposed = true;
+            },
+            trimMemory() {},
+            update() {},
+        };
+    };
+
+    host.setPluginContext({
+        log,
+        nom: {
+            block: duplicateSlotBlock,
+            file: { entity: { directive: "document", id: "5aLkArA001" } },
+            isEditing: false,
+            mountChildBlock,
+            readOnly: true,
+            renderInline: (raw) => documentObject.createTextNode(raw),
+            theme: "dark",
+            vaultEpoch: 1,
+        },
+        pluginId: "app-infobox",
+        resolveAssetUrl: () => null,
+        settings: {},
+        signal: controller.signal,
+        transport: {},
+        ui: STRATOMICON_UI,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(mountedHandles.length, 2);
+    assert.equal(mountedHandles[0].disposed, true, "overwritten resting childKey handle must be disposed");
+    assert.equal(mountedHandles[1].disposed, false, "latest resting childKey handle stays alive");
+    assert.equal(
+        logEntries.some(
+            (entry) =>
+                entry.level === "trace" &&
+                entry.event === "infobox.embedded_child_mount" &&
+                entry.fields.mode === "resting" &&
+                typeof entry.fields.duration_ms === "number"
+        ),
+        true,
+        "resting embedded child mount must emit trace span with duration_ms"
+    );
+
+    // 2. Collapse Section A in resting mode, remove Section A, then re-add Section A -> must NOT remember stale collapsed state.
+    const secToggle = host.querySelector(".app-infobox-section-toggle");
+    assert.equal(secToggle !== null, true);
+    assert.equal(secToggle.getAttribute("aria-expanded"), "true");
+    secToggle.dispatchEvent({ stopPropagation() {}, type: "click" });
+    assert.equal(
+        host.querySelector(".app-infobox-section-toggle")?.getAttribute("aria-expanded"),
+        "false"
+    );
+
+    // Update block without secA so #collapsedSections prunes "secA".
+    const withoutSecA = {
+        ...duplicateSlotBlock,
+        children: [duplicateSlotBlock.children[2]],
+    };
+    host.updateNomContext({
+        block: withoutSecA,
+        file: { entity: { directive: "document", id: "5aLkArA001" } },
+        isEditing: false,
+        mountChildBlock,
+        readOnly: true,
+        renderInline: (raw) => documentObject.createTextNode(raw),
+        theme: "dark",
+        vaultEpoch: 1,
+    });
+
+    // Re-add secA with default collapsed=false; pruned state must render expanded (true).
+    const withSecAAgain = {
+        ...duplicateSlotBlock,
+        children: [duplicateSlotBlock.children[1], duplicateSlotBlock.children[2]],
+    };
+    host.updateNomContext({
+        block: withSecAAgain,
+        file: { entity: { directive: "document", id: "5aLkArA001" } },
+        isEditing: false,
+        mountChildBlock,
+        readOnly: true,
+        renderInline: (raw) => documentObject.createTextNode(raw),
+        theme: "dark",
+        vaultEpoch: 1,
+    });
+    assert.equal(
+        host.querySelector(".app-infobox-section-toggle")?.getAttribute("aria-expanded"),
+        "true",
+        "#collapsedSections must prune removed section IDs on block update"
+    );
+
+    // 3. Edit mode: duplicate childKey disposes overwritten handle, section collapse renders as bubble switch,
+    //    slot removal clears activeEmbeddedKey so Escape is not swallowed, and renderEditor clears lastFocusedInlineInput.
+    mountedHandles.length = 0;
+    /** @type {((kind: string) => boolean) | null} */
+    let formatHandler = null;
+    let formattedInputCalls = 0;
+    /** @type {NomBlock | null} */
+    let latestMutatedBlock = null;
+    host.updateNomContext({
+        block: duplicateSlotBlock,
+        file: { entity: { directive: "document", id: "5aLkArA001" } },
+        isEditing: true,
+        mountChildBlock,
+        onApplyFormat: () => {
+            formattedInputCalls += 1;
+        },
+        onInputBlock: (nextBlock) => {
+            latestMutatedBlock = nextBlock;
+        },
+        onRegisterFormatHandler: (handler) => {
+            formatHandler = handler;
+        },
+        readOnly: false,
+        renderInline: (raw) => documentObject.createTextNode(raw),
+        theme: "dark",
+        vaultEpoch: 1,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(mountedHandles.length, 2);
+    assert.equal(mountedHandles[0].disposed, true, "overwritten edit childKey handle must be disposed");
+    assert.equal(mountedHandles[1].disposed, false);
+    assert.equal(
+        logEntries.some(
+            (entry) =>
+                entry.level === "trace" &&
+                entry.event === "infobox.embedded_child_mount" &&
+                entry.fields.mode === "edit" &&
+                typeof entry.fields.duration_ms === "number"
+        ),
+        true,
+        "edit embedded child mount must emit trace span with duration_ms"
+    );
+
+    // Section collapse uses STRAT-UI bubble switch (button[role="switch"].skit-toggle), zero checkbox inputs.
+    assert.equal(host.querySelectorAll('input[type="checkbox"]').length, 0);
+    const collapseSwitch = host.querySelector('button[role="switch"].skit-toggle');
+    assert.equal(collapseSwitch !== null, true);
+    assert.equal(collapseSwitch.getAttribute("aria-checked"), "false");
+    collapseSwitch.dispatchEvent({ type: "click" });
+    assert.equal(collapseSwitch.getAttribute("aria-checked"), "true");
+    assert.equal(latestMutatedBlock !== null, true);
+    const parsedAfterToggle = parseInfoboxBlock(latestMutatedBlock);
+    const toggledSection = parsedAfterToggle.items.find((item) => item.kind === "section");
+    assert.equal(toggledSection?.kind === "section" && toggledSection.collapsed, true);
+
+    // Focus an inline input, verify formatHandler applies to it, then trigger renderEditor via editToggle
+    // and verify stale detached lastFocusedInlineInput was cleared (formatHandler does not call onApplyFormat).
+    const titleInput = host.querySelector('input[aria-label="Infobox title"]');
+    assert.equal(titleInput !== null, true);
+    titleInput.dispatchEvent({ type: "focus" });
+    formatHandler?.("bold");
+    assert.equal(formattedInputCalls, 1);
+
+    // Enter embedded edit on first child -> triggers renderEditor(), clearing lastFocusedInlineInput.
+    const editChildButtons = host
+        .querySelectorAll("button")
+        .filter((btn) => btn.textContent === "Edit block");
+    assert.equal(editChildButtons.length, 2);
+    editChildButtons[0].dispatchEvent({ stopPropagation() {}, type: "click" });
+    formatHandler?.("bold");
+    assert.equal(
+        formattedInputCalls,
+        1,
+        "renderEditor must clear lastFocusedInlineInput so format does not target detached input"
+    );
+
+    // Remove the slot item directly (via the slot card's Remove button) while activeEmbeddedKey is set;
+    // Escape must then NOT be stopped (because activeEmbeddedKey was cleared on slot removal).
+    const removeButtons = host
+        .querySelectorAll("button")
+        .filter((btn) => btn.textContent === "Remove");
+    // Remove both embedded children so the slot itself is removed, or click slot remove button if present.
+    const slotRemoveButton = host.querySelector('.app-infobox-editor-slot .btn-ghost-danger[aria-label="Remove item"]');
+    if (slotRemoveButton !== null) {
+        slotRemoveButton.dispatchEvent({ stopPropagation() {}, type: "click" });
+    } else if (removeButtons.length > 0) {
+        removeButtons[0].dispatchEvent({ stopPropagation() {}, type: "click" });
+    }
+    let escapeStopped = false;
+    const editorRoot = host.querySelector("[data-infobox-editor]");
+    assert.equal(editorRoot !== null, true);
+    editorRoot.dispatchEvent({
+        isComposing: false,
+        key: "Escape",
+        keyCode: 27,
+        preventDefault() {},
+        stopPropagation() {
+            escapeStopped = true;
+        },
+        type: "keydown",
+    });
+    assert.equal(
+        escapeStopped,
+        false,
+        "removing owning slot must clear activeEmbeddedKey so Escape propagates cleanly"
+    );
+});

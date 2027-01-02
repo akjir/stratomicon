@@ -27,6 +27,8 @@ import {
 import { renderGenericEntityView } from "./schema_form_view.js";
 import { syncAutoSizeTextareas } from "./views.js";
 
+/** @type {WeakMap<Map<string, EntitySummary>, { entities: Array<EntitySummary>, revision: number, size: number }>} */
+const CACHED_ENTITIES_BY_LOOKUP = new WeakMap();
 const DOCUMENT_KNOWN_FIELDS = new Set(["aliases", "doc_spec", "tags", "template"]);
 const TEMPLATE_KNOWN_FIELDS = new Set([
     "default_folder",
@@ -46,6 +48,7 @@ const TEMPLATE_KNOWN_FIELDS = new Set([
  *   ready: Promise<HTMLElement | null> | null,
  * }} DisplayInPlaceTransitionResult
  * @typedef {{
+ *   catalogRevision?: number,
  *   detail?: EntityDetail,
  *   draftFile?: NomFile,
  *   draftTitle?: string | null,
@@ -61,7 +64,7 @@ const TEMPLATE_KNOWN_FIELDS = new Set([
  *   controller: { setReadOnly: (nextReadOnly: boolean, nextAllowedBlockRules: Array<BlockRule>, nextHighlightedBlockId: string | null) => void } | null,
  *   handleEntry: { handle: MountedNomPluginViewHandle, nomContext: NomHandlerViewContext } | null,
  *   mountSeq: number,
- *   renderedBlock: NomBlock,
+ *   renderedBlock: NomBlock | null,
  *   slotContainer: HTMLElement,
  * }} MountedBlockSlotEntry
  */
@@ -72,7 +75,7 @@ const TEMPLATE_KNOWN_FIELDS = new Set([
  * @param {{ blocksContainer: HTMLElement, headerMetaContainer?: HTMLElement | null, titleContainer: HTMLElement, validationContainer?: HTMLElement | null }} containers Display DOM targets.
  * @param {EntityDetail} detail Persisted `.nom` entity detail payload from core.
  * @param {NomFile} draftFile Mutable working draft `.nom` file AST.
- * @param {{ activeSchema?: ActiveSchema | null, createIcon?: ShellPluginApi["createIcon"] | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, onOpenPluginSettings?: (() => void) | null, readOnly?: boolean, theme?: string, vaultEpoch?: number | null }} viewState Active display UI state.
+ * @param {{ activeSchema?: ActiveSchema | null, catalogRevision?: number, createIcon?: ShellPluginApi["createIcon"] | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, onOpenPluginSettings?: (() => void) | null, readOnly?: boolean, theme?: string, ui?: Readonly<StratomiconUiApi> | null, vaultEpoch?: number | null }} viewState Active display UI state.
  * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
  * @param {AppBaseDisplayCallbacks} callbacks Interactive inline-edit and persistence callbacks.
  * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, patchBlocks: (options?: DisplayPatchOptions) => DisplayInPlaceTransitionResult, ready: Promise<HTMLElement | null>, rerenderEditingBlock: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, setInlineTarget: (nextEditingTarget: AppBaseInlineTarget | null, options?: DisplayPatchOptions) => DisplayInPlaceTransitionResult, trimMemory: () => void, updateReadOnly: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean, updateTheme: (nextTheme: string) => void }}
@@ -100,7 +103,9 @@ export function renderDisplayWorkspace(
     let currentHighlightedBlockId = viewState.highlightedBlockId ?? null;
     let currentTheme = viewState.theme ?? "dark";
     let currentEntityLookup = entityLookup;
-    let currentEntities = Array.from(entityLookup.values());
+    let currentCatalogRevision =
+        typeof viewState.catalogRevision === "number" ? viewState.catalogRevision : null;
+    let currentEntities = resolveEntitiesSnapshot(entityLookup, currentCatalogRevision);
     let disposed = false;
     let initialMountSettled = false;
     /** @type {((nextFocusHint: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }) | null} */
@@ -334,10 +339,16 @@ export function renderDisplayWorkspace(
                 ? transitionOptions.highlightedBlockId
                 : currentHighlightedBlockId;
         const nextEntityLookup = transitionOptions.entityLookup ?? currentEntityLookup;
+        const nextCatalogRevision =
+            typeof transitionOptions.catalogRevision === "number"
+                ? transitionOptions.catalogRevision
+                : currentCatalogRevision;
         const nextEntities =
-            nextEntityLookup === currentEntityLookup
+            nextEntityLookup === currentEntityLookup &&
+            nextCatalogRevision === currentCatalogRevision &&
+            nextEntityLookup.size === currentEntities.length
                 ? currentEntities
-                : Array.from(nextEntityLookup.values());
+                : resolveEntitiesSnapshot(nextEntityLookup, nextCatalogRevision);
         const nextHeadingNumberMap = computeHeadingNumbers(nextBlocks);
         const nextDiagnosticsByBlockId = groupDiagnosticsByBlockId(
             nextDetail.validation?.diagnostics,
@@ -385,6 +396,7 @@ export function renderDisplayWorkspace(
         currentDraftTitle = nextDraftTitle;
         currentHighlightedBlockId = nextHighlightedBlockId;
         currentEntityLookup = nextEntityLookup;
+        currentCatalogRevision = nextCatalogRevision;
         currentEntities = nextEntities;
         currentHeadingNumberMap = nextHeadingNumberMap;
         currentFixedPolicy = computeFixedBlockPolicy(nextEntity);
@@ -678,7 +690,7 @@ export function renderDisplayWorkspace(
             controller: null,
             handleEntry: null,
             mountSeq: 0,
-            renderedBlock: cloneNomAst(block),
+            renderedBlock: null,
             slotContainer,
         };
         mountedSlotsById.set(block.id, slotEntry);
@@ -732,6 +744,7 @@ export function renderDisplayWorkspace(
         readOnly: currentReadOnly,
         registerInlineField: callbacks.registerInlineField,
         theme: viewState.theme ?? "dark",
+        ui: viewState.ui ?? null,
         vaultEpoch: viewState.vaultEpoch ?? null,
     };
 
@@ -930,6 +943,34 @@ function inspectEntityFieldsTransition(entityDirective, prevFields, nextFields) 
         canUpdate: nomAstEqual(prevUnknown, nextUnknown),
         headerChanged: true,
     };
+}
+
+/**
+ * Returns a cached `Array<EntitySummary>` snapshot for `entityLookup` when `catalogRevision`
+ * has not advanced, avoiding redundant `Array.from(entityLookup.values())` copies across renders.
+ * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
+ * @param {number | null} catalogRevision Monotonic catalog revision, or `null` when untracked.
+ * @returns {Array<EntitySummary>}
+ */
+function resolveEntitiesSnapshot(entityLookup, catalogRevision) {
+    if (catalogRevision !== null) {
+        const cached = CACHED_ENTITIES_BY_LOOKUP.get(entityLookup);
+        if (
+            cached !== undefined &&
+            cached.revision === catalogRevision &&
+            cached.size === entityLookup.size
+        ) {
+            return cached.entities;
+        }
+        const entities = Array.from(entityLookup.values());
+        CACHED_ENTITIES_BY_LOOKUP.set(entityLookup, {
+            entities,
+            revision: catalogRevision,
+            size: entityLookup.size,
+        });
+        return entities;
+    }
+    return Array.from(entityLookup.values());
 }
 
 /**

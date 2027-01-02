@@ -3,8 +3,6 @@
 
 //! HTTP security middleware, bounded JSON body extractors, and shared transport utilities.
 
-use std::env;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Bytes};
@@ -20,11 +18,10 @@ use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use stratomicon_core::{
-    LogLevel, LogSubsystem, MAX_CACHE_ENTRY_BYTES_CORE, MAX_VAULT_BINARY_BYTES,
+    LogLevel, LogSubsystem, PerfTraceSpan, MAX_CACHE_ENTRY_BYTES_CORE, MAX_VAULT_BINARY_BYTES,
 };
 use tokio::sync::watch;
 
-use crate::config::LOG_LEVEL_ENV_VAR;
 use crate::error::ServerError;
 use crate::security;
 use crate::state::ServerState;
@@ -42,9 +39,6 @@ pub(super) const MAX_CACHE_HTTP_BODY_BYTES: usize =
 
 /// Maximum permitted HTTP JSON request body size (4 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
-
-/// Cached flag indicating whether `STRATOMICON_LOG=debug` was enabled at process start.
-static DEBUG_LOG_ENABLED: OnceLock<bool> = OnceLock::new();
 
 /// Axum extractor reading a bounded binary-upload JSON request body up to [`MAX_BINARY_HTTP_BODY_BYTES`].
 pub(super) struct BoundedBinaryJson<T>(pub(super) T);
@@ -141,18 +135,6 @@ pub(super) struct RelativePathBody {
     pub relative_path: String,
 }
 
-/// Emits a structured stderr debug log line when `STRATOMICON_LOG=debug` is set.
-pub(super) fn log_debug(subsystem: &str, message: &str) {
-    let is_debug = *DEBUG_LOG_ENABLED.get_or_init(|| {
-        env::var_os(LOG_LEVEL_ENV_VAR)
-            .and_then(|value| value.into_string().ok())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("debug"))
-    });
-    if is_debug {
-        eprintln!("[debug][{subsystem}] {message}");
-    }
-}
-
 /// Reads at most [`MAX_HTTP_BODY_BYTES`] bytes from `request`, enforcing [`HTTP_BODY_READ_TIMEOUT`]
 /// and cancelling promptly on server shutdown.
 pub(super) async fn read_bounded_body(
@@ -169,6 +151,7 @@ pub(super) async fn security_middleware(
     request: Request,
     next: Next,
 ) -> Response {
+    let trace_span = PerfTraceSpan::start_if(state.core().should_log_core(LogLevel::Trace));
     let method = request.method().clone();
     let route_group = classify_http_route_group(request.uri().path());
 
@@ -185,7 +168,15 @@ pub(super) async fn security_middleware(
                 fields.insert("status".to_owned(), "421".to_owned());
             },
         );
-        return error.into_response();
+        let response = error.into_response();
+        record_http_request_trace(
+            &state,
+            trace_span,
+            &method,
+            route_group,
+            response.status().as_u16(),
+        );
+        return response;
     }
     let validated_origin = match validate_request_origin(request.headers()) {
         Ok(origin) => origin,
@@ -202,7 +193,15 @@ pub(super) async fn security_middleware(
                     fields.insert("status".to_owned(), "403".to_owned());
                 },
             );
-            return error.into_response();
+            let response = error.into_response();
+            record_http_request_trace(
+                &state,
+                trace_span,
+                &method,
+                route_group,
+                response.status().as_u16(),
+            );
+            return response;
         }
     };
 
@@ -220,6 +219,7 @@ pub(super) async fn security_middleware(
                 "Authorization, Content-Type, Accept, If-None-Match, If-Range, Range, Last-Event-ID, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
             ),
         );
+        record_http_request_trace(&state, trace_span, &method, route_group, 204);
         return preflight;
     }
 
@@ -227,6 +227,7 @@ pub(super) async fn security_middleware(
         Ok(token) => token,
         Err(error) => {
             log_auth_denied(&state, &method, route_group, "duplicate_authorization");
+            record_http_request_trace(&state, trace_span, &method, route_group, 401);
             return build_unauthorized_response(error, validated_origin.as_deref());
         }
     };
@@ -240,24 +241,27 @@ pub(super) async fn security_middleware(
             "invalid_bearer_token"
         };
         log_auth_denied(&state, &method, route_group, reason);
+        record_http_request_trace(&state, trace_span, &method, route_group, 401);
         return build_unauthorized_response(ServerError::AuthRequired, validated_origin.as_deref());
     }
 
     let mut response = next.run(request).await;
+    let status_code = response.status().as_u16();
     if response.status().is_server_error() {
-        let status_code = response.status().as_u16();
+        let error_method = method.clone();
         state.log_event_lazy_async(
             LogLevel::Error,
             LogSubsystem::Transport,
             "server.http.server_error",
             None,
             move |fields| {
-                fields.insert("method".to_owned(), method.as_str().to_owned());
+                fields.insert("method".to_owned(), error_method.as_str().to_owned());
                 fields.insert("route".to_owned(), route_group.to_owned());
                 fields.insert("status".to_owned(), status_code.to_string());
             },
         );
     }
+    record_http_request_trace(&state, trace_span, &method, route_group, status_code);
     apply_loopback_cors_headers(response.headers_mut(), validated_origin.as_deref());
     response
 }
@@ -384,6 +388,32 @@ fn log_auth_denied(
             fields.insert("status".to_owned(), "401".to_owned());
         },
     );
+}
+
+/// Records a `LogLevel::Trace` latency telemetry entry for one completed HTTP request when enabled.
+fn record_http_request_trace(
+    state: &ServerState,
+    trace_span: PerfTraceSpan,
+    method: &Method,
+    route_group: &'static str,
+    status_code: u16,
+) {
+    trace_span.finish_with(|duration_us, duration_ms| {
+        let trace_method = method.as_str().to_owned();
+        state.log_event_lazy_async(
+            LogLevel::Trace,
+            LogSubsystem::Transport,
+            "server.http.request",
+            None,
+            move |fields| {
+                fields.insert("duration_ms".to_owned(), duration_ms);
+                fields.insert("duration_us".to_owned(), duration_us.to_string());
+                fields.insert("method".to_owned(), trace_method);
+                fields.insert("route".to_owned(), route_group.to_owned());
+                fields.insert("status".to_owned(), status_code.to_string());
+            },
+        );
+    });
 }
 
 /// Reads at most [`MAX_HTTP_BODY_BYTES`] bytes from `request` under `timeout` and shutdown watch.
@@ -568,6 +598,81 @@ mod tests {
                 .get(ACCESS_CONTROL_ALLOW_METHODS)
                 .and_then(|value| value.to_str().ok()),
             Some("GET, HEAD, POST, OPTIONS")
+        );
+    }
+
+    #[tokio::test]
+    async fn security_middleware_records_trace_latency_event_when_trace_logging_is_enabled() {
+        use axum::routing::get;
+        use axum::Router;
+        use stratomicon_core::RuntimeMode;
+        use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
+        use tower::ServiceExt;
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let logging_scope = SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "logging".to_owned(),
+        };
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "enabled".to_owned(),
+                scope: logging_scope.clone(),
+                value: serde_json::Value::Bool(true),
+            })
+            .expect("enable logging");
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "level".to_owned(),
+                scope: logging_scope,
+                value: serde_json::Value::String("trace".to_owned()),
+            })
+            .expect("enable trace logging");
+
+        let router = Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                security_middleware,
+            ))
+            .with_state(state.clone());
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header(HOST, "127.0.0.1:3847")
+            .body(Body::empty())
+            .expect("build GET /health request");
+        let response = router.oneshot(request).await.expect("middleware response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let recorded = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let logs = state.core().get_logs().expect("read logs");
+                if logs.lines.iter().any(|entry| {
+                    entry.event.as_deref() == Some("server.http.request")
+                        && entry.level == Some("trace")
+                        && entry.fields.get("method").map(String::as_str) == Some("GET")
+                        && entry.fields.get("route").map(String::as_str) == Some("/health")
+                        && entry.fields.get("status").map(String::as_str) == Some("200")
+                        && entry.fields.contains_key("duration_ms")
+                        && entry.fields.contains_key("duration_us")
+                }) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            recorded.is_ok(),
+            "security_middleware must record server.http.request trace latency when Trace is enabled"
         );
     }
 }

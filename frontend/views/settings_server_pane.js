@@ -5,6 +5,8 @@
  * Local API and MCP server controls pane controller for the Shell Settings modal.
  */
 
+import { enhanceSwitchElement, syncSwitchDisabled } from "./switch_helpers.js";
+
 /**
  * Creates the Local server settings pane controller with transport null checks, monotonic status
  * generation guards, per-control in-flight locks, and disposal guards.
@@ -19,6 +21,9 @@ export function createSettingsServerPaneController(context) {
     let savingRemoteVaultSwitch = false;
     let statusGeneration = 0;
     let togglingServer = false;
+
+    enhanceSwitchElement(elements.serverAutoStartCheckbox);
+    enhanceSwitchElement(elements.serverRemoteVaultSwitchCheckbox);
 
     const resolveActiveDocument = () =>
         documentObject ?? elements.serverBindInput?.ownerDocument ?? null;
@@ -66,7 +71,7 @@ export function createSettingsServerPaneController(context) {
         }
         if (elements.serverAutoStartCheckbox) {
             elements.serverAutoStartCheckbox.checked = Boolean(status.autoStart);
-            elements.serverAutoStartCheckbox.disabled = savingAutoStart;
+            syncSwitchDisabled(elements.serverAutoStartCheckbox, savingAutoStart);
         }
         if (elements.serverRemoteVaultSwitchRow) {
             elements.serverRemoteVaultSwitchRow.hidden = status.mode !== "embedded";
@@ -75,7 +80,7 @@ export function createSettingsServerPaneController(context) {
             elements.serverRemoteVaultSwitchCheckbox.checked = Boolean(
                 status.allowRemoteVaultSwitch
             );
-            elements.serverRemoteVaultSwitchCheckbox.disabled = savingRemoteVaultSwitch;
+            syncSwitchDisabled(elements.serverRemoteVaultSwitchCheckbox, savingRemoteVaultSwitch);
         }
         const bindSubmitButton = resolveBindSubmitButton();
         if (bindSubmitButton) {

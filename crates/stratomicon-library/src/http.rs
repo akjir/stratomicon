@@ -13,6 +13,10 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use crate::base64::decode_base64_strict;
 use crate::time::{civil_from_days, SECONDS_PER_DAY};
 
+/// Strict sandbox Content-Security-Policy header value applied to untrusted active documents
+/// (`HTML`, `XHTML`, `SVG`, and `XML`) served over HTTP or plugin sandbox routes.
+pub const ACTIVE_DOCUMENT_SANDBOX_CSP: &str = "sandbox; default-src 'none'";
+
 /// Default maximum byte length served in a single `206 Partial Content` response slice (2 MiB).
 pub const MAX_HTTP_RANGE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 

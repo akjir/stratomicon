@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
-use crate::logging::LogLevel;
+use crate::logging::{format_duration_ms, LogLevel, PerfTraceSpan};
 use crate::sync::conflict::ConflictKind;
 use crate::sync::error::SyncError;
 use crate::sync::remote::{
@@ -32,8 +32,8 @@ use crate::sync::remote::{
 };
 
 use self::cache_and_io::{
-    persist_baseline_with_gc_warning, persist_cycle_conflicts, persist_partial_cycle_state,
-    scan_local_vault_handles,
+    build_next_conflicts_map, emit_cycle_conflict_notifications, persist_partial_cycle_state,
+    scan_local_vault_handles, PartialCyclePersistContext,
 };
 use self::rollback::record_rollback_detected_log;
 use self::shared_settings::{sync_shared_vault_settings_phase0, Phase0Context, Phase0Outcome};
@@ -73,23 +73,29 @@ impl SyncEngine {
         core_access: &mut A,
         remote: &dyn SyncRemote,
     ) -> Result<SyncCycleSummary, SyncError> {
-        // Phase 0 pre-load: baseline, initial retention days, and rollback status for shared settings.
-        let (mut baseline_state, initial_retention_days, shared_unresolved_rollback_paths) =
+        // Phase 0 pre-load: clone lightweight SyncLocalStore path handle + filter gate under a
+        // tiny lock, then load baseline.json and conflicts.json ONCE off-lock.
+        let (sync_store, initial_retention_days, log_filter_gate) =
             core_access.with_core(|core| {
-                let baseline = core.sync_store()?.load_baseline_state()?;
+                let store = core.sync_store()?.clone();
                 let retention = core.effective_tombstone_retention_days();
-                let shared_rollback_paths: BTreeSet<String> = core
-                    .sync_store()?
-                    .list_conflicts()?
-                    .into_iter()
-                    .filter(|r| {
-                        r.kind == ConflictKind::SyncGenerationRollback
-                            && is_allowed_shared_settings_remote_path(&r.relative_path)
-                    })
-                    .map(|r| r.relative_path)
-                    .collect();
-                Ok((baseline, retention, shared_rollback_paths))
+                let gate = core.log_filter_gate();
+                Ok((store, retention, gate))
             })?;
+
+        let total_trace = PerfTraceSpan::start(&log_filter_gate);
+        let trace_enabled = total_trace.is_active();
+
+        let mut baseline_state = sync_store.load_baseline_state()?;
+        let initial_conflicts = sync_store.load_conflict_map()?;
+        let shared_unresolved_rollback_paths: BTreeSet<String> = initial_conflicts
+            .values()
+            .filter(|report| {
+                report.kind == ConflictKind::SyncGenerationRollback
+                    && is_allowed_shared_settings_remote_path(&report.relative_path)
+            })
+            .map(|report| report.relative_path.clone())
+            .collect();
 
         let observed_generation = remote.sync_generation()?;
         let effective_generation =
@@ -110,6 +116,7 @@ impl SyncEngine {
         // Phase 0: Reconcile synced `.stratomicon/settings.nom` and
         // `.stratomicon/settings/plugins/<plugin_id>.nom` BEFORE Phase 1 vault sync so freshly
         // synced `core.excluded_paths` and `sync.tombstone_retention_days` take effect immediately.
+        let phase0_span = PerfTraceSpan::start_if(trace_enabled);
         let mut phase0 = Phase0Outcome::default();
         let phase0_result = {
             let mut phase0_ctx = Phase0Context {
@@ -119,16 +126,19 @@ impl SyncEngine {
                 engine: self,
                 remote,
                 retention_days: initial_retention_days,
+                sync_store: &sync_store,
                 unresolved_rollback_paths: &shared_unresolved_rollback_paths,
                 vault_rollback_detected: generation_rollback_detected,
             };
             sync_shared_vault_settings_phase0(&mut phase0_ctx, &mut phase0)
         };
+        let phase0_us = phase0_span.elapsed_us().unwrap_or(0);
 
         let mut initial_summary = SyncCycleSummary::default();
         initial_summary.pushed.extend(phase0.pushed);
         initial_summary.pulled.extend(phase0.pulled);
         initial_summary.merged.extend(phase0.merged);
+        initial_summary.deleted_remote.extend(phase0.deleted_remote);
         initial_summary.unchanged.extend(phase0.unchanged);
         initial_summary
             .deferred_local_occ
@@ -141,10 +151,14 @@ impl SyncEngine {
             persist_partial_cycle_state(
                 core_access,
                 &phase0_error,
-                phase0.baseline_dirty,
-                &baseline_state,
-                &initial_cleanly_synced,
-                &initial_summary,
+                &PartialCyclePersistContext {
+                    baseline_dirty: phase0.baseline_dirty,
+                    baseline_state: &baseline_state,
+                    cleanly_synced: &initial_cleanly_synced,
+                    initial_conflicts: &initial_conflicts,
+                    summary: &initial_summary,
+                    sync_store: &sync_store,
+                },
             );
             return Err(phase0_error);
         }
@@ -158,51 +172,53 @@ impl SyncEngine {
         }
 
         // Phase 1 snapshot: re-read exclusions, retention days, and visible vault files AFTER Phase 0.
-        let (exclusions, local_handles, retention_days, unresolved_rollback_paths) =
-            match core_access.with_core(|core| {
-                let exclusions = core.vault_exclusions_arc();
-                let listed = core.list_vault_files()?;
-                let mut handles = Vec::with_capacity(listed.len());
-                for entry in listed {
-                    if self.is_path_ignored_by_core(core, &entry.relative_path) {
-                        continue;
-                    }
-                    match core.resolve_vault_file_handle(&entry.relative_path) {
-                        Ok(handle) => handles.push(handle),
-                        Err(CoreError::FileNotFound | CoreError::PathExcluded) => {}
-                        Err(error) => return Err(SyncError::Core(error)),
-                    }
+        let (exclusions, local_handles, retention_days) = match core_access.with_core(|core| {
+            let exclusions = core.vault_exclusions_arc();
+            let listed = core.list_vault_files()?;
+            let mut handles = Vec::with_capacity(listed.len());
+            for entry in listed {
+                if self.is_path_ignored_by_core(core, &entry.relative_path) {
+                    continue;
                 }
-                let retention = core.effective_tombstone_retention_days();
-                let unresolved_rollback_paths: BTreeSet<String> = core
-                    .sync_store()?
-                    .list_conflicts()?
-                    .into_iter()
-                    .filter(|report| {
-                        report.kind == ConflictKind::SyncGenerationRollback
-                            && !is_allowed_shared_settings_remote_path(&report.relative_path)
-                            && !report.matches_exclusions(&exclusions)
-                    })
-                    .map(|report| report.relative_path)
-                    .collect();
-                Ok((exclusions, handles, retention, unresolved_rollback_paths))
-            }) {
-                Ok(snapshot) => snapshot,
-                Err(phase1_error) => {
-                    persist_partial_cycle_state(
-                        core_access,
-                        &phase1_error,
-                        phase0.baseline_dirty,
-                        &baseline_state,
-                        &initial_cleanly_synced,
-                        &initial_summary,
-                    );
-                    return Err(phase1_error);
+                match core.resolve_vault_file_handle(&entry.relative_path) {
+                    Ok(handle) => handles.push(handle),
+                    Err(CoreError::FileNotFound | CoreError::PathExcluded) => {}
+                    Err(error) => return Err(SyncError::Core(error)),
                 }
-            };
+            }
+            let retention = core.effective_tombstone_retention_days();
+            Ok((exclusions, handles, retention))
+        }) {
+            Ok(snapshot) => snapshot,
+            Err(phase1_error) => {
+                persist_partial_cycle_state(
+                    core_access,
+                    &phase1_error,
+                    &PartialCyclePersistContext {
+                        baseline_dirty: phase0.baseline_dirty,
+                        baseline_state: &baseline_state,
+                        cleanly_synced: &initial_cleanly_synced,
+                        initial_conflicts: &initial_conflicts,
+                        summary: &initial_summary,
+                        sync_store: &sync_store,
+                    },
+                );
+                return Err(phase1_error);
+            }
+        };
+        let unresolved_rollback_paths: BTreeSet<String> = initial_conflicts
+            .values()
+            .filter(|report| {
+                report.kind == ConflictKind::SyncGenerationRollback
+                    && !is_allowed_shared_settings_remote_path(&report.relative_path)
+                    && !report.matches_exclusions(&exclusions)
+            })
+            .map(|report| report.relative_path.clone())
+            .collect();
 
         // Off-lock remote listing: treat missing non-root base_path as empty ONLY when the local
         // baseline has no tracked Phase 1 vault files (initial sync on a fresh subfolder).
+        let remote_list_span = PerfTraceSpan::start_if(trace_enabled);
         let has_tracked_content_baseline = baseline_state
             .entries
             .keys()
@@ -217,14 +233,19 @@ impl SyncEngine {
                 persist_partial_cycle_state(
                     core_access,
                     &sync_error,
-                    phase0.baseline_dirty,
-                    &baseline_state,
-                    &initial_cleanly_synced,
-                    &initial_summary,
+                    &PartialCyclePersistContext {
+                        baseline_dirty: phase0.baseline_dirty,
+                        baseline_state: &baseline_state,
+                        cleanly_synced: &initial_cleanly_synced,
+                        initial_conflicts: &initial_conflicts,
+                        summary: &initial_summary,
+                        sync_store: &sync_store,
+                    },
                 );
                 return Err(sync_error);
             }
         };
+        let remote_list_us = remote_list_span.elapsed_us().unwrap_or(0);
 
         let remote_metas: BTreeMap<String, RemoteObjectMeta> = remote_list
             .into_iter()
@@ -234,20 +255,27 @@ impl SyncEngine {
             })
             .map(|meta| (meta.path.clone(), meta))
             .collect();
+
+        let local_scan_span = PerfTraceSpan::start_if(trace_enabled);
         let local_files = match scan_local_vault_handles(local_handles) {
             Ok(files) => files,
             Err(scan_error) => {
                 persist_partial_cycle_state(
                     core_access,
                     &scan_error,
-                    phase0.baseline_dirty,
-                    &baseline_state,
-                    &initial_cleanly_synced,
-                    &initial_summary,
+                    &PartialCyclePersistContext {
+                        baseline_dirty: phase0.baseline_dirty,
+                        baseline_state: &baseline_state,
+                        cleanly_synced: &initial_cleanly_synced,
+                        initial_conflicts: &initial_conflicts,
+                        summary: &initial_summary,
+                        sync_store: &sync_store,
+                    },
                 );
                 return Err(scan_error);
             }
         };
+        let local_scan_us = local_scan_span.elapsed_us().unwrap_or(0);
         let local_entity_index = index_local_entity_paths(&local_files);
 
         // Layer A (vault-wide sync_generation) + Layer B (per-file prior ETag ring) rollback check.
@@ -283,10 +311,14 @@ impl SyncEngine {
                     persist_partial_cycle_state(
                         core_access,
                         &log_error,
-                        phase0.baseline_dirty,
-                        &baseline_state,
-                        &initial_cleanly_synced,
-                        &initial_summary,
+                        &PartialCyclePersistContext {
+                            baseline_dirty: phase0.baseline_dirty,
+                            baseline_state: &baseline_state,
+                            cleanly_synced: &initial_cleanly_synced,
+                            initial_conflicts: &initial_conflicts,
+                            summary: &initial_summary,
+                            sync_store: &sync_store,
+                        },
                     );
                     return Err(log_error);
                 }
@@ -305,7 +337,10 @@ impl SyncEngine {
             baseline_dirty: phase0.baseline_dirty,
             baseline_entity_ids,
             baseline_state: &mut baseline_state,
+            bytes_downloaded: phase0.bytes_downloaded,
+            bytes_uploaded: phase0.bytes_uploaded,
             cleanly_synced_paths: initial_cleanly_synced,
+            conflict_limit_warned: phase0.conflict_limit_warned,
             core_access,
             duplicate_local_entity_ids: local_entity_index.duplicate_ids,
             effective_generation,
@@ -324,31 +359,41 @@ impl SyncEngine {
             retention_days,
             rollback_detected,
             summary: initial_summary,
+            sync_store: sync_store.clone(),
             unprobed_remote_nom_paths: VecDeque::new(),
             unresolved_rollback_paths,
             vault_rollback_detected,
         };
 
-        let cycle_outcome = cycle.run_cycle_steps();
+        let cycle_outcome = cycle.run_cycle_steps_timed(trace_enabled);
         let SyncCycleRunner {
             baseline_dirty,
+            bytes_downloaded,
+            bytes_uploaded,
             cleanly_synced_paths: cleanly_synced,
             rollback_detected: finished_rollback,
             summary,
             ..
         } = cycle;
 
-        if let Err(cycle_error) = cycle_outcome {
-            persist_partial_cycle_state(
-                core_access,
-                &cycle_error,
-                baseline_dirty,
-                &baseline_state,
-                &cleanly_synced,
-                &summary,
-            );
-            return Err(cycle_error);
-        }
+        let (moves_us, paths_us) = match cycle_outcome {
+            Ok(timings) => timings,
+            Err(cycle_error) => {
+                persist_partial_cycle_state(
+                    core_access,
+                    &cycle_error,
+                    &PartialCyclePersistContext {
+                        baseline_dirty,
+                        baseline_state: &baseline_state,
+                        cleanly_synced: &cleanly_synced,
+                        initial_conflicts: &initial_conflicts,
+                        summary: &summary,
+                        sync_store: &sync_store,
+                    },
+                );
+                return Err(cycle_error);
+            }
+        };
 
         let post_generation = if finished_rollback {
             None
@@ -360,26 +405,38 @@ impl SyncEngine {
                     persist_partial_cycle_state(
                         core_access,
                         &sync_error,
-                        baseline_dirty,
-                        &baseline_state,
-                        &cleanly_synced,
-                        &summary,
+                        &PartialCyclePersistContext {
+                            baseline_dirty,
+                            baseline_state: &baseline_state,
+                            cleanly_synced: &cleanly_synced,
+                            initial_conflicts: &initial_conflicts,
+                            summary: &summary,
+                            sync_store: &sync_store,
+                        },
                     );
                     return Err(sync_error);
                 }
             }
         };
 
+        let persist_span = PerfTraceSpan::start_if(trace_enabled);
+        let (next_conflicts, conflicts_changed) =
+            build_next_conflicts_map(&initial_conflicts, &cleanly_synced, &summary);
         core_access.with_core(|core| {
             let now_utc = core.now_utc();
             baseline_state.last_synced_at = Some(now_utc);
             if let Some(generation) = post_generation {
                 baseline_state.record_sync_generation(generation);
             }
-            // Persist conflicts.json first without GC so freshly streamed conflict blobs are
-            // referenced before baseline.json persistence runs unified blob GC across both files.
-            persist_cycle_conflicts(core, &cleanly_synced, &summary, false)?;
-            persist_baseline_with_gc_warning(core, &baseline_state)?;
+            if conflicts_changed {
+                sync_store.save_conflict_map_without_gc(&next_conflicts)?;
+            }
+            sync_store.save_baseline_state_without_gc(&baseline_state)?;
+            if baseline_dirty || conflicts_changed {
+                sync_store.gc_unreferenced_blobs(&baseline_state, &next_conflicts)?;
+            }
+            let persist_us = persist_span.elapsed_us().unwrap_or(0);
+            emit_cycle_conflict_notifications(core, &next_conflicts, conflicts_changed, &summary);
             for deferred_path in summary.deferred_local_occ.iter().take(16) {
                 core.record_sync_log_lazy(
                     LogLevel::Warn,
@@ -390,6 +447,26 @@ impl SyncEngine {
                     },
                 );
             }
+            total_trace.finish_with(|duration_us, duration_ms| {
+                core.record_sync_log_lazy(LogLevel::Trace, "sync.cycle.phases", None, |fields| {
+                    fields.insert("duration_ms".to_owned(), duration_ms);
+                    fields.insert("duration_us".to_owned(), duration_us.to_string());
+                    fields.insert("phase0_ms".to_owned(), format_duration_ms(phase0_us));
+                    fields.insert(
+                        "remote_list_ms".to_owned(),
+                        format_duration_ms(remote_list_us),
+                    );
+                    fields.insert(
+                        "local_scan_ms".to_owned(),
+                        format_duration_ms(local_scan_us),
+                    );
+                    fields.insert("moves_ms".to_owned(), format_duration_ms(moves_us));
+                    fields.insert("paths_ms".to_owned(), format_duration_ms(paths_us));
+                    fields.insert("persist_ms".to_owned(), format_duration_ms(persist_us));
+                    fields.insert("bytes_uploaded".to_owned(), bytes_uploaded.to_string());
+                    fields.insert("bytes_downloaded".to_owned(), bytes_downloaded.to_string());
+                });
+            });
             Ok(())
         })?;
 
@@ -401,11 +478,22 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
     /// Executes Layer C rollback pre-scan, duplicate local ID screening, entity-move reconciliation,
     /// and per-path sync across all candidate paths, releasing each path's cached remote payload
     /// immediately after finishing.
+    #[cfg(test)]
     fn run_cycle_steps(&mut self) -> Result<(), SyncError> {
+        let _ = self.run_cycle_steps_timed(false)?;
+        Ok(())
+    }
+
+    /// Timed internal implementation of [`Self::run_cycle_steps`], returning `(moves_us, paths_us)`
+    /// when `trace_enabled` is `true` and `(0, 0)` otherwise.
+    fn run_cycle_steps_timed(&mut self, trace_enabled: bool) -> Result<(u64, u64), SyncError> {
+        let moves_span = PerfTraceSpan::start_if(trace_enabled);
         self.prescan_remote_nom_rollbacks()?;
         self.record_duplicate_local_entity_conflicts()?;
         self.reconcile_entity_moves()?;
+        let moves_us = moves_span.elapsed_us().unwrap_or(0);
 
+        let paths_span = PerfTraceSpan::start_if(trace_enabled);
         let candidate_paths: Vec<String> = if self.rollback_detected {
             let mut ordered: Vec<String> = self
                 .baseline_state
@@ -456,7 +544,8 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             self.remove_remote_cache_entry(path.as_str());
             outcome?;
         }
-        Ok(())
+        let paths_us = paths_span.elapsed_us().unwrap_or(0);
+        Ok((moves_us, paths_us))
     }
 }
 
@@ -688,12 +777,16 @@ document 1234567890 2026-01-01T00:00:00Z {
         }
 
         let engine = SyncEngine::new();
+        let sync_store = core.sync_store().expect("sync store").clone();
         let local_entity_index = index_local_entity_paths(&local_files);
         let mut runner = SyncCycleRunner {
             baseline_dirty: false,
             baseline_entity_ids: None,
             baseline_state: &mut baseline_state,
+            bytes_downloaded: 0,
+            bytes_uploaded: 0,
             cleanly_synced_paths: BTreeSet::new(),
+            conflict_limit_warned: false,
             core_access: &mut core,
             duplicate_local_entity_ids: local_entity_index.duplicate_ids,
             effective_generation: 1,
@@ -712,6 +805,7 @@ document 1234567890 2026-01-01T00:00:00Z {
             retention_days: 30,
             rollback_detected: false,
             summary: SyncCycleSummary::default(),
+            sync_store,
             unprobed_remote_nom_paths: VecDeque::new(),
             unresolved_rollback_paths: BTreeSet::new(),
             vault_rollback_detected: false,
@@ -772,11 +866,15 @@ document 1234567890 2026-01-01T00:00:00Z {
             .put_object(&deep_path, b"remote-other", PutCondition::IfNoneMatch)
             .expect("seed remote");
 
+        let sync_store = core.sync_store().expect("sync store").clone();
         let mut runner = SyncCycleRunner {
             baseline_dirty: false,
             baseline_entity_ids: None,
             baseline_state: &mut baseline_state,
+            bytes_downloaded: 0,
+            bytes_uploaded: 0,
             cleanly_synced_paths: BTreeSet::new(),
+            conflict_limit_warned: false,
             core_access: &mut core,
             duplicate_local_entity_ids: BTreeMap::new(),
             effective_generation: 1,
@@ -795,6 +893,7 @@ document 1234567890 2026-01-01T00:00:00Z {
             retention_days: 30,
             rollback_detected: false,
             summary: SyncCycleSummary::default(),
+            sync_store,
             unprobed_remote_nom_paths: VecDeque::new(),
             unresolved_rollback_paths: BTreeSet::new(),
             vault_rollback_detected: false,
@@ -904,11 +1003,15 @@ document 1234567890 2026-01-01T00:00:00Z {
         }
 
         let engine = SyncEngine::new();
+        let sync_store = core.sync_store().expect("sync store").clone();
         let mut runner = SyncCycleRunner {
             baseline_dirty: false,
             baseline_entity_ids: None,
             baseline_state: &mut baseline_state,
+            bytes_downloaded: 0,
+            bytes_uploaded: 0,
             cleanly_synced_paths: BTreeSet::new(),
+            conflict_limit_warned: false,
             core_access: &mut core,
             duplicate_local_entity_ids: BTreeMap::new(),
             effective_generation: 1,
@@ -927,6 +1030,7 @@ document 1234567890 2026-01-01T00:00:00Z {
             retention_days: 30,
             rollback_detected: true,
             summary: SyncCycleSummary::default(),
+            sync_store,
             unprobed_remote_nom_paths: VecDeque::new(),
             unresolved_rollback_paths: BTreeSet::new(),
             vault_rollback_detected: true,
@@ -1291,6 +1395,147 @@ document 1234567890 2026-01-01T00:00:00Z {
                 .iter()
                 .all(|line| !line.text.contains(private_body_sentinel)),
             "rollback logs must never expose raw .nom body content"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nom_identity_extractor_rejects_body_corrupt_files_and_skips_oversized_remote_cache_entries()
+    {
+        use super::types::extract_nom_identity;
+
+        assert_eq!(
+            extract_nom_identity(
+                "Doc.nom",
+                b"NOM 1.0.0\n\ndocument a1b2c3d4e5 2026-06-10T10:00:00Z {\n    text b1 2026-06-10T10:00:00Z {\n        body \"Hello\"\n    }\n}\n"
+            ),
+            (Some("a1b2c3d4e5".to_owned()), Some("document".to_owned()))
+        );
+        // Body-corrupt / truncated .nom files with intact 2-line headers MUST return (None, None).
+        assert_eq!(
+            extract_nom_identity(
+                "Truncated.nom",
+                b"NOM 1.0.0\n\ndocument a1b2c3d4e5 2026-06-10T10:00:00Z {\n    text b1 2026-06-10T10:00:00Z {\n"
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            extract_nom_identity(
+                "Plain.txt",
+                b"NOM 1.0.0\n\ndocument a1b2c3d4e5 2026-06-10T10:00:00Z {\n}\n"
+            ),
+            (None, None)
+        );
+
+        // Verify payloads larger than MAX_REMOTE_CACHE_BYTES are returned via Arc without pinning
+        // in remote_cache, and verify clean no-op sync cycles skip blob GC.
+        let seq = ENGINE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-engine-noop-cache-{}-{seq}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault_dir = root.join("vault");
+        let app_dir = root.join("app");
+        fs::create_dir_all(&vault_dir).expect("create vault");
+        fs::create_dir_all(&app_dir).expect("create app");
+
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .configure_settings_path(&app_dir.join("settings.json"))
+            .expect("settings");
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8"), false)
+            .expect("open vault");
+        let remote = SimulatedRemote::with_default_clock();
+
+        let oversized_len = MAX_REMOTE_CACHE_BYTES + 1024;
+        let oversized_payload = vec![b'Z'; oversized_len];
+        let _ = remote
+            .put_object("Large.bin", &oversized_payload, PutCondition::IfNoneMatch)
+            .expect("seed large remote");
+
+        let engine = SyncEngine::new();
+        let mut baseline_state = PersistentBaselineState::default();
+        let sync_store = core.sync_store().expect("sync store").clone();
+        let mut runner = SyncCycleRunner {
+            baseline_dirty: false,
+            baseline_entity_ids: None,
+            baseline_state: &mut baseline_state,
+            bytes_downloaded: 0,
+            bytes_uploaded: 0,
+            cleanly_synced_paths: BTreeSet::new(),
+            conflict_limit_warned: false,
+            core_access: &mut core,
+            duplicate_local_entity_ids: BTreeMap::new(),
+            effective_generation: 1,
+            engine: &engine,
+            exclusions: Arc::new(PathExclusionSet::empty()),
+            handled_paths: BTreeSet::new(),
+            local_entity_paths: BTreeMap::new(),
+            local_files: BTreeMap::new(),
+            remote: &remote,
+            remote_cache: BTreeMap::new(),
+            remote_cache_bytes: 0,
+            remote_entity_ids: BTreeMap::new(),
+            remote_metas: BTreeMap::new(),
+            remote_nom_probe_initialized: false,
+            remote_path_by_entity_id: BTreeMap::new(),
+            retention_days: 30,
+            rollback_detected: false,
+            summary: SyncCycleSummary::default(),
+            sync_store: sync_store.clone(),
+            unprobed_remote_nom_paths: VecDeque::new(),
+            unresolved_rollback_paths: BTreeSet::new(),
+            vault_rollback_detected: false,
+        };
+        let fetched = runner
+            .fetch_remote("Large.bin", false)
+            .expect("fetch oversized")
+            .expect("present");
+        assert_eq!(fetched.object.bytes.len(), oversized_len);
+        assert!(
+            runner.remote_cache.is_empty(),
+            "payload > MAX_REMOTE_CACHE_BYTES must not be pinned in remote_cache"
+        );
+        assert_eq!(runner.remote_cache_bytes, 0);
+        drop(runner);
+
+        // No-op cycle fast path: seed an unreferenced blob and confirm a clean no-op cycle skips GC,
+        // while a dirty cycle collects the unreferenced blob.
+        let doc_v1 = "NOM 1.0.0\n\ndocument a1b2c3d4e5 2026-06-10T10:00:00Z {\n}\n";
+        fs::write(vault_dir.join("Keep.nom"), doc_v1.as_bytes()).expect("write Keep.nom");
+        let sync_remote = SimulatedRemote::with_default_clock();
+        let _ = engine.sync_once(&mut core, &sync_remote).expect("sync v1");
+
+        let orphan_rev = sync_store
+            .write_baseline_blob(b"unreferenced-orphan-blob")
+            .expect("write orphan blob");
+        let noop_summary = engine
+            .sync_once(&mut core, &sync_remote)
+            .expect("clean no-op sync");
+        assert_eq!(noop_summary.unchanged, vec!["Keep.nom".to_owned()]);
+        assert!(
+            sync_store
+                .read_blob_by_revision(orphan_rev.as_str())
+                .expect("check orphan after noop")
+                .is_some(),
+            "clean no-op cycle must skip gc_unreferenced_blobs"
+        );
+
+        let doc_v2 = "NOM 1.0.0\n\ndocument a1b2c3d4e5 2026-06-10T10:05:00Z {\n}\n";
+        fs::write(vault_dir.join("Keep.nom"), doc_v2.as_bytes()).expect("write Keep.nom v2");
+        let dirty_summary = engine
+            .sync_once(&mut core, &sync_remote)
+            .expect("dirty sync");
+        assert_eq!(dirty_summary.pushed, vec!["Keep.nom".to_owned()]);
+        assert!(
+            sync_store
+                .read_blob_by_revision(orphan_rev.as_str())
+                .expect("check orphan after dirty sync")
+                .is_none(),
+            "dirty sync cycle must run gc_unreferenced_blobs"
         );
 
         let _ = fs::remove_dir_all(&root);

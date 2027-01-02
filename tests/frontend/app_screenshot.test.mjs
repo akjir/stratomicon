@@ -644,3 +644,268 @@ test("app-screenshot activate integrates ribbon, Alt+Shift+S toggle, vault save,
         /Only verified Core plugins/
     );
 });
+
+test("Wave 3A [BUG/UI/PERF/MEM/TRACE]: screenshot settings DOM hygiene, folder-scoped pagination, base64 release + re-read, rAF overlay coalescing, and trace spans", async (t) => {
+    const { documentObject } = createCanvasMockDocument();
+    const clock = createFakeClock();
+    /** @type {Array<{ callback: (ts: number) => void, id: number }>} */
+    const rafQueue = [];
+    let nextRafId = 1;
+    let cancelledRafCount = 0;
+    const globalObject = /** @type {any} */ ({
+        Blob,
+        URL: {
+            createObjectURL: () => "blob:app-screenshot-wave3a",
+            revokeObjectURL() {},
+        },
+        atob: globalThis.atob,
+        btoa: globalThis.btoa,
+        cancelAnimationFrame(id) {
+            const index = rafQueue.findIndex((entry) => entry.id === id);
+            if (index >= 0) {
+                rafQueue.splice(index, 1);
+                cancelledRafCount += 1;
+            }
+        },
+        clearInterval: clock.clearInterval,
+        innerHeight: 600,
+        innerWidth: 1000,
+        requestAnimationFrame(callback) {
+            const id = nextRafId;
+            nextRafId += 1;
+            rafQueue.push({ callback, id });
+            return id;
+        },
+        setInterval: clock.setInterval,
+    });
+
+    // Spy on createButton to ensure no unsupported size="sm" is passed.
+    /** @type {Array<string | undefined>} */
+    const buttonSizes = [];
+    const trackedUi = {
+        ...STRATOMICON_UI,
+        components: {
+            ...STRATOMICON_UI.components,
+            createButton(doc, opts) {
+                buttonSizes.push(opts?.size);
+                return STRATOMICON_UI.components.createButton(doc, opts);
+            },
+        },
+    };
+
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const logEntries = [];
+    /** @type {Array<any>} */
+    const pageFilters = [];
+    let fullVaultListCalls = 0;
+    /** @type {Array<string>} */
+    const readBase64Paths = [];
+    /** @type {Array<{ path: string, base64: string }>} */
+    const savedFiles = [];
+    /** @type {Array<{ kind: string, payload: any }>} */
+    const clipboardOps = [];
+    /** @type {any} */
+    let ribbonSpec = null;
+    /** @type {any} */
+    let settingsSpec = null;
+
+    const handle = await activateAppScreenshot(
+        /** @type {any} */ ({
+            documentObject,
+            files: {
+                async createBinaryVaultFile(relativePath, bytesBase64) {
+                    savedFiles.push({ base64: bytesBase64, path: relativePath });
+                    return { relativePath };
+                },
+            },
+            globalObject,
+            log: {
+                debug: async (event, fields) => {
+                    logEntries.push({ event, fields: fields ?? {}, level: "debug" });
+                },
+                error: async (event, fields) => {
+                    logEntries.push({ event, fields: fields ?? {}, level: "error" });
+                },
+                info: async (event, fields) => {
+                    logEntries.push({ event, fields: fields ?? {}, level: "info" });
+                },
+                trace: async (event, fields) => {
+                    logEntries.push({ event, fields: fields ?? {}, level: "trace" });
+                },
+                warn: async (event, fields) => {
+                    logEntries.push({ event, fields: fields ?? {}, level: "warn" });
+                },
+            },
+            settings: {
+                async get() {
+                    return {
+                        entries: {
+                            auto_copy: false,
+                            filename_pattern: "shot",
+                            preview_duration_seconds: 5,
+                            save_folder: "Captures",
+                        },
+                        value: null,
+                        view: "effective",
+                    };
+                },
+                async set(key, value, options) {
+                    return {
+                        bucket: options?.bucket ?? "device",
+                        bucketEntries: { [key]: value },
+                        effectiveEntries: { [key]: value },
+                    };
+                },
+                watch() {
+                    return () => {};
+                },
+            },
+            shell: {
+                clipboard: {
+                    async write(payload) {
+                        clipboardOps.push({ kind: "write", payload });
+                        return { id: "clip-wave3a" };
+                    },
+                    async writeImage(pngBase64) {
+                        clipboardOps.push({ kind: "writeImage", payload: pngBase64 });
+                        return true;
+                    },
+                },
+                closeSettings() {},
+                getVaultEpoch: () => 1,
+                getVaultSnapshot: () => ({ fileCount: 2, vaultName: "Demo", vaultPath: "/vault" }),
+                isContextMenuOpen: () => false,
+                isModalOpen: () => false,
+                notify() {},
+                on() {
+                    return () => {};
+                },
+                async openVaultFile() {
+                    return true;
+                },
+                refreshRibbon() {},
+                registerCommand() {
+                    return () => {};
+                },
+                registerRibbonAction(spec) {
+                    ribbonSpec = spec;
+                    return () => {};
+                },
+                registerSettingsSection(spec) {
+                    settingsSpec = spec;
+                    return () => {};
+                },
+            },
+            transport: {
+                async captureWindowScreenshot() {
+                    return { height: 600, pngBase64: SYNTHETIC_PNG_BASE64, width: 1000 };
+                },
+                async listVaultFiles() {
+                    fullVaultListCalls += 1;
+                    return [];
+                },
+                async listVaultFilesPage(filter) {
+                    pageFilters.push(filter);
+                    if (!filter?.cursor) {
+                        return {
+                            hasMore: true,
+                            items: [{ relativePath: "Captures/shot.png" }],
+                            nextCursor: "page-2",
+                        };
+                    }
+                    return {
+                        hasMore: false,
+                        items: [{ relativePath: "Captures/shot-2.png" }],
+                        nextCursor: null,
+                    };
+                },
+                async readVaultFileBase64(relativePath) {
+                    readBase64Paths.push(relativePath);
+                    return { bytesBase64: SYNTHETIC_PNG_BASE64, relativePath };
+                },
+            },
+            ui: trackedUi,
+        })
+    );
+    t.after(() => handle.dispose());
+
+    // 1. Settings DOM hygiene: unique filename-pattern ID on <input>, mounted autoCopyToggle.root,
+    //    zero duplicate <label for>, and valid createButton size (never "sm").
+    const settingsContainer = documentObject.createElement("div");
+    const unmountSettings = settingsSpec.mount(settingsContainer);
+    t.after(() => unmountSettings());
+
+    const patternMatches = settingsContainer.querySelectorAll("#settings-screenshot-filename-pattern");
+    assert.equal(patternMatches.length, 1, "must have exactly one #settings-screenshot-filename-pattern");
+    assert.equal(patternMatches[0]?.tagName, "INPUT", "#settings-screenshot-filename-pattern must live on the <input>");
+
+    const toggleRow = settingsContainer.querySelector(".skit-toggle-row");
+    assert.equal(toggleRow !== null, true, "autoCopyToggle.root (.skit-toggle-row) must be mounted directly");
+    const autoCopyBtn = toggleRow.querySelector("#settings-screenshot-auto-copy");
+    assert.equal(autoCopyBtn !== null, true);
+    assert.equal(autoCopyBtn.getAttribute("role"), "switch");
+
+    const labelForCounts = new Map();
+    for (const label of settingsContainer.querySelectorAll("label[for]")) {
+        const targetId = label.getAttribute("for");
+        labelForCounts.set(targetId, (labelForCounts.get(targetId) ?? 0) + 1);
+    }
+    for (const [targetId, count] of labelForCounts.entries()) {
+        assert.equal(count, 1, `duplicate <label for="${targetId}"> found`);
+    }
+    assert.equal(buttonSizes.includes("sm"), false, "createButton must not receive unsupported size='sm'");
+    assert.equal(buttonSizes.includes("md"), true);
+
+    // 2. Capture & save: uses folder-scoped listVaultFilesPage (never full listVaultFiles),
+    //    resolves collision across pages (-> Captures/shot-3.png), releases pngBase64 and re-reads on Copy,
+    //    and emits trace spans with duration_ms and zero paths.
+    ribbonSpec.onClick();
+    await flushMicrotasks();
+
+    // Test rAF coalescing on pointermove inside the open overlay.
+    const overlay = documentObject.body.querySelector(".app-screenshot-overlay");
+    assert.equal(overlay !== null, true);
+    overlay.dispatchEvent({ clientX: 100, clientY: 100, pointerId: 1, type: "pointermove" });
+    overlay.dispatchEvent({ clientX: 150, clientY: 160, pointerId: 1, type: "pointermove" });
+    overlay.dispatchEvent({ clientX: 200, clientY: 220, pointerId: 1, type: "pointermove" });
+    assert.equal(rafQueue.length, 1, "multiple pointermove events must coalesce into a single pending rAF");
+
+    // Pressing Enter commits & disposes overlay (cancelling pending rAF cleanly).
+    dispatchKey(documentObject, "Enter");
+    await flushMicrotasks();
+    assert.equal(cancelledRafCount >= 1, true, "closing overlay must cancel pending rAF");
+
+    assert.equal(fullVaultListCalls, 0, "must not call unpaginated listVaultFiles when listVaultFilesPage exists");
+    assert.equal(pageFilters.length, 2, "must paginate folder-scoped listVaultFilesPage");
+    assert.equal(pageFilters[0].folderPrefix, "Captures");
+    assert.equal(pageFilters[0].recursive, false);
+    assert.equal(savedFiles.length, 1);
+    assert.equal(savedFiles[0].path, "Captures/shot-3.png");
+
+    // Clicking Copy must re-read bytes from vault via readVaultFileBase64 because committed.pngBase64 was released.
+    const previewHost = documentObject.body.querySelector(".app-screenshot-preview-host");
+    assert.equal(previewHost !== null, true);
+    previewHost.querySelector('[data-action="copy"]').dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.deepEqual(readBase64Paths, ["Captures/shot-3.png"]);
+    assert.equal(clipboardOps.length, 2);
+    assert.equal(clipboardOps[1].kind, "writeImage");
+    assert.equal(clipboardOps[1].payload, SYNTHETIC_PNG_BASE64);
+
+    // Verify trace spans for screenshot.capture and screenshot.save with duration_ms and zero file paths.
+    const captureTrace = logEntries.find(
+        (entry) => entry.level === "trace" && entry.event === "screenshot.capture"
+    );
+    const saveTrace = logEntries.find(
+        (entry) => entry.level === "trace" && entry.event === "screenshot.save"
+    );
+    assert.equal(captureTrace !== undefined, true, "must emit screenshot.capture trace span");
+    assert.equal(typeof captureTrace?.fields.duration_ms, "number");
+    assert.equal(saveTrace !== undefined, true, "must emit screenshot.save trace span");
+    assert.equal(typeof saveTrace?.fields.duration_ms, "number");
+    assert.equal(
+        JSON.stringify(saveTrace?.fields ?? {}).includes("Captures/shot"),
+        false,
+        "trace spans must never leak vault file paths"
+    );
+});

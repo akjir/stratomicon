@@ -411,6 +411,33 @@ html[data-theme="light"] .skit-btn-danger-solid:hover:not(:disabled) {
     transform: translateX(16px);
 }
 
+@media (forced-colors: active) {
+    .skit-toggle,
+    .toggle-switch {
+        forced-color-adjust: none;
+        border: 1px solid ButtonText;
+        background: Canvas;
+    }
+
+    .skit-toggle[aria-checked="true"],
+    .toggle-switch[aria-checked="true"] {
+        background: Highlight;
+        border-color: Highlight;
+    }
+
+    .skit-toggle-thumb,
+    .toggle-switch-thumb {
+        border: 2px solid ButtonText;
+        background: ButtonText;
+    }
+
+    .skit-toggle[aria-checked="true"] .skit-toggle-thumb,
+    .toggle-switch[aria-checked="true"] .toggle-switch-thumb {
+        background: HighlightText;
+        border-color: HighlightText;
+    }
+}
+
 /* Badges, Chips, Banners & Keycaps (STRAT-UI-005, STRAT-UI-008, STRAT-UI-013) */
 .skit-badge {
     display: inline-flex;

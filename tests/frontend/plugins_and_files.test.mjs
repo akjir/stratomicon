@@ -317,11 +317,13 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
     assert.ok(container.querySelector("iframe"), "PDF viewer must mount iframe preview");
     assert.ok(container.textContent.includes("PDF 1.7"), "WASM metadata version must render");
     assert.ok(container.textContent.includes("3 pages (est.)"), "WASM page estimate must render");
-    assert.equal(calls[0].command, "invoke_plugin_command");
+    const actionCalls = calls.filter((entry) => entry.command !== "plugin_log_event");
+    assert.equal(actionCalls[0].command, "invoke_plugin_command");
 
     container.querySelector('[data-action="open-externally"]').click();
-    assert.equal(calls[1].command, "open_file_externally");
-    assert.equal(calls[1].args.relativePath, "docs/spec.pdf");
+    const afterOpenCalls = calls.filter((entry) => entry.command !== "plugin_log_event");
+    assert.equal(afterOpenCalls[1].command, "open_file_externally");
+    assert.equal(afterOpenCalls[1].args.relativePath, "docs/spec.pdf");
 
     activeHost.dispose();
     assert.equal(doc.head.childNodes.length, 0, "disposing plugin host must remove stylesheet");
@@ -351,7 +353,11 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
         }
     );
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(calls.length, 0, "disabled WASM must not invoke WASM commands");
+    assert.equal(
+        calls.filter((entry) => entry.command !== "plugin_log_event").length,
+        0,
+        "disabled WASM must not invoke WASM commands"
+    );
     assert.ok(container.querySelector("iframe"), "PDF preview must continue working without WASM");
     assert.ok(container.textContent.includes("WASM disabled"));
     degradedHost.dispose();
@@ -1144,7 +1150,7 @@ test("rapid host-permission checkbox toggles compute from live state without ove
         onToggleGlobalWasm() {},
     });
 
-    const checkboxes = container.querySelectorAll('input[data-action="toggle-host-permission"]');
+    const checkboxes = container.querySelectorAll('[data-action="toggle-host-permission"]');
     const readBox = checkboxes.find((node) => node.getAttribute("data-permission") === "system_fs:read");
     const launchBox = checkboxes.find((node) => node.getAttribute("data-permission") === "os:launch");
     const trashBox = checkboxes.find((node) => node.getAttribute("data-permission") === "system_fs:trash");
@@ -1200,7 +1206,7 @@ test("rapid host-permission checkbox toggles compute from live state without ove
         .querySelector('[data-plugin-id="host-explorer"] [data-action="toggle-plugin-details"]')
         .click();
 
-    const sBoxes = settingsContainer.querySelectorAll('input[data-action="toggle-host-permission"]');
+    const sBoxes = settingsContainer.querySelectorAll('[data-action="toggle-host-permission"]');
     const sRead = sBoxes.find((node) => node.getAttribute("data-permission") === "system_fs:read");
     const sLaunch = sBoxes.find((node) => node.getAttribute("data-permission") === "os:launch");
     sRead.checked = true;
@@ -1270,9 +1276,9 @@ test("core plugins display declared host permissions read-only with zero revoke 
     const coreCard = container.querySelector('[data-plugin-id="app-docs"]');
     assert.ok(coreCard, "core plugin card must render");
     assert.equal(
-        coreCard.querySelectorAll('input[data-action="toggle-host-permission"]').length,
+        coreCard.querySelectorAll('[data-action="toggle-host-permission"]').length,
         0,
-        "core plugin must never render interactive host-permission checkboxes"
+        "core plugin must never render interactive host-permission toggles"
     );
     assert.equal(
         coreCard.querySelector('button[data-action="revoke-host-permissions"]'),
@@ -1289,7 +1295,7 @@ test("core plugins display declared host permissions read-only with zero revoke 
     );
 
     const extCard = container.querySelector('[data-plugin-id="ext-clip"]');
-    const extBoxes = extCard.querySelectorAll('input[data-action="toggle-host-permission"]');
+    const extBoxes = extCard.querySelectorAll('[data-action="toggle-host-permission"]');
     assert.equal(extBoxes.length, 2, "external plugin must render independent clipboard checkboxes");
     const writeBox = extBoxes.find((node) => node.getAttribute("data-permission") === "clipboard:write");
     writeBox.checked = true;

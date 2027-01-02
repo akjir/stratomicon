@@ -685,6 +685,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
                 pane.draftFile,
                 {
                     activeSchema: state.activeSchema,
+                    catalogRevision: state.catalogRevision ?? 0,
                     createIcon:
                         typeof runtime.shell.createIcon === "function"
                             ? runtime.shell.createIcon
@@ -704,6 +705,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
                         typeof runtime.shell.getTheme === "function"
                             ? runtime.shell.getTheme()
                             : "dark",
+                    ui: runtime.ui ?? null,
                     vaultEpoch:
                         typeof runtime.shell.getVaultEpoch === "function"
                             ? runtime.shell.getVaultEpoch()
@@ -1042,6 +1044,7 @@ function tryApplyInPlaceDisplayTransition(
     const transitionResult = inlineTransitionOnly
         ? typeof activeView.setInlineTarget === "function"
             ? activeView.setInlineTarget(nextEditingTarget, {
+                  catalogRevision: runtime.state.catalogRevision ?? 0,
                   detail,
                   draftFile: pane.draftFile,
                   draftTitle: pane.draftTitle,
@@ -1052,6 +1055,7 @@ function tryApplyInPlaceDisplayTransition(
             : null
         : typeof activeView.patchBlocks === "function"
           ? activeView.patchBlocks({
+                catalogRevision: runtime.state.catalogRevision ?? 0,
                 detail,
                 draftFile: pane.draftFile,
                 draftTitle: pane.draftTitle,

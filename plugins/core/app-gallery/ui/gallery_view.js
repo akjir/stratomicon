@@ -426,6 +426,7 @@ export function createGalleryWorkspaceController(options) {
         loadGeneration += 1;
         const currentGeneration = loadGeneration;
         const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        const startedAtMs = readMonotonicMs(globalObject);
         try {
             const [vaultFiles, tagsListing] = await Promise.all([
                 transport.listVaultFiles(),
@@ -486,11 +487,20 @@ export function createGalleryWorkspaceController(options) {
                 syncSelectionStateMirror(pane);
                 syncWindowView(pane, { preserveScrollTop: true });
             }
+            emitGalleryTrace(context.log, "gallery.refresh", {
+                duration_ms: Math.max(0, Math.round(readMonotonicMs(globalObject) - startedAtMs)),
+                item_count: allMedia.length,
+                tag_count: allTagCounts.length,
+            });
         } catch (error) {
             if (!disposed) {
-                void context.log?.warn?.("gallery.list_failed", {
-                    code: String(error?.code ?? "unknown"),
-                });
+                void Promise.resolve(
+                    context.log?.warn?.(
+                        "gallery.list_failed",
+                        { code: extractSafeErrorCode(error) },
+                        "Could not refresh gallery vault media list."
+                    )
+                ).catch(() => {});
             }
         }
     };
@@ -581,6 +591,7 @@ export function createGalleryWorkspaceController(options) {
             return;
         }
         const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        const startedAtMs = readMonotonicMs(globalObject);
         pane.isSavingTags = true;
         syncDetailsDrawer(pane);
         try {
@@ -612,6 +623,12 @@ export function createGalleryWorkspaceController(options) {
             }
             const failedCount = Array.isArray(result?.failed) ? result.failed.length : 0;
             const updatedCount = Array.isArray(result?.updated) ? result.updated.length : 0;
+            emitGalleryTrace(context.log, "gallery.batch_tag", {
+                duration_ms: Math.max(0, Math.round(readMonotonicMs(globalObject) - startedAtMs)),
+                failed_count: failedCount,
+                item_count: paths.length,
+                updated_count: updatedCount,
+            });
             if (failedCount > 0) {
                 shell.notify(
                     `Updated tags on ${updatedCount} item(s); ${failedCount} failed.`,
@@ -850,13 +867,13 @@ export function createGalleryWorkspaceController(options) {
         }
         void Promise.resolve(onUpdatePreference(key, value)).catch((error) => {
             if (!disposed) {
-                void context.log?.warn?.("gallery.preference_save_failed", {
-                    key,
-                    reason:
-                        typeof error?.message === "string" && error.message.length > 0
-                            ? error.message
-                            : "Could not save gallery preference.",
-                });
+                void Promise.resolve(
+                    context.log?.warn?.(
+                        "gallery.preference_save_failed",
+                        { code: extractSafeErrorCode(error), key },
+                        "Could not save gallery preference."
+                    )
+                ).catch(() => {});
             }
         });
     };
@@ -1448,6 +1465,11 @@ export function createGalleryWorkspaceController(options) {
             windowId,
             windowShell,
         };
+        const existingPane = openWindows.get(windowId);
+        if (existingPane !== undefined) {
+            openWindows.delete(windowId);
+            cleanupPane(existingPane);
+        }
         openWindows.set(windowId, pane);
 
         pane.surface = createGalleryGridSurface({
@@ -1793,6 +1815,7 @@ export function createGalleryWorkspaceController(options) {
                 onRestore: restoreVisibleThumbnails,
                 onTrim: () => {
                     if (!disposed && pane.isTileHidden && openWindows.has(pane.windowId)) {
+                        pane.filteredCache = null;
                         pane.surface?.trimMemory();
                     }
                 },
@@ -1811,7 +1834,9 @@ export function createGalleryWorkspaceController(options) {
         void refreshVaultImages();
 
         return () => {
-            openWindows.delete(windowId);
+            if (openWindows.get(windowId) === pane) {
+                openWindows.delete(windowId);
+            }
             cleanupPane(pane);
             if (openWindows.size === 0) {
                 reclaimClosedWorkspaceData();
@@ -2149,6 +2174,15 @@ export function createGalleryWorkspaceController(options) {
         },
         mount,
         refreshVaultImages,
+        trimMemory() {
+            for (const pane of openWindows.values()) {
+                pane.filteredCache = null;
+                pane.thumbnailPool?.trimMemory();
+                if (pane.isTileHidden) {
+                    pane.surface?.trimMemory();
+                }
+            }
+        },
         resetState() {
             savedWindowStates.clear();
             const preferences = normalizeGalleryPreferences(getPreferences());
@@ -2281,6 +2315,59 @@ function createPaneScope(ui, parentSignal) {
         },
         signal: parentSignal,
     };
+}
+
+/**
+ * Emits a best-effort `context.log.trace` performance span without throwing or recursing.
+ * @param {Readonly<PluginLogApi> | null | undefined} logApi Optional plugin log API.
+ * @param {string} event Event identifier.
+ * @param {Record<string, unknown>} fields Structured span fields.
+ */
+function emitGalleryTrace(logApi, event, fields) {
+    if (typeof logApi?.trace !== "function") {
+        return;
+    }
+    try {
+        void Promise.resolve(logApi.trace(event, fields, null)).catch(() => {});
+    } catch {
+        // Isolate diagnostic trace logging from UI execution.
+    }
+}
+
+/**
+ * Extracts a safe sanitized error code token without exposing raw OS paths or error messages.
+ * @param {unknown} error Caught error object.
+ * @returns {string}
+ */
+function extractSafeErrorCode(error) {
+    if (error && typeof error === "object") {
+        const candidate = /** @type {{ code?: unknown, name?: unknown }} */ (error);
+        if (typeof candidate.code === "string" && candidate.code.trim().length > 0) {
+            return candidate.code.trim().slice(0, 64);
+        }
+        if (typeof candidate.name === "string" && candidate.name.trim().length > 0) {
+            return candidate.name.trim().slice(0, 64);
+        }
+    }
+    return "unknown";
+}
+
+/**
+ * Reads a monotonic millisecond timestamp for performance span measurements.
+ * @param {StratomiconGlobalObject | null | undefined} globalObject Host global scope.
+ * @returns {number}
+ */
+function readMonotonicMs(globalObject) {
+    const perf = /** @type {{ now?: () => number } | null | undefined} */ (
+        globalObject?.performance
+    );
+    if (typeof perf?.now === "function") {
+        return perf.now();
+    }
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
 }
 
 /**

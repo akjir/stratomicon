@@ -152,6 +152,43 @@ export function clampViewportRect(rect, viewportWidth, viewportHeight) {
 }
 
 /**
+ * Creates a revocable `Blob` URL for a Base64-encoded PNG image (falling back to a `data:` URL
+ * when `Blob`/`URL.createObjectURL` is unavailable), shared across overlay and preview card views.
+ * @param {string} pngBase64 Base64-encoded PNG payload.
+ * @param {StratomiconGlobalObject} [globalObject] Host window or global scope.
+ * @returns {{ revoke: () => void, url: string }}
+ */
+export function createManagedPngImageUrl(pngBase64, globalObject = globalThis) {
+    const BlobCtor = /** @type {typeof Blob | undefined} */ (globalObject?.Blob ?? globalThis.Blob);
+    const urlBridge =
+        /** @type {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | undefined} */ (
+            globalObject?.URL ?? globalThis.URL
+        );
+    if (typeof BlobCtor === "function" && typeof urlBridge?.createObjectURL === "function") {
+        const bytes = decodeBase64ToBytes(pngBase64, globalObject);
+        if (bytes !== null && bytes.length > 0) {
+            const blobUrl = urlBridge.createObjectURL(
+                new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: "image/png" })
+            );
+            return {
+                revoke: () => {
+                    try {
+                        urlBridge.revokeObjectURL?.(blobUrl);
+                    } catch {
+                        // Ignore synthetic URL revocation failures.
+                    }
+                },
+                url: blobUrl,
+            };
+        }
+    }
+    return {
+        revoke: () => {},
+        url: `data:image/png;base64,${pngBase64}`,
+    };
+}
+
+/**
  * Cycles through the supported Omasnap-style selection aspect ratios.
  * @param {ScreenshotAspectMode} current Active aspect mode.
  * @param {boolean} [reverse] When true, cycles backward (`Shift+Tab`).

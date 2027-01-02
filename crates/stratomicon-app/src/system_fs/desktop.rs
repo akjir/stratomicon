@@ -5,6 +5,7 @@
 
 use std::sync::atomic::AtomicBool;
 
+use stratomicon_protocol::CoreBridge;
 use tauri::AppHandle;
 
 use crate::error::IpcError;
@@ -112,8 +113,11 @@ pub(crate) fn delete_permanently(
 /// # Errors
 ///
 /// Returns [`IpcError`] on invalid, protected, missing, busy, or OS eject failure.
-pub(crate) fn eject_device(device_id: &str) -> Result<(), IpcError> {
-    devices::eject_device(device_id)
+pub(crate) fn eject_device(
+    device_id: &str,
+    log_bridge: Option<&CoreBridge>,
+) -> Result<(), IpcError> {
+    devices::eject_device(device_id, log_bridge)
 }
 
 /// Permanently empties the desktop OS Trash / Recycle Bin.
@@ -144,8 +148,11 @@ pub(crate) fn extract_archive(
 /// # Errors
 ///
 /// Returns [`IpcError`] on invalid/missing path or OS query failure.
-pub(crate) fn get_disk_space(raw_path: &str) -> Result<SystemDiskSpaceDto, IpcError> {
-    devices::get_disk_space(raw_path)
+pub(crate) fn get_disk_space(
+    raw_path: &str,
+    log_bridge: Option<&CoreBridge>,
+) -> Result<SystemDiskSpaceDto, IpcError> {
+    devices::get_disk_space(raw_path, log_bridge)
 }
 
 /// Lists attached desktop storage and removable devices bounded to `MAX_SYSTEM_DEVICES`.
@@ -153,8 +160,10 @@ pub(crate) fn get_disk_space(raw_path: &str) -> Result<SystemDiskSpaceDto, IpcEr
 /// # Errors
 ///
 /// Returns [`IpcError`] on unsupported platform or OS enumeration failure.
-pub(crate) fn list_devices() -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
-    devices::list_devices()
+pub(crate) fn list_devices(
+    log_bridge: Option<&CoreBridge>,
+) -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
+    devices::list_devices(log_bridge)
 }
 
 /// Lists immediate children of an OS directory bounded by `MAX_DIR_ENTRIES`.
@@ -350,8 +359,11 @@ pub(crate) fn trash_entries(paths: &[String]) -> Result<Vec<String>, IpcError> {
 /// # Errors
 ///
 /// Returns [`IpcError`] on invalid, protected, missing, busy, or OS unmount failure.
-pub(crate) fn unmount_device(device_id: &str) -> Result<(), IpcError> {
-    devices::unmount_device(device_id)
+pub(crate) fn unmount_device(
+    device_id: &str,
+    log_bridge: Option<&CoreBridge>,
+) -> Result<(), IpcError> {
+    devices::unmount_device(device_id, log_bridge)
 }
 
 #[cfg(test)]

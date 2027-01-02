@@ -9,7 +9,12 @@
  *   serialized OCC-safe save + optional `default_folder` move pipeline preserving ID and backlinks
  */
 
-import { logDocsDiagnostic } from "./app_docs_runtime.js";
+import {
+    SLOW_DOCS_OP_WARN_MS,
+    logDocsDiagnostic,
+    measureDurationMs,
+    nowPerformanceMs,
+} from "./app_docs_runtime.js";
 import { moveActiveEntityInPane } from "./explorer_tree_controller.js";
 import { computeFixedBlockPolicy } from "./fixed_blocks_model.js";
 import {
@@ -202,6 +207,7 @@ export async function executeApplyTemplateToActiveEntity(
 
     /** @type {string | null} */
     let changeGroupId = null;
+    const applyStartMs = nowPerformanceMs(runtime);
     try {
         if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
             return { errorMessage: null, moved: false, saved: false };
@@ -279,6 +285,26 @@ export async function executeApplyTemplateToActiveEntity(
             capturedGeneration,
             targetEntityId,
         });
+
+        const durationMs = measureDurationMs(runtime, applyStartMs);
+        logDocsDiagnostic(
+            runtime,
+            durationMs >= SLOW_DOCS_OP_WARN_MS ? "warn" : "trace",
+            "docs.template_apply",
+            null,
+            {
+                action: "apply_template",
+                blockCount: Array.isArray(applied.file?.entity?.blocks)
+                    ? applied.file.entity.blocks.length
+                    : 0,
+                duration_ms: durationMs,
+                entityId: targetEntityId,
+                mode: options.mode ?? "append",
+                paneId: pane.paneId,
+                status: "ok",
+                templateId: templateDetail?.file?.entity?.id,
+            }
+        );
 
         return { errorMessage: null, moved, saved: true };
     } catch (error) {

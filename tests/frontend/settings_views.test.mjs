@@ -12,7 +12,6 @@ import test from "node:test";
 
 import { applyDocumentTranslations, translateUi } from "../../frontend/shared/i18n.js";
 import { queryShellElements } from "../../frontend/shell/dom.js";
-import { createSettingsFileHandlingController } from "../../frontend/views/file_handling.js";
 import { createImageTagStorageSettingsSection } from "../../frontend/views/image_tag_storage_settings.js";
 import { buildPluginRowCard } from "../../frontend/views/plugins_card.js";
 import { createShellSettingsController } from "../../frontend/views/settings.js";
@@ -20,6 +19,7 @@ import { createSettingsPluginsActionsController } from "../../frontend/views/set
 import { createSettingsServerPaneController } from "../../frontend/views/settings_server_pane.js";
 import { createThumbnailSettingsSection } from "../../frontend/views/thumbnail_settings.js";
 import { createVaultViewController } from "../../frontend/views/vault.js";
+import { createSettingsVaultStorageController } from "../../frontend/views/vault_storage_settings.js";
 import { mountCreateVaultSubView, setInlineError } from "../../frontend/views/vault_subviews.js";
 import {
     createMockDocument,
@@ -184,7 +184,7 @@ test("settings_plugins_actions enforces per-plugin in-flight locks on enable tog
     assert.equal(wasmRpcCalls.length, 2);
 });
 
-test("file_handling guards concurrent thumbnail/exclusion writes and updates thumbnailMaxCacheMb after first write succeeds", async () => {
+test("vault_storage_settings guards concurrent thumbnail/exclusion writes and updates thumbnailMaxCacheMb after first write succeeds", async () => {
     const doc = createMockDocument();
     const container = doc.createElement("div");
     doc.body.appendChild(container);
@@ -270,13 +270,13 @@ test("file_handling guards concurrent thumbnail/exclusion writes and updates thu
         vaultWatchSupported: false,
     };
 
-    const controller = createSettingsFileHandlingController({
-        elements: { fileHandlingListContainer: container },
+    const controller = createSettingsVaultStorageController({
+        elements: { vaultStorageSettingsContainer: container },
         formatError: (error) => (error instanceof Error ? error.message : String(error)),
         onNotify: (message, tone) => notices.push({ message, tone }),
         state,
     });
-    controller.renderFileHandlers();
+    controller.renderVaultStorage();
 
     // 1. Rapid double-click on Clear thumbnail cache triggers only one RPC.
     const clearButton = container.querySelector('[data-action="clear-thumbnail-cache"]');
@@ -573,7 +573,7 @@ test("Settings tabs and panes enforce roving tabindex, aria-controls, role=tabpa
 
     const verifyTabAriaInvariants = (expectedActiveTabId) => {
         const tabs = doc.querySelectorAll('.settings-nav [role="tab"]');
-        assert.equal(tabs.length, 7, "expected 5 built-in + 1 core + 1 external settings tabs");
+        assert.equal(tabs.length, 9, "expected 7 built-in + 1 core + 1 external settings tabs");
         let zeroTabIndexCount = 0;
         for (const tab of tabs) {
             const tabKey = tab.getAttribute("data-settings-tab");
@@ -609,6 +609,12 @@ test("Settings tabs and panes enforce roving tabindex, aria-controls, role=tabpa
 
     controller.openSettings("appearance");
     verifyTabAriaInvariants("appearance");
+
+    controller.openSettings("vault_storage");
+    verifyTabAriaInvariants("vault_storage");
+
+    controller.openSettings("actions");
+    verifyTabAriaInvariants("actions");
 
     controller.openSettings("context_menu");
     verifyTabAriaInvariants("context_menu");
@@ -836,7 +842,7 @@ test("index.html, i18n.js, and modals.css render and translate Settings scope ba
             enLabel: "Restore workspace state",
             forId: "settings-restore-workspace-state-checkbox",
             i18nKey: "settings.scope.vaultLocal",
-            paneId: "settings-pane-appearance",
+            paneId: "settings-pane-vault-storage",
         },
         {
             bucket: "device",
@@ -1466,13 +1472,15 @@ test("settings controller centralizes vault-context transition resets across all
     settings.setVaultWatchEnabled(true, true, "/vaults/a");
     settings.setRestoreWorkspaceState(true, true, "/vaults/a");
 
-    const toggle = elements.fileHandlingListContainer.querySelector(
+    const vaultStorageContainer = doc.getElementById("vault-storage-settings-container");
+    assert.equal(vaultStorageContainer !== null, true);
+    const toggle = vaultStorageContainer.querySelector(
         '[data-action="toggle-vault-exclusions"]'
     );
-    const textarea = elements.fileHandlingListContainer.querySelector(
+    const textarea = vaultStorageContainer.querySelector(
         '[data-action="vault-excluded-paths-input"]'
     );
-    const saveButton = elements.fileHandlingListContainer.querySelector(
+    const saveButton = vaultStorageContainer.querySelector(
         '[data-action="save-vault-excluded-paths"]'
     );
     assert.equal(toggle !== null && textarea !== null && saveButton !== null, true);
@@ -1522,4 +1530,703 @@ test("settings controller centralizes vault-context transition resets across all
         scope: { kind: "global", name: "core" },
     });
     settings.dispose();
+});
+
+test("Settings modal and vault/plugin views use zero raw checkbox inputs and preserve switch compatibility", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const elements = queryShellElements(doc);
+    const settingsModal = doc.getElementById("settings-modal");
+    assert.equal(settingsModal !== null, true);
+    assert.equal(
+        settingsModal.querySelectorAll('input[type="checkbox"]').length,
+        0,
+        "Settings modal must contain zero raw <input type=\"checkbox\"> elements"
+    );
+
+    const staticSwitchIds = [
+        "settings-window-hover-focus-checkbox",
+        "settings-restore-workspace-state-checkbox",
+        "settings-radial-marking-mode-checkbox",
+        "server-autostart-checkbox",
+        "server-remote-vault-switch-checkbox",
+    ];
+    for (const id of staticSwitchIds) {
+        const control = doc.getElementById(id);
+        assert.equal(control !== null, true, `missing switch #${id}`);
+        assert.equal(control.tagName, "BUTTON", `#${id} must render as <button>`);
+        assert.equal(control.getAttribute("role"), "switch", `#${id} must declare role="switch"`);
+        assert.equal(control.classList.contains("skit-toggle"), true, `#${id} must use .skit-toggle`);
+        assert.equal(
+            control.querySelector(".skit-toggle-thumb") !== null,
+            true,
+            `#${id} must include .skit-toggle-thumb`
+        );
+    }
+
+    /** @type {Array<boolean>} */
+    const hoverCalls = [];
+    /** @type {Array<boolean>} */
+    const restoreCalls = [];
+    /** @type {Array<boolean>} */
+    const markingCalls = [];
+    const serverWrites = [];
+
+    const controller = createShellSettingsController({
+        addListener(target, eventName, handler, capture = false) {
+            target?.addEventListener?.(eventName, handler, capture);
+        },
+        documentObject: doc,
+        elements,
+        onNotify() {},
+        async onPluginsChanged() {},
+        onRadialMarkingModeChange(enabled) {
+            markingCalls.push(enabled);
+        },
+        onRestoreWorkspaceStateChange(enabled) {
+            restoreCalls.push(enabled);
+        },
+        onThemeChange() {},
+        async onWindowFrameChange() {},
+        onWindowHoverFocusChange(enabled) {
+            hoverCalls.push(enabled);
+        },
+    });
+    t.after(() => controller.dispose());
+
+    controller.setRestoreWorkspaceState(true, true, "/vault/a");
+    controller.setTransport({
+        async getServerStatus() {
+            return {
+                allowRemoteVaultSwitch: false,
+                autoStart: false,
+                bindAddress: "127.0.0.1:3847",
+                listenAddress: null,
+                mcpUrl: null,
+                mode: "embedded",
+                state: "stopped",
+            };
+        },
+        async settingsSet({ key, value }) {
+            serverWrites.push({ key, value });
+            return null;
+        },
+    });
+
+    // Click toggling works AND syncs .checked + aria-checked.
+    const hoverSwitch = doc.getElementById("settings-window-hover-focus-checkbox");
+    assert.equal(hoverSwitch.checked, false);
+    assert.equal(hoverSwitch.getAttribute("aria-checked"), "false");
+    hoverSwitch.click();
+    assert.equal(hoverSwitch.checked, true);
+    assert.equal(hoverSwitch.getAttribute("aria-checked"), "true");
+    assert.deepEqual(hoverCalls, [true]);
+
+    // Legacy .checked assignment + change event dispatch works seamlessly.
+    const restoreSwitch = doc.getElementById("settings-restore-workspace-state-checkbox");
+    assert.equal(restoreSwitch.checked, true);
+    restoreSwitch.checked = false;
+    restoreSwitch.dispatchEvent({ type: "change" });
+    assert.equal(restoreSwitch.getAttribute("aria-checked"), "false");
+    assert.deepEqual(restoreCalls, [false]);
+
+    const markingSwitch = doc.getElementById("settings-radial-marking-mode-checkbox");
+    assert.equal(markingSwitch.checked, true);
+    markingSwitch.click();
+    assert.equal(markingSwitch.checked, false);
+    assert.deepEqual(markingCalls, [false]);
+
+    // Server switches toggle cleanly on click.
+    await controller.refreshServerStatus();
+    const autoStartSwitch = doc.getElementById("server-autostart-checkbox");
+    const remoteVaultSwitch = doc.getElementById("server-remote-vault-switch-checkbox");
+    autoStartSwitch.click();
+    await flushMicrotasks();
+    remoteVaultSwitch.click();
+    await flushMicrotasks();
+    assert.deepEqual(serverWrites, [
+        { key: "auto_start", value: true },
+        { key: "allow_remote_vault_switch", value: true },
+    ]);
+
+    // Create vault sub-view #vault-create-seed-checkbox renders as a pill toggle switch.
+    mountCreateVaultSubView({
+        applyRegistrySnapshot() {},
+        browseIntoInput: async () => {},
+        canBrowseFolders: () => false,
+        closeVaultManager() {},
+        documentObject: doc,
+        elements,
+        findActiveVault: () => undefined,
+        onBeforeVaultChange: undefined,
+        onRunVaultTransition: undefined,
+        onVaultActivated: async () => {},
+        showOverviewView() {},
+        state: { activeVaultPath: null, disposed: false, modalView: "overview", transport: null },
+    });
+    const seedSwitch = doc.getElementById("vault-create-seed-checkbox");
+    assert.equal(seedSwitch !== null, true);
+    assert.equal(seedSwitch.tagName, "BUTTON");
+    assert.equal(seedSwitch.getAttribute("role"), "switch");
+    assert.equal(seedSwitch.classList.contains("skit-toggle"), true);
+    assert.equal(
+        elements.vaultManagerSubview.querySelectorAll('input[type="checkbox"]').length,
+        0,
+        "Create vault sub-view must contain zero raw checkboxes"
+    );
+    seedSwitch.click();
+    assert.equal(seedSwitch.checked, true);
+    assert.equal(seedSwitch.getAttribute("aria-checked"), "true");
+
+    // Plugin card host permissions render as pill toggle switches with read/write coupling.
+    /** @type {Array<Array<string>>} */
+    const hostPermissionUpdates = [];
+    const extPlugin = {
+        active: true,
+        approvedHostPermissions: [],
+        description: "Host FS plugin",
+        enabled: true,
+        hostPermissionsDeclared: ["system_fs:read", "system_fs:write"],
+        id: "ext-fs",
+        name: "Host FS",
+        origin: "external",
+        permissions: ["system_fs:read", "system_fs:write"],
+        required: false,
+        riskLevel: "high",
+        status: "active",
+        uiSlots: [],
+        version: "0.1.0",
+        wasmMode: "none",
+    };
+    const pluginCard = buildPluginRowCard(doc, extPlugin, {
+        allowExternalPlugins: true,
+        expandedPluginIds: new Set(["ext-fs"]),
+        onOpenPluginSettings: null,
+        onSetHostPermissions(_pluginId, permissions) {
+            hostPermissionUpdates.push(permissions);
+        },
+        onToggleExpanded: null,
+        onToggleExternalApproval() {},
+        onTogglePluginEnabled: null,
+        settingsTabId: null,
+    });
+    assert.equal(
+        pluginCard.querySelectorAll('input[type="checkbox"]').length,
+        0,
+        "plugin card host permissions must contain zero raw checkboxes"
+    );
+    const readSwitch = pluginCard.querySelector(
+        'button[role="switch"][data-action="toggle-host-permission"][data-permission="system_fs:read"]'
+    );
+    const writeSwitch = pluginCard.querySelector(
+        'button[role="switch"][data-action="toggle-host-permission"][data-permission="system_fs:write"]'
+    );
+    assert.equal(readSwitch !== null && writeSwitch !== null, true);
+    writeSwitch.click();
+    assert.equal(readSwitch.checked, true, "enabling system_fs:write must also enable system_fs:read");
+    assert.deepEqual(hostPermissionUpdates[0], ["system_fs:read", "system_fs:write"]);
+    readSwitch.click();
+    assert.equal(writeSwitch.checked, false, "disabling system_fs:read must also disable system_fs:write");
+    assert.deepEqual(hostPermissionUpdates[1], []);
+});
+
+test("Settings sidebar organizes 3 groups, preserves localized titles, supports aliases, scrolls active tabs, and mounts Vault & storage", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const elements = queryShellElements(doc);
+    const scrolledTabIds = [];
+    for (const button of doc.querySelectorAll('.settings-nav [role="tab"]')) {
+        button.scrollIntoView = (options) => {
+            scrolledTabIds.push({
+                block: options?.block,
+                id: button.getAttribute("data-settings-tab"),
+                inline: options?.inline,
+            });
+        };
+    }
+
+    const controller = createShellSettingsController({
+        addListener(target, eventName, handler, capture = false) {
+            target?.addEventListener?.(eventName, handler, capture);
+        },
+        documentObject: doc,
+        elements,
+        onNotify() {},
+        async onPluginsChanged() {},
+        onThemeChange() {},
+        async onWindowFrameChange() {},
+    });
+    t.after(() => controller.dispose());
+
+    // 1. General group maintains deliberate logical order (NOT alphabetical).
+    const generalTabs = [...doc.querySelectorAll('#settings-core-nav-list [role="tab"]')].map((tab) =>
+        tab.getAttribute("data-settings-tab")
+    );
+    assert.deepEqual(generalTabs, [
+        "appearance",
+        "vault_storage",
+        "file_handling",
+        "context_menu",
+        "actions",
+        "server",
+        "plugins",
+    ]);
+
+    // 2. Core plugins mount in Group 2 sorted by order asc then title; External plugins mount in Group 3 alphabetically.
+    const corePluginsSection = doc.getElementById("settings-core-plugins-nav-section");
+    const corePluginsList = doc.getElementById("settings-core-plugins-nav-list");
+    const externalPluginsSection = doc.getElementById("settings-plugin-nav-section");
+    const externalPluginsList = doc.getElementById("settings-plugin-nav-list");
+    assert.equal(corePluginsSection?.hidden, true);
+    assert.equal(externalPluginsSection?.hidden, true);
+
+    const disposeMedia = controller.registerPluginSection(
+        "app-media",
+        { id: "media", mount() {}, order: 30, title: "Media" },
+        { isCore: true }
+    );
+    const disposeSync = controller.registerPluginSection(
+        "app-sync",
+        { id: "sync", mount() {}, order: 10, title: "Sync" },
+        { isCore: true }
+    );
+    const disposeDiag = controller.registerPluginSection(
+        "app-log",
+        { id: "diagnostics", mount() {}, title: "Diagnostics" },
+        { isCore: true }
+    );
+    const disposeExtZ = controller.registerPluginSection("ext-z", {
+        id: "ext-z",
+        mount() {},
+        title: "Zebra",
+    });
+    const disposeExtA = controller.registerPluginSection("ext-a", {
+        id: "ext-a",
+        mount() {},
+        title: "Alpha",
+    });
+    t.after(() => {
+        disposeMedia();
+        disposeSync();
+        disposeDiag();
+        disposeExtZ();
+        disposeExtA();
+    });
+
+    assert.equal(corePluginsSection?.hidden, false);
+    assert.equal(externalPluginsSection?.hidden, false);
+    assert.deepEqual(
+        [...corePluginsList.querySelectorAll('[role="tab"]')].map((tab) =>
+            tab.getAttribute("data-settings-tab")
+        ),
+        ["sync", "media", "diagnostics"]
+    );
+    assert.deepEqual(
+        [...externalPluginsList.querySelectorAll('[role="tab"]')].map((tab) =>
+            tab.getAttribute("data-settings-tab")
+        ),
+        ["ext-a", "ext-z"]
+    );
+
+    // 3. Appearance pane holds ONLY visual/window presentation controls; Vault & storage holds workspace + index + storage sub-panels.
+    const appearancePane = doc.getElementById("settings-pane-appearance");
+    const vaultStoragePane = doc.getElementById("settings-pane-vault-storage");
+    assert.equal(appearancePane?.querySelector("#settings-rebuild-index-button") === null, true);
+    assert.equal(
+        appearancePane?.querySelector("#settings-restore-workspace-state-checkbox") === null,
+        true
+    );
+    assert.equal(vaultStoragePane?.querySelector("#settings-rebuild-index-button") !== null, true);
+    assert.equal(
+        vaultStoragePane?.querySelector("#settings-restore-workspace-state-checkbox") !== null,
+        true
+    );
+    assert.equal(
+        vaultStoragePane?.querySelector("#settings-reset-workspace-state-button") !== null,
+        true
+    );
+
+    controller.setVaultWatchSupported(true);
+    controller.setRestoreWorkspaceState(true, true, "/vault/main");
+    controller.openSettings("vault_storage");
+    await flushMicrotasks();
+
+    const vaultStorageContainer = doc.getElementById("vault-storage-settings-container");
+    assert.equal(vaultStorageContainer?.querySelector('[data-section="vault-watcher"]') !== null, true);
+    assert.equal(
+        vaultStorageContainer?.querySelector('[data-section="vault-exclusions"]') !== null,
+        true
+    );
+    assert.equal(
+        vaultStorageContainer?.querySelector('[data-section="image-tag-storage"]') !== null,
+        true
+    );
+    assert.equal(vaultStorageContainer?.querySelector('[data-section="thumbnails"]') !== null, true);
+    assert.equal(
+        vaultStorageContainer?.querySelector('[data-section="application-cache"]') !== null,
+        true
+    );
+
+    // 4. Programmatic openSettings & keyboard navigation invoke scrollIntoView({ block: "nearest", inline: "nearest" }).
+    assert.equal(
+        scrolledTabIds.some(
+            (entry) =>
+                entry.id === "vault_storage" &&
+                entry.block === "nearest" &&
+                entry.inline === "nearest"
+        ),
+        true,
+        "activating a tab programmatically must scroll it into view"
+    );
+    scrolledTabIds.length = 0;
+    const vaultStorageTab = doc.getElementById("settings-tab-vault-storage");
+    vaultStorageTab.focus();
+    vaultStorageTab.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(
+        scrolledTabIds.some(
+            (entry) =>
+                entry.id === "file_handling" &&
+                entry.block === "nearest" &&
+                entry.inline === "nearest"
+        ),
+        true,
+        "keyboard ArrowDown navigation must scroll the newly focused tab into view"
+    );
+
+    // 5. Backward-compatible file_handling aliases route cleanly.
+    controller.openSettings("files_links");
+    assert.equal(doc.getElementById("settings-pane-file-handling")?.hidden, false);
+    controller.openSettings("appearance");
+    controller.openSettings("file-handling");
+    assert.equal(doc.getElementById("settings-pane-file-handling")?.hidden, false);
+
+    // 6. Localized tab titles are read live from translated tab buttons instead of clobbering to English.
+    applyDocumentTranslations(doc, "de");
+    controller.openSettings("appearance");
+    assert.equal(elements.settingsActiveTitle.textContent, "Erscheinungsbild");
+    controller.openSettings("vault_storage");
+    assert.equal(elements.settingsActiveTitle.textContent, "Vault & Speicher");
+    controller.openSettings("actions");
+    assert.equal(elements.settingsActiveTitle.textContent, "Aktionen");
+    controller.openSettings("server");
+    assert.equal(elements.settingsActiveTitle.textContent, "Lokaler Server");
+    controller.openSettings("file_handling");
+    assert.equal(elements.settingsActiveTitle.textContent, "Dateien & Links");
+
+    // 7. Minimal mock DOM without #settings-core-plugins-nav-list falls back to #settings-core-nav-list.
+    const minimalDoc = createMockDocument();
+    const minimalNav = minimalDoc.createElement("aside");
+    minimalNav.className = "settings-nav";
+    const minimalCoreList = minimalDoc.createElement("div");
+    minimalCoreList.id = "settings-core-nav-list";
+    const minimalAppearanceBtn = minimalDoc.createElement("button");
+    minimalAppearanceBtn.setAttribute("data-settings-tab", "appearance");
+    minimalAppearanceBtn.textContent = "Appearance";
+    minimalCoreList.appendChild(minimalAppearanceBtn);
+    minimalNav.appendChild(minimalCoreList);
+    minimalDoc.body.appendChild(minimalNav);
+    const fallbackController = createShellSettingsController({
+        addListener(target, eventName, handler, capture = false) {
+            target?.addEventListener?.(eventName, handler, capture);
+        },
+        documentObject: minimalDoc,
+        elements: {
+            settingsCoreNavList: minimalCoreList,
+            settingsTabAppearance: minimalAppearanceBtn,
+        },
+        onNotify() {},
+        async onPluginsChanged() {},
+        onThemeChange() {},
+        async onWindowFrameChange() {},
+    });
+    t.after(() => fallbackController.dispose());
+    const disposeFallbackCore = fallbackController.registerPluginSection(
+        "app-sync",
+        { id: "sync", mount() {}, order: 5, title: "Sync" },
+        { isCore: true }
+    );
+    t.after(() => disposeFallbackCore());
+    assert.equal(
+        minimalCoreList.querySelector('[data-settings-tab="sync"]') !== null,
+        true,
+        "Core plugin sections must fall back into #settings-core-nav-list when #settings-core-plugins-nav-list is absent"
+    );
+});
+
+test("Settings -> Actions overview filters by search/owner/context, detects shortcut collisions, executes global actions, and inspects copyable metadata", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const elements = queryShellElements(doc);
+    /** @type {Array<string>} */
+    const executedIds = [];
+    /** @type {Array<string>} */
+    const copiedTexts = [];
+    /** @type {Array<{ message: string, tone?: string }>} */
+    const notifications = [];
+    /** @type {Array<() => void>} */
+    const catalogListeners = [];
+    let executionMode = "ok";
+
+    let catalog = [
+        {
+            canExecuteGlobally: true,
+            category: "Shell",
+            contexts: ["global"],
+            danger: false,
+            description: "Open quick command search",
+            hasDynamicCondition: false,
+            icon: "search",
+            id: "shell:command-palette",
+            keywords: ["palette", "commands"],
+            menuGroup: "shell",
+            menuOrder: 10,
+            origin: "shell",
+            placements: ["topbar", "shortcut"],
+            pluginId: null,
+            routing: "shell",
+            shortLabel: "Commands",
+            shortcut: "Alt+P",
+            shortcuts: ["Alt+P"],
+            sourceKind: "command",
+            title: "Command palette",
+            windowTypeId: null,
+        },
+        {
+            canExecuteGlobally: true,
+            category: "Sync",
+            contexts: ["global", "ribbon"],
+            danger: false,
+            description: "Synchronize vault via WebDAV",
+            hasDynamicCondition: false,
+            icon: "refresh",
+            id: "app-sync:run-sync",
+            keywords: ["webdav", "remote"],
+            menuGroup: "sync",
+            menuOrder: 20,
+            origin: "core",
+            placements: ["ribbon", "command-palette"],
+            pluginId: "app-sync",
+            routing: "plugin",
+            shortLabel: "Sync",
+            shortcut: "Alt+P",
+            shortcuts: ["Alt+P"],
+            sourceKind: "ribbon_action",
+            title: "Run WebDAV sync",
+            windowTypeId: "app-sync:panel",
+        },
+        {
+            canExecuteGlobally: false,
+            category: "Files",
+            contexts: ["vault-file", "nom-entity"],
+            danger: true,
+            description: "Permanently remove selected file",
+            hasDynamicCondition: true,
+            icon: "trash",
+            id: "ext-tools:shred-file",
+            keywords: ["delete", "purge"],
+            menuGroup: "danger",
+            menuOrder: 90,
+            origin: "external",
+            placements: ["context-menu"],
+            pluginId: "ext-tools",
+            routing: "plugin",
+            shortLabel: "Shred",
+            shortcut: null,
+            shortcuts: [],
+            sourceKind: "clipboard_action",
+            title: "Shred vault file",
+            windowTypeId: null,
+        },
+    ];
+
+    const controller = createShellSettingsController({
+        addListener(target, eventName, handler, capture = false) {
+            target?.addEventListener?.(eventName, handler, capture);
+        },
+        documentObject: doc,
+        elements,
+        getActionsCatalog: () => catalog,
+        onCopyText: async (text) => {
+            copiedTexts.push(text);
+            return true;
+        },
+        onExecuteAction: async (actionId) => {
+            executedIds.push(actionId);
+            if (executionMode === "false") {
+                return false;
+            }
+            if (executionMode === "throw") {
+                throw new Error("Simulated action failure.");
+            }
+            return true;
+        },
+        onNotify(message, tone) {
+            notifications.push({ message, tone });
+        },
+        async onPluginsChanged() {},
+        onThemeChange() {},
+        async onWindowFrameChange() {},
+        subscribeActionsCatalog(listener) {
+            catalogListeners.push(listener);
+            return () => {
+                const index = catalogListeners.indexOf(listener);
+                if (index !== -1) {
+                    catalogListeners.splice(index, 1);
+                }
+            };
+        },
+    });
+    t.after(() => controller.dispose());
+
+    controller.setPlugins([
+        { id: "app-sync", name: "WebDAV Sync", origin: "core" },
+        { id: "ext-tools", name: "Vault Tools", origin: "external" },
+    ]);
+    controller.openSettings("actions");
+
+    const container = doc.getElementById("actions-overview-container");
+    assert.equal(container !== null, true);
+
+    const countBadge = container.querySelector('[data-role="actions-count-badge"]');
+    assert.equal(countBadge?.textContent, "3 of 3 actions");
+
+    // Owner badge resolution & tones (Shell neutral, Core accent, External template).
+    const syncRow = container.querySelector('[data-action-id="app-sync:run-sync"]');
+    const extRow = container.querySelector('[data-action-id="ext-tools:shred-file"]');
+    assert.equal(syncRow !== null && extRow !== null, true);
+    const syncOwnerBadge = syncRow.querySelector('[data-role="action-owner-badge"]');
+    const extOwnerBadge = extRow.querySelector('[data-role="action-owner-badge"]');
+    assert.equal(syncOwnerBadge?.textContent, "WebDAV Sync");
+    assert.equal(syncOwnerBadge?.classList.contains("skit-badge-accent"), true);
+    assert.equal(extOwnerBadge?.textContent, "Vault Tools");
+    assert.equal(extOwnerBadge?.classList.contains("skit-badge-template"), true);
+    assert.equal(extRow.querySelector('[data-role="action-danger-badge"]')?.textContent, "Danger");
+    assert.equal(
+        syncRow.querySelector('[data-role="action-source-badge"]')?.textContent,
+        "Ribbon",
+        "ribbon_action sourceKind must render Ribbon badge"
+    );
+    assert.equal(
+        extRow.querySelector('[data-role="action-source-badge"]')?.textContent,
+        "Clipboard",
+        "clipboard_action sourceKind must render Clipboard badge"
+    );
+
+    // Duplicate shortcut collision detection highlights both Alt+P actions.
+    assert.equal(
+        container.querySelectorAll('[data-role="action-shortcut-conflict-badge"]').length,
+        2,
+        "duplicate Alt+P shortcut must flag both colliding actions"
+    );
+    assert.equal(
+        container.querySelectorAll(".actions-overview-shortcut-group.is-collision").length,
+        2
+    );
+
+    // Contextual action Run button is disabled; global action Run button is enabled.
+    const contextualRunBtn = extRow.querySelector('[data-action="run-catalog-action"]');
+    const globalRunBtn = syncRow.querySelector('[data-action="run-catalog-action"]');
+    assert.equal(contextualRunBtn?.disabled, true);
+    assert.equal(globalRunBtn?.disabled, false);
+
+    // Inspect disclosure expands KeyValueList and copies Action ID cleanly.
+    const inspectBtn = syncRow.querySelector('[data-action="inspect-catalog-action"]');
+    assert.equal(inspectBtn?.getAttribute("aria-expanded"), "false");
+    const detailsId = inspectBtn?.getAttribute("aria-controls");
+    const detailsNode = detailsId ? doc.getElementById(detailsId) : null;
+    assert.equal(detailsNode !== null && detailsNode.hidden, true);
+    inspectBtn.click();
+    assert.equal(inspectBtn.getAttribute("aria-expanded"), "true");
+    assert.equal(detailsNode.hidden, false);
+    const copyIdBtn = detailsNode.querySelector('button[aria-label="Copy action ID"]');
+    assert.equal(copyIdBtn !== null, true);
+    copyIdBtn.click();
+    await flushMicrotasks();
+    assert.deepEqual(copiedTexts, ["app-sync:run-sync"]);
+
+    // Search input stays persistent (same node, keeps focus) across filtering.
+    const searchInput = container.querySelector('[data-action="search-actions"]');
+    assert.equal(searchInput !== null, true);
+    searchInput.focus();
+    searchInput.value = "webdav";
+    searchInput.dispatchEvent({ type: "change" });
+    assert.equal(
+        container.querySelector('[data-action="search-actions"]') === searchInput,
+        true,
+        "persistent search input node must never be replaced during filtering"
+    );
+    assert.equal(doc.activeElement === searchInput, true);
+    assert.equal(countBadge?.textContent, "1 of 3 actions");
+    assert.equal(container.querySelectorAll(".actions-overview-row").length, 1);
+
+    // Clear search and test Owner & Context filters.
+    searchInput.value = "";
+    searchInput.dispatchEvent({ type: "change" });
+    assert.equal(countBadge?.textContent, "3 of 3 actions");
+
+    const ownerSelect = container.querySelector('[data-action="filter-actions-owner"]');
+    const contextSelect = container.querySelector('[data-action="filter-actions-context"]');
+    assert.equal(ownerSelect !== null && contextSelect !== null, true);
+    ownerSelect.value = "__shell__";
+    ownerSelect.dispatchEvent({ type: "change" });
+    assert.equal(countBadge?.textContent, "1 of 3 actions");
+    assert.equal(
+        container.querySelector(".actions-overview-row")?.getAttribute("data-action-id"),
+        "shell:command-palette"
+    );
+
+    ownerSelect.value = "";
+    ownerSelect.dispatchEvent({ type: "change" });
+    contextSelect.value = "__global_runnable__";
+    contextSelect.dispatchEvent({ type: "change" });
+    assert.equal(countBadge?.textContent, "2 of 3 actions");
+
+    contextSelect.value = "vault-file";
+    contextSelect.dispatchEvent({ type: "change" });
+    assert.equal(countBadge?.textContent, "1 of 3 actions");
+    assert.equal(
+        container.querySelector(".actions-overview-row")?.getAttribute("data-action-id"),
+        "ext-tools:shred-file"
+    );
+    contextSelect.value = "";
+    contextSelect.dispatchEvent({ type: "change" });
+
+    // Running a global action closes Settings before execution (preventing focus theft on new modals/tiles) and notifies when unavailable.
+    executionMode = "false";
+    let settingsHiddenDuringExecute = null;
+    const origExecute = elements.settingsModal;
+    container
+        .querySelector('[data-action-id="app-sync:run-sync"] [data-action="run-catalog-action"]')
+        .click();
+    settingsHiddenDuringExecute = origExecute.hidden;
+    await flushMicrotasks();
+    assert.equal(settingsHiddenDuringExecute, true, "Settings must close before invoking action");
+    assert.equal(elements.settingsModal.hidden, true);
+    assert.equal(
+        notifications.some((entry) => entry.tone === "warn"),
+        true
+    );
+
+    // Reopen and run a global action successfully; closes Settings modal cleanly.
+    controller.openSettings("actions");
+    executionMode = "ok";
+    container
+        .querySelector('[data-action-id="app-sync:run-sync"] [data-action="run-catalog-action"]')
+        .click();
+    await flushMicrotasks();
+    assert.deepEqual(executedIds, ["app-sync:run-sync", "app-sync:run-sync"]);
+    assert.equal(elements.settingsModal.hidden, true);
+
+    // subscribeActionsCatalog updates the rendered list automatically when open on Actions tab.
+    controller.openSettings("actions");
+    catalog = [
+        ...catalog,
+        {
+            contexts: ["global"],
+            icon: "plus",
+            id: "shell:new-workspace",
+            title: "New workspace",
+        },
+    ];
+    for (const listener of catalogListeners) {
+        listener();
+    }
+    assert.equal(countBadge?.textContent, "4 of 4 actions");
 });

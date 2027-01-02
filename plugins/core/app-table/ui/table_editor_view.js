@@ -72,13 +72,14 @@ export function appendRenderedCellText(documentObject, nom, target, rawText) {
  *   documentObject: Document,
  *   initialFocusHint?: { col?: number, row?: number, section?: "body" | "caption" | "header" } | null,
  *   initialModel: TableModel,
+ *   log?: Readonly<PluginLogApi> | null,
  *   nom: Readonly<NomHandlerViewContext>,
  *   onModelChange: (nextModel: TableModel) => void,
  * }} options Editor configuration and callbacks.
  * @returns {{ dispose: () => void, getFocusTarget: () => HTMLElement | null, syncExternalModel: (nextModel: TableModel, nextNom?: Readonly<NomHandlerViewContext> | null) => void }}
  */
 export function mountTableEditorView(container, options) {
-    const { clipboard = null, documentObject, onModelChange } = options;
+    const { clipboard = null, documentObject, log = null, onModelChange } = options;
     let activeNom = options.nom;
     let model = options.initialModel;
     let disposed = false;
@@ -117,6 +118,10 @@ export function mountTableEditorView(container, options) {
 
     const toolbarHost = documentObject.createElement("div");
     toolbarHost.className = "table-editor-toolbar-host";
+    const noticeHost = documentObject.createElement("div");
+    noticeHost.className = "table-editor-notice";
+    noticeHost.setAttribute("role", "status");
+    noticeHost.hidden = true;
     const captionHost = documentObject.createElement("div");
     captionHost.className = "table-editor-caption-host";
     const pasteHost = documentObject.createElement("div");
@@ -126,7 +131,16 @@ export function mountTableEditorView(container, options) {
     const menuHost = documentObject.createElement("div");
     menuHost.className = "table-editor-menu-host";
 
-    root.append(toolbarHost, captionHost, pasteHost, gridHost, menuHost);
+    const showEditorNotice = (message) => {
+        if (disposed) {
+            return;
+        }
+        const trimmed = typeof message === "string" ? message.trim() : "";
+        noticeHost.textContent = trimmed;
+        noticeHost.hidden = trimmed.length === 0;
+    };
+
+    root.append(toolbarHost, noticeHost, captionHost, pasteHost, gridHost, menuHost);
     root.addEventListener("focusout", (event) => {
         if (suppressFocusOut) {
             event.stopPropagation();
@@ -597,14 +611,18 @@ export function mountTableEditorView(container, options) {
             clipboard,
             getModel: () => model,
             isDisposed: () => disposed,
+            log,
             onCloseMenu: closeGripMenu,
             /**
              * @param {TableModel} nextModel
              * @param {CellLocation | null} [nextCell]
              * @param {TableCommitPatchHint | null} [patchHint]
              */
-            onCommitModel: (nextModel, nextCell = null, patchHint = null) =>
-                commitModelUpdate(nextModel, nextCell, true, patchHint),
+            onCommitModel: (nextModel, nextCell = null, patchHint = null) => {
+                showEditorNotice("");
+                commitModelUpdate(nextModel, nextCell, true, patchHint);
+            },
+            onNotice: showEditorNotice,
         };
         const built =
             nextMenu.kind === "col"

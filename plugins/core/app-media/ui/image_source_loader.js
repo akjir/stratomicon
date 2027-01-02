@@ -24,8 +24,16 @@ import {
     attachProbeFieldsToError,
     buildImageDebugLogPayload,
     emitMediaLog,
+    measureMediaDurationMs,
     probeMediaSource,
+    readMediaPerfNow,
 } from "./media_playback_diagnostics.js";
+import {
+    MAX_MEDIA_BASE64_BYTES,
+    isSafeLocalMediaUrl,
+    isWithinBase64ByteCap,
+    resolveSafeMediaBlobMime,
+} from "./media_security.js";
 
 /**
  * @typedef {"lazy" | "workspace"} ImageLoaderScope
@@ -116,6 +124,7 @@ export function createManagedImageLoader(options) {
     let lastErrorForGeneration = null;
     let imageLoadedForGeneration = false;
     let imageInfoLoggedForGeneration = false;
+    let loadStartedAtMs = 0;
     let usedDirectUrl = false;
     let loadedMetricsSnapshot = { naturalHeight: 0, naturalWidth: 0 };
     /** @type {import("./media_playback_diagnostics.js").MediaProbeDiagnosticState} */
@@ -162,6 +171,30 @@ export function createManagedImageLoader(options) {
     };
 
     const setImageSrc = (nextSrc) => {
+        if (!isSafeLocalMediaUrl(nextSrc)) {
+            const pathCandidate =
+                currentSource?.kind === "system"
+                    ? currentSource.fileName || currentSource.displayPath || ""
+                    : currentSource?.relativePath || "";
+            const extension = extractLowercaseExtension(pathCandidate) || ".image";
+            emitMediaLog(
+                log,
+                "warn",
+                "media.image_url_blocked",
+                {
+                    extension,
+                    sourceKind: currentSource?.kind ?? "unknown",
+                    urlScheme: extractSafeImageUrlScheme(
+                        typeof nextSrc === "string" ? nextSrc : null
+                    ),
+                },
+                "Blocked unsafe image source URL."
+            );
+            loadFailedForGeneration = true;
+            clearImageSrc();
+            options.onError?.("Blocked unsafe image source URL.");
+            return;
+        }
         if (imageElement.crossOrigin !== "anonymous") {
             imageElement.crossOrigin = "anonymous";
         }
@@ -356,10 +389,19 @@ export function createManagedImageLoader(options) {
         if (mediaPool === null) {
             return;
         }
-        const fallbackMimeType = resolveBinaryMimeType(null, source);
+        const pathCandidate =
+            source.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source.relativePath;
+        const fallbackMimeType = resolveSafeMediaBlobMime(
+            "image",
+            source.kind === "system" ? source.mimeType : null,
+            pathCandidate
+        );
+        const safePoolSource = buildSafeImagePoolSource(source, pathCandidate, globalObject);
         const handle = forceBlobFallback
-            ? await mediaPool.acquireBlobFallback(source, { mimeType: fallbackMimeType })
-            : await mediaPool.acquire(source, {
+            ? await mediaPool.acquireBlobFallback(safePoolSource, { mimeType: fallbackMimeType })
+            : await mediaPool.acquire(safePoolSource, {
                   cacheBustToken: lastCacheBustToken,
                   mimeType: fallbackMimeType,
               });
@@ -369,6 +411,11 @@ export function createManagedImageLoader(options) {
         }
         if (handle === null || typeof handle.url !== "string" || handle.url.length === 0) {
             emitLoadError(source, "pool_empty_handle");
+            return;
+        }
+        if (!isSafeLocalMediaUrl(handle.url)) {
+            handle.release();
+            setImageSrc(handle.url);
             return;
         }
         if (handle.isBlob) {
@@ -392,6 +439,26 @@ export function createManagedImageLoader(options) {
             emitLoadError(source, "fallback_empty_payload");
             return;
         }
+        const pathCandidate =
+            source.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source.relativePath;
+        if (!isWithinBase64ByteCap(rawBase64, MAX_MEDIA_BASE64_BYTES)) {
+            emitMediaLog(
+                log,
+                "warn",
+                "media.image_fallback_limit",
+                {
+                    extension: extractLowercaseExtension(pathCandidate) || ".image",
+                    limitBytes: MAX_MEDIA_BASE64_BYTES,
+                    reason: "base64_length_exceeded",
+                    sourceKind: source.kind,
+                },
+                "Skipped Base64 Blob fallback because image payload exceeds 32 MiB limit."
+            );
+            emitLoadError(source, "fallback_size_limit");
+            return;
+        }
         const bytes = decodeBase64ToBytes(rawBase64, globalObject);
         const BlobCtor = /** @type {typeof Blob | undefined} */ (
             globalObject?.Blob ?? globalThis.Blob
@@ -405,7 +472,12 @@ export function createManagedImageLoader(options) {
             emitLoadError(source, "fallback_decode_failed");
             return;
         }
-        const mimeType = resolveBinaryMimeType(binaryFile, source);
+        const mimeType = resolveSafeMediaBlobMime(
+            "image",
+            binaryFile?.mimeType ?? (source.kind === "system" ? source.mimeType : null),
+            pathCandidate,
+            bytes
+        );
         const blob = new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: mimeType });
         const nextBlobUrl = createObjectURL.call(urlBridge, blob);
         if (disposed || trimmed || loadGeneration !== generation) {
@@ -430,6 +502,13 @@ export function createManagedImageLoader(options) {
         if (currentSource !== null) {
             maybeLogImageInfo(currentSource);
         }
+        emitMediaLog(log, "trace", "media.image.load", {
+            duration_ms: measureMediaDurationMs(loadStartedAtMs, globalObject),
+            naturalHeight: loadedMetricsSnapshot.naturalHeight,
+            naturalWidth: loadedMetricsSnapshot.naturalWidth,
+            sourceKind: currentSource?.kind ?? "unknown",
+            usedDirectUrl,
+        });
         options.onLoaded?.(loadedMetricsSnapshot);
     };
 
@@ -471,6 +550,7 @@ export function createManagedImageLoader(options) {
         lastErrorForGeneration = null;
         imageLoadedForGeneration = false;
         imageInfoLoggedForGeneration = false;
+        loadStartedAtMs = readMediaPerfNow(globalObject);
         usedDirectUrl = false;
         loadedMetricsSnapshot = { naturalHeight: 0, naturalWidth: 0 };
         probeState = {
@@ -617,6 +697,79 @@ export function trimAllImageMemory(scope = null) {
             entry.trimMemory();
         }
     }
+}
+
+/**
+ * Wraps a system image source before handing it to `PluginMediaUrlPool` so oversized Base64
+ * payloads or disallowed active MIME types cannot bypass `media_security.js` guards.
+ * @param {ManagedImageSource} source Normalized image source.
+ * @param {string} pathCandidate File path or filename for extension correlation.
+ * @param {StratomiconGlobalObject} globalObject Realm providing `atob`.
+ * @returns {PluginMediaUrlSource}
+ */
+function buildSafeImagePoolSource(source, pathCandidate, globalObject) {
+    const validateDecodedBytes = (bytes, payloadMime) =>
+        resolveSafeMediaBlobMime(
+            "image",
+            payloadMime ?? (source.kind === "system" ? source.mimeType : null),
+            pathCandidate,
+            bytes
+        );
+    if (source.kind !== "system") {
+        return {
+            kind: "vault",
+            maxBase64Bytes: MAX_MEDIA_BASE64_BYTES,
+            mimeType: resolveSafeMediaBlobMime("image", null, pathCandidate),
+            relativePath: source.relativePath,
+            validateDecodedBytes,
+        };
+    }
+    const safeInitialMime = resolveSafeMediaBlobMime("image", source.mimeType, pathCandidate);
+    return {
+        displayPath: source.displayPath,
+        fileName: source.fileName,
+        fileUrl: source.fileUrl,
+        kind: "system",
+        maxBase64Bytes: MAX_MEDIA_BASE64_BYTES,
+        mimeType: safeInitialMime,
+        readBase64:
+            typeof source.readBase64 === "function"
+                ? async () => {
+                      const payload = await source.readBase64();
+                      if (
+                          !payload ||
+                          typeof payload.bytesBase64 !== "string" ||
+                          payload.bytesBase64.length === 0 ||
+                          !isWithinBase64ByteCap(payload.bytesBase64, MAX_MEDIA_BASE64_BYTES)
+                      ) {
+                          return null;
+                      }
+                      const compactPrefix = payload.bytesBase64
+                          .slice(0, 1024)
+                          .replace(/\s+/g, "")
+                          .slice(0, 768);
+                      const paddedPrefix = compactPrefix.slice(
+                          0,
+                          compactPrefix.length - (compactPrefix.length % 4)
+                      );
+                      const sniffBytes =
+                          paddedPrefix.length > 0
+                              ? decodeBase64ToBytes(paddedPrefix, globalObject)
+                              : null;
+                      const safeMime = resolveSafeMediaBlobMime(
+                          "image",
+                          payload.mimeType ?? source.mimeType,
+                          pathCandidate,
+                          sniffBytes
+                      );
+                      return {
+                          bytesBase64: payload.bytesBase64,
+                          mimeType: safeMime,
+                      };
+                  }
+                : null,
+        validateDecodedBytes,
+    };
 }
 
 /**

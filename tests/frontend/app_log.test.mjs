@@ -8,8 +8,10 @@ import { mountApp } from "../../frontend/app.js";
 import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import * as appLogPlugin from "../../plugins/core/app-log/ui/app-log.js";
 import {
+    formatLogLinesAsJsonl,
     matchesLogLine,
     parseSearchQuery,
+    resolveEntryDurationMs,
 } from "../../plugins/core/app-log/ui/log_filter_model.js";
 import { createLogViewerController } from "../../plugins/core/app-log/ui/log_viewer.js";
 import {
@@ -418,12 +420,25 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
             "tile-ribbon-bottom-plugins must sit above ribbon-vault-button"
         );
 
-        // Open Settings -> Diagnostics sits alphabetically inside normal Settings, and Plugin options stays hidden.
+        // Open Settings -> General tabs stay in deliberate order, Diagnostics sits in Core plugins, and Plugin options stays hidden.
         doc.getElementById("ribbon-settings-button").dispatchEvent({ type: "click" });
         const coreSettingsList = doc.getElementById("settings-core-nav-list");
         assert.deepEqual(
             coreSettingsList.childNodes.map((node) => node.textContent),
-            ["Appearance", "Context menu", "Diagnostics", "File handling", "Local server", "Plugins"]
+            [
+                "Appearance",
+                "Vault & storage",
+                "Files & links",
+                "Context menu",
+                "Actions",
+                "Local server",
+                "Plugins",
+            ]
+        );
+        const corePluginsNavList = doc.getElementById("settings-core-plugins-nav-list");
+        assert.deepEqual(
+            corePluginsNavList.childNodes.map((node) => node.textContent),
+            ["Diagnostics"]
         );
         assert.equal(doc.getElementById("settings-plugin-nav-section").hidden, true);
         assert.equal(doc.getElementById("settings-plugin-nav-list").childNodes.length, 0);
@@ -3721,4 +3736,478 @@ test("app-log gates Trace and Debug live display/filter options by active Captur
         ["trace", "debug", "info", "warn", "error", "crash"]
     );
     assert.equal(consoleNode.textContent.includes("shell.window.focus_changed"), true);
+});
+
+test("app-log supports multi-line selection across virtualized ranges, keyboard shortcuts, contextual selection bar, JSONL export, and filter reconciliation", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const mockShell = createMockWindowShell(doc);
+    const copiedTexts = [];
+    const contextMenus = [];
+    const exportMenus = [];
+    const createdBlobs = [];
+    const revokedUrls = [];
+    const activeTimers = new Map();
+    let nextTimerId = 1;
+    let nativeSelectionText = "";
+
+    const lines = [];
+    for (let index = 0; index < 160; index += 1) {
+        const level = index % 25 === 0 ? "error" : index % 10 === 0 ? "warn" : "info";
+        const source = index % 2 === 0 ? "CORE" : "SYNC";
+        lines.push({
+            event: `op.step_${index}`,
+            fields: { step: String(index) },
+            isHeader: false,
+            level,
+            message: `step ${index}`,
+            seq: index + 1,
+            sourceLabel: source,
+            text: `2026-12-31T12:00:00.000Z [${level.toUpperCase()}] [${source}] op.step_${index} | message="step ${index}" step=${index}`,
+            timestampUtc: "2026-12-31T12:00:00.000Z",
+        });
+    }
+    const snapshot = {
+        activeFileName: "stratomicon.log",
+        activeFilePath: null,
+        enabled: true,
+        errorCount: 7,
+        headerSummary: "Logs ready",
+        includePlugins: true,
+        latestSeq: lines.length,
+        lines,
+        pluginSources: [],
+        revision: 1,
+        totalEntries: lines.length,
+        warningCount: 10,
+    };
+
+    const viewer = createLogViewerController({
+        documentObject: doc,
+        getSnapshot: () => snapshot,
+        globalObject: /** @type {any} */ ({
+            Blob,
+            URL: {
+                createObjectURL(blob) {
+                    createdBlobs.push(blob);
+                    return `blob:export-${createdBlobs.length}`;
+                },
+                revokeObjectURL(url) {
+                    revokedUrls.push(url);
+                },
+            },
+            clearTimeout(id) {
+                activeTimers.delete(id);
+            },
+            getSelection: () => ({ toString: () => nativeSelectionText }),
+            setTimeout(callback, delayMs) {
+                const id = nextTimerId;
+                nextTimerId += 1;
+                activeTimers.set(id, { callback, delayMs });
+                return id;
+            },
+        }),
+        onClearLogs() {},
+        onMounted() {},
+        onRefresh() {},
+        onUnmounted() {},
+        shell: /** @type {any} */ ({
+            async copyText(text) {
+                copiedTexts.push(text);
+                return true;
+            },
+            createIcon: () => doc.createElement("span"),
+            notify() {},
+            openContextMenu(spec) {
+                contextMenus.push(spec.items);
+            },
+            showContextMenu(_x, _y, items) {
+                exportMenus.push(items);
+            },
+        }),
+        ui: STRATOMICON_UI,
+    });
+
+    const unmount = viewer.mount({
+        container,
+        signal: new AbortController().signal,
+        windowId: "win-log-multiselect",
+        windowShell: mockShell.windowShell,
+        workspaceId: 1,
+    });
+    t.after(() => unmount());
+
+    const consoleBody = container.querySelector("#log-viewer-console");
+    const selectionBar = container.querySelector("#log-viewer-selection-bar");
+    const copyButton = container.querySelector("#log-viewer-copy-button");
+    assert.equal(consoleBody.getAttribute("role"), "listbox");
+    assert.equal(consoleBody.getAttribute("aria-multiselectable"), "true");
+    assert.equal(selectionBar.hidden, true);
+    assert.equal(copyButton.textContent, "Copy visible (160)");
+
+    // Scroll to top, click row 0, scroll to bottom, Shift+Click row 150 -> selects full 151-line range across virtualized screens.
+    consoleBody.clientHeight = 240;
+    consoleBody.scrollTop = 0;
+    consoleBody.dispatchEvent({ type: "scroll" });
+    const row0 = consoleBody.querySelector('[data-line-index="0"]');
+    assert.ok(row0 !== null, "row 0 must render at top");
+    assert.equal(row0.getAttribute("role"), "option");
+    consoleBody.dispatchEvent({ target: row0, type: "click" });
+    assert.equal(row0.classList.contains("log-line-selected"), true);
+    assert.equal(row0.classList.contains("log-line-cursor"), true);
+    assert.equal(row0.getAttribute("aria-selected"), "true");
+    assert.equal(selectionBar.hidden, false);
+    assert.equal(container.querySelector("#log-selection-count").textContent, "1 line selected");
+    assert.equal(copyButton.textContent, "Copy selected (1)");
+
+    consoleBody.scrollTop = 160 * 24;
+    consoleBody.dispatchEvent({ type: "scroll" });
+    const row150 = consoleBody.querySelector('[data-line-index="150"]');
+    assert.ok(row150 !== null, "row 150 must render near bottom");
+    consoleBody.dispatchEvent({ shiftKey: true, target: row150, type: "click" });
+    assert.equal(container.querySelector("#log-selection-count").textContent, "151 lines selected");
+    assert.equal(copyButton.textContent, "Copy selected (151)");
+    assert.ok(
+        mockShell.drawerContainers.bottom.textContent.includes("op.step_150"),
+        "Bottom Event detail drawer must follow focused cursor row"
+    );
+
+    // Ctrl+Click toggles row 151 into the selection -> 152 lines selected.
+    const row151 = consoleBody.querySelector('[data-line-index="151"]');
+    assert.ok(row151 !== null);
+    consoleBody.dispatchEvent({ ctrlKey: true, target: row151, type: "click" });
+    assert.equal(container.querySelector("#log-selection-count").textContent, "152 lines selected");
+
+    // Ctrl+C copies all 152 selected lines when native text selection is collapsed.
+    container.querySelector("#app-log-viewer").dispatchEvent({
+        ctrlKey: true,
+        key: "c",
+        preventDefault() {},
+        target: consoleBody,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(copiedTexts.length, 1);
+    assert.equal(copiedTexts[0].split("\n").length, 152);
+
+    // Native non-empty text selection lets browser copy handle Ctrl+C instead of overriding.
+    nativeSelectionText = "custom highlight";
+    container.querySelector("#app-log-viewer").dispatchEvent({
+        ctrlKey: true,
+        key: "c",
+        preventDefault() {},
+        target: consoleBody,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(copiedTexts.length, 1, "non-collapsed native text selection must skip row copy");
+    nativeSelectionText = "";
+
+    // Ctrl+Shift+C copies selected lines as compact JSONL matching exact schema.
+    container.querySelector("#app-log-viewer").dispatchEvent({
+        ctrlKey: true,
+        key: "C",
+        preventDefault() {},
+        shiftKey: true,
+        target: consoleBody,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(copiedTexts.length, 2);
+    const jsonlRows = copiedTexts[1].split("\n");
+    assert.equal(jsonlRows.length, 152);
+    const firstJsonl = JSON.parse(jsonlRows[0]);
+    assert.deepEqual(Object.keys(firstJsonl).sort(), [
+        "event",
+        "fields",
+        "level",
+        "message",
+        "seq",
+        "subsystem",
+        "timestamp",
+    ]);
+    assert.equal(firstJsonl.seq, 1);
+    assert.equal(firstJsonl.subsystem, "CORE");
+    assert.equal(firstJsonl.event, "op.step_0");
+
+    // Right-click context menu leads with Copy selected (152 lines) + Copy selected as JSONL + Show <level>+ only.
+    consoleBody.dispatchEvent({
+        clientX: 10,
+        clientY: 20,
+        preventDefault() {},
+        target: row150,
+        type: "contextmenu",
+    });
+    assert.equal(contextMenus.length, 1);
+    assert.equal(contextMenus[0][0].label, "Copy selected (152 lines)");
+    assert.equal(contextMenus[0][1].label, "Copy selected as JSONL");
+    assert.equal(
+        contextMenus[0].some((item) => item.label === "Show Error+ only"),
+        true,
+        "row context menu must include Show <level>+ only filter"
+    );
+
+    // Escape clears selection, Ctrl+A selects all visible, Shift+ArrowDown extends selection.
+    container.querySelector("#app-log-viewer").dispatchEvent({
+        key: "Escape",
+        preventDefault() {},
+        target: consoleBody,
+        type: "keydown",
+    });
+    assert.equal(selectionBar.hidden, true);
+    assert.equal(copyButton.textContent, "Copy visible (160)");
+
+    container.querySelector("#app-log-viewer").dispatchEvent({
+        ctrlKey: true,
+        key: "a",
+        preventDefault() {},
+        target: consoleBody,
+        type: "keydown",
+    });
+    assert.equal(container.querySelector("#log-selection-count").textContent, "160 lines selected");
+
+    // Filtering reconciles selection cleanly so filtered-out lines drop out.
+    container.querySelector("#log-quick-filter-error").dispatchEvent({ type: "click" });
+    assert.equal(container.querySelector("#log-selection-count").textContent, "7 lines selected");
+
+    // Clear via selection bar + Shift+ArrowDown range extension.
+    container.querySelector("#log-selection-clear-button").dispatchEvent({ type: "click" });
+    assert.equal(selectionBar.hidden, true);
+    const firstErrorRow = consoleBody.querySelector(".log-line-row");
+    consoleBody.dispatchEvent({ target: firstErrorRow, type: "click" });
+    container.querySelector("#app-log-viewer").dispatchEvent({
+        key: "ArrowDown",
+        preventDefault() {},
+        shiftKey: true,
+        target: consoleBody,
+        type: "keydown",
+    });
+    assert.equal(container.querySelector("#log-selection-count").textContent, "2 lines selected");
+
+    // P and Space on console pause/resume live tail.
+    assert.equal(viewer.getFilterState().autoFollow, false);
+    container.querySelector("#app-log-viewer").dispatchEvent({
+        key: "p",
+        preventDefault() {},
+        target: consoleBody,
+        type: "keydown",
+    });
+    assert.equal(viewer.getFilterState().autoFollow, true);
+    container.querySelector("#app-log-viewer").dispatchEvent({
+        key: " ",
+        preventDefault() {},
+        target: consoleBody,
+        type: "keydown",
+    });
+    assert.equal(viewer.getFilterState().autoFollow, false);
+
+    // Export menu includes Export visible as JSONL (.jsonl) and tracks revoke timer on unmount.
+    container.querySelector("#log-viewer-export-button").dispatchEvent({ type: "click" });
+    assert.equal(exportMenus.length, 1);
+    const jsonlExport = exportMenus[0].find(
+        (item) => item.label === "Export visible as JSONL (.jsonl)"
+    );
+    assert.ok(jsonlExport !== undefined, "Export menu must include Export visible as JSONL (.jsonl)");
+    jsonlExport.onSelect();
+    assert.equal(createdBlobs.length, 1);
+    assert.equal(activeTimers.size, 1, "download revoke timer must be tracked");
+    unmount();
+    assert.equal(activeTimers.size, 0, "unmount must clear pending Blob revoke timers");
+    assert.equal(revokedUrls.length, 1, "unmount must revoke pending export Blob URLs");
+
+    // Direct formatLogLinesAsJsonl empty guard check.
+    assert.equal(formatLogLinesAsJsonl([]), "");
+});
+
+test("app-log renders duration_ms pills, Perf/Slow quick filters, toolbar Wrap toggle, Slow >=50ms diagnostics, Paused (+N) past 5000-line ring saturation, and skips closed Diagnostics drawer", async (t) => {
+    // 1. resolveEntryDurationMs covers all 8 duration field keys.
+    assert.equal(resolveEntryDurationMs({ duration_ms: "12" }), 12);
+    assert.equal(resolveEntryDurationMs({ elapsed_ms: "25" }), 25);
+    assert.equal(resolveEntryDurationMs({ total_ms: "64" }), 64);
+    assert.equal(resolveEntryDurationMs({ hold_ms: "15" }), 15);
+    assert.equal(resolveEntryDurationMs({ wait_ms: "88" }), 88);
+    assert.equal(resolveEntryDurationMs({ render_ms: "42" }), 42);
+    assert.equal(resolveEntryDurationMs({ query_ms: "210" }), 210);
+    assert.equal(resolveEntryDurationMs({ load_ms: "305" }), 305);
+    assert.equal(resolveEntryDurationMs({ other: "100" }), null);
+
+    const doc = createMockDocumentFromIndexHtml();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const mockShell = createMockWindowShell(doc);
+    let persistedWrap = false;
+    const wrapUpdates = [];
+
+    let snapshot = {
+        activeFileName: "stratomicon.log",
+        activeFilePath: null,
+        enabled: true,
+        errorCount: 0,
+        headerSummary: "Logs ready",
+        includePlugins: true,
+        latestSeq: 5000,
+        lines: [
+            {
+                event: "core.plain",
+                fields: {},
+                isHeader: false,
+                level: "info",
+                message: null,
+                seq: 4997,
+                sourceLabel: "CORE",
+                text: "2026-12-31T12:00:00.000Z [INFO ] [CORE] core.plain",
+                timestampUtc: "2026-12-31T12:00:00.000Z",
+            },
+            {
+                event: "gallery.refresh",
+                fields: { duration_ms: "18" },
+                isHeader: false,
+                level: "trace",
+                message: null,
+                seq: 4998,
+                sourceLabel: "PLUGIN:app-gallery",
+                text: "2026-12-31T12:00:01.000Z [TRACE] [PLUGIN:app-gallery] gallery.refresh | duration_ms=18",
+                timestampUtc: "2026-12-31T12:00:01.000Z",
+            },
+            {
+                event: "graph.load",
+                fields: { query_ms: "85" },
+                isHeader: false,
+                level: "info",
+                message: null,
+                seq: 4999,
+                sourceLabel: "PLUGIN:app-graph",
+                text: "2026-12-31T12:00:02.000Z [INFO ] [PLUGIN:app-graph] graph.load | query_ms=85",
+                timestampUtc: "2026-12-31T12:00:02.000Z",
+            },
+            {
+                event: "sync.run_manual",
+                fields: { load_ms: "340" },
+                isHeader: false,
+                level: "warn",
+                message: null,
+                seq: 5000,
+                sourceLabel: "SYNC",
+                text: "2026-12-31T12:00:03.000Z [WARN ] [SYNC] sync.run_manual | load_ms=340",
+                timestampUtc: "2026-12-31T12:00:03.000Z",
+            },
+        ],
+        pluginSources: ["app-gallery", "app-graph"],
+        revision: 1,
+        totalEntries: 5000,
+        warningCount: 1,
+    };
+
+    const viewer = createLogViewerController({
+        documentObject: doc,
+        getLoggingConfiguration: () => ({ enabled: true, includePlugins: true, level: "trace" }),
+        getSnapshot: () => snapshot,
+        getViewerPreferences: () => ({
+            confirmClear: false,
+            timestampMode: "utc",
+            wrapLines: persistedWrap,
+        }),
+        globalObject: /** @type {any} */ ({}),
+        onClearLogs() {},
+        onMounted() {},
+        onRefresh() {},
+        onUnmounted() {},
+        onUpdateWrapLines(nextWrap) {
+            persistedWrap = nextWrap;
+            wrapUpdates.push(nextWrap);
+        },
+        shell: /** @type {any} */ ({ createIcon: () => doc.createElement("span"), notify() {} }),
+        ui: STRATOMICON_UI,
+    });
+
+    const unmount = viewer.mount({
+        container,
+        signal: new AbortController().signal,
+        windowId: "win-log-perf-pills",
+        windowShell: mockShell.windowShell,
+        workspaceId: 1,
+    });
+    t.after(() => unmount());
+
+    // Duration pills render with neutral (<50ms), warn (50-199ms), and danger (>=200ms) tones.
+    const durationPills = container.querySelectorAll(".log-cell-duration");
+    assert.equal(durationPills.length, 3);
+    assert.equal(durationPills[0].textContent, "18ms");
+    assert.equal(durationPills[0].classList.contains("log-cell-duration-normal"), true);
+    assert.equal(durationPills[1].textContent, "85ms");
+    assert.equal(durationPills[1].classList.contains("log-cell-duration-warn"), true);
+    assert.equal(durationPills[2].textContent, "340ms");
+    assert.equal(durationPills[2].classList.contains("log-cell-duration-danger"), true);
+
+    // Metadata strip displays Slow >=50ms: 2 | Max: 340ms.
+    const perfStats = container.querySelector("#log-viewer-perf-stats");
+    assert.equal(perfStats.hidden, false);
+    assert.equal(perfStats.textContent, "Slow >=50ms: 2 | Max: 340ms");
+
+    // Perf and Slow >=50ms quick filters narrow rows accurately.
+    container.querySelector("#log-quick-filter-perf").dispatchEvent({ type: "click" });
+    assert.equal(container.querySelectorAll(".log-line-row").length, 3);
+    container.querySelector("#log-quick-filter-slow").dispatchEvent({ type: "click" });
+    assert.equal(container.querySelectorAll(".log-line-row").length, 2);
+    container.querySelector("#log-quick-filter-all").dispatchEvent({ type: "click" });
+    assert.equal(container.querySelectorAll(".log-line-row").length, 4);
+
+    // Toolbar Wrap toggle updates row wrapping and syncs viewer preference.
+    const wrapButton = container.querySelector("#log-viewer-wrap-button");
+    assert.equal(wrapButton.getAttribute("aria-pressed"), "false");
+    wrapButton.dispatchEvent({ type: "click" });
+    assert.equal(wrapButton.getAttribute("aria-pressed"), "true");
+    assert.deepEqual(wrapUpdates, [true]);
+    assert.equal(container.querySelector(".log-line-wrapped") !== null, true);
+
+    // Diagnostics drawer displays Slow >=50ms summary when open and skips updates when hidden.
+    mockShell.windowShell.setDrawerOpen("right", true);
+    assert.ok(
+        mockShell.drawerContainers.right.textContent.includes("Slow >=50ms: 2 | Max: 340ms"),
+        "Diagnostics drawer must display Slow >=50ms timing summary"
+    );
+    mockShell.drawerContainers.right.hidden = true;
+    const runtimeRowBefore = mockShell.drawerContainers.right.querySelector(".log-diag-kv-row");
+    snapshot = { ...snapshot, revision: 2 };
+    viewer.render();
+    assert.equal(
+        mockShell.drawerContainers.right.querySelector(".log-diag-kv-row") === runtimeRowBefore,
+        true,
+        "hidden Diagnostics drawer must skip rebuilds during live-tail render"
+    );
+
+    // Paused (+N) continues incrementing via latestSeq even after 5,000-line ring saturates (totalEntries stays 5000).
+    const followPill = container.querySelector("#log-viewer-follow-pill");
+    followPill.dispatchEvent({ type: "click" });
+    assert.equal(followPill.textContent, "Paused");
+
+    snapshot = { ...snapshot, latestSeq: 5025, revision: 3, totalEntries: 5000 };
+    viewer.render();
+    assert.equal(followPill.textContent, "Paused (+25)");
+
+    snapshot = { ...snapshot, latestSeq: 5040, revision: 4, totalEntries: 5000 };
+    viewer.render();
+    assert.equal(followPill.textContent, "Paused (+40)");
+
+    // Resuming resets unseen counter to Live.
+    followPill.dispatchEvent({ type: "click" });
+    assert.equal(followPill.textContent, "Live");
+});
+
+test("log_settings_view fallback toggle uses <button role='switch' class='skit-toggle'>", async (t) => {
+    const harness = createDirectPluginTestHarness();
+    const handle = await appLogPlugin.activate(harness.context);
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    const settingsContainer = harness.doc.createElement("div");
+    harness.doc.body.appendChild(settingsContainer);
+    const unmount = harness.getSettingsSpec().mount(settingsContainer);
+    t.after(() => unmount());
+
+    const enabledButton = settingsContainer.querySelector("#settings-logging-enabled");
+    assert.equal(enabledButton.tagName, "BUTTON");
+    assert.equal(enabledButton.getAttribute("role"), "switch");
+    assert.equal(enabledButton.classList.contains("skit-toggle"), true);
 });

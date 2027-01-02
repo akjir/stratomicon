@@ -1467,13 +1467,47 @@ function mergeLogDelta(previousSnapshot, delta) {
     if (appended.length > 0) {
         const previousLatestSeq =
             typeof previousSnapshot.latestSeq === "number" ? previousSnapshot.latestSeq : 0;
-        const freshLines = appended.filter(
-            (entry) => !(typeof entry?.seq === "number" && entry.seq > 0 && entry.seq <= previousLatestSeq)
-        );
+        /** @type {Array<LogLineEntry>} */
+        const freshLines = [];
+        for (const entry of appended) {
+            if (
+                !(
+                    typeof entry?.seq === "number" &&
+                    entry.seq > 0 &&
+                    entry.seq <= previousLatestSeq
+                )
+            ) {
+                freshLines.push(entry);
+            }
+        }
         if (freshLines.length > 0) {
-            combinedLines = previousSnapshot.lines.concat(freshLines);
-            if (maxLines > 0 && combinedLines.length > maxLines) {
-                combinedLines = combinedLines.slice(combinedLines.length - maxLines);
+            const prevLines = previousSnapshot.lines;
+            const prevLength = prevLines.length;
+            const totalLength = prevLength + freshLines.length;
+            if (maxLines > 0 && totalLength > maxLines) {
+                const dropCount = totalLength - maxLines;
+                if (dropCount >= prevLength) {
+                    combinedLines = freshLines.slice(dropCount - prevLength);
+                } else {
+                    const keepPrevCount = prevLength - dropCount;
+                    const nextLines = new Array(keepPrevCount + freshLines.length);
+                    for (let index = 0; index < keepPrevCount; index += 1) {
+                        nextLines[index] = prevLines[dropCount + index];
+                    }
+                    for (let index = 0; index < freshLines.length; index += 1) {
+                        nextLines[keepPrevCount + index] = freshLines[index];
+                    }
+                    combinedLines = nextLines;
+                }
+            } else {
+                const nextLines = new Array(totalLength);
+                for (let index = 0; index < prevLength; index += 1) {
+                    nextLines[index] = prevLines[index];
+                }
+                for (let index = 0; index < freshLines.length; index += 1) {
+                    nextLines[prevLength + index] = freshLines[index];
+                }
+                combinedLines = nextLines;
             }
         }
     }

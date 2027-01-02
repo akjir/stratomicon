@@ -19,6 +19,7 @@ use crate::query_engine::{
     VaultQuery,
 };
 
+use super::query::hydrate_entity_fields_batch;
 use super::schema::{encode_offset_cursor, wrap_sqlite_error, ReadSnapshotGuard};
 
 /// Maximum entity IDs queried per batched `IN (...)` statement when attaching entity fields.
@@ -49,15 +50,6 @@ struct ProjectedEntityBlockFieldRow {
     field_index: i64,
     field_name: String,
     position: i64,
-    token_kind: String,
-    value_raw: String,
-}
-
-/// Single decoded row returned by the batched projected `entity_fields` query.
-struct ProjectedEntityFieldRow {
-    entity_id: String,
-    field_index: i64,
-    field_name: String,
     token_kind: String,
     value_raw: String,
 }
@@ -394,81 +386,20 @@ fn query_projected_entity_block_fields_batch(
     Ok(())
 }
 
-/// Attaches projected direct `entity_fields` onto each matched [`EntityQueryHit`] in bounded batches.
+/// Attaches projected direct `entity_fields` onto each matched [`EntityQueryHit`] in bounded batches
+/// via the shared `&str`-borrowing [`hydrate_entity_fields_batch`] helper.
 fn attach_projected_entity_fields(
     connection: &Connection,
     hits: &mut [EntityQueryHit],
     select_fields: Option<&[String]>,
 ) -> Result<(), CoreError> {
-    if hits.is_empty() || matches!(select_fields, Some([])) {
-        return Ok(());
-    }
-    for chunk in hits.chunks_mut(ENTITY_FIELDS_CHUNK_SIZE) {
-        attach_projected_entity_fields_chunk(connection, chunk, select_fields)?;
-    }
-    Ok(())
-}
-
-/// Fetches and attaches projected `entity_fields` for one bounded slice without duplicating key strings.
-fn attach_projected_entity_fields_chunk(
-    connection: &Connection,
-    chunk: &mut [EntityQueryHit],
-    select_fields: Option<&[String]>,
-) -> Result<(), CoreError> {
-    let mut fields_by_slot: Vec<Vec<FieldNode>> = vec![Vec::new(); chunk.len()];
-    {
-        let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(chunk.len());
-        let mut sql = String::with_capacity(140 + chunk.len() * 2);
-        sql.push_str(
-            "SELECT entity_id, field_index, field_name, token_kind, value_raw
-             FROM entity_fields
-             WHERE entity_id IN (",
-        );
-        let mut params: Vec<&str> = Vec::with_capacity(
-            chunk
-                .len()
-                .saturating_add(select_fields.map_or(0, <[String]>::len)),
-        );
-        for (slot, hit) in chunk.iter().enumerate() {
-            if slot > 0 {
-                sql.push(',');
-            }
-            sql.push('?');
-            index_by_id.insert(hit.id.as_str(), slot);
-            params.push(hit.id.as_str());
-        }
-        sql.push(')');
-
-        if let Some(selected) = select_fields {
-            append_field_name_in_clause(selected, &mut sql, &mut params);
-        }
-        sql.push_str(" ORDER BY entity_id ASC, field_index ASC, arg_index ASC");
-
-        let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
-        let rows = statement
-            .query_map(params_from_iter(params), map_projected_entity_field_row)
-            .map_err(wrap_sqlite_error)?;
-        let mut active_group: Option<(usize, i64)> = None;
-        for row_result in rows {
-            let row = row_result.map_err(wrap_sqlite_error)?;
-            let Some(&slot) = index_by_id.get(row.entity_id.as_str()) else {
-                continue;
-            };
-            append_projected_field_token(
-                &mut fields_by_slot[slot],
-                &mut active_group,
-                slot,
-                row.field_index,
-                row.field_name,
-                &row.token_kind,
-                row.value_raw,
-            );
-        }
-    }
-    for (hit, fields) in chunk.iter_mut().zip(fields_by_slot) {
-        hit.fields = fields;
-    }
-    Ok(())
+    hydrate_entity_fields_batch(
+        connection,
+        hits,
+        select_fields,
+        |hit| hit.id.as_str(),
+        |hit| &mut hit.fields,
+    )
 }
 
 /// Appends a parameterized `AND field_name IN (?, ...)` filter clause onto `sql` and `params`.
@@ -652,19 +583,6 @@ fn map_projected_entity_block_field_row(
         position: row.get(3)?,
         token_kind: row.get(6)?,
         value_raw: row.get(7)?,
-    })
-}
-
-/// Maps one batched `entity_fields` SQL row into [`ProjectedEntityFieldRow`].
-fn map_projected_entity_field_row(
-    row: &Row<'_>,
-) -> Result<ProjectedEntityFieldRow, rusqlite::Error> {
-    Ok(ProjectedEntityFieldRow {
-        entity_id: row.get(0)?,
-        field_index: row.get(1)?,
-        field_name: row.get(2)?,
-        token_kind: row.get(3)?,
-        value_raw: row.get(4)?,
     })
 }
 

@@ -740,7 +740,7 @@ test("plugins view renders host-permission approvals with write->read coupling a
 
     // Checking system_fs:write automatically includes system_fs:read.
     const writeCheckbox = container
-        .querySelectorAll('input[data-action="toggle-host-permission"]')
+        .querySelectorAll('[data-action="toggle-host-permission"]')
         .find((node) => node.getAttribute("data-permission") === "system_fs:write");
     assert.ok(writeCheckbox);
     writeCheckbox.checked = true;
@@ -775,7 +775,7 @@ test("plugins view renders host-permission approvals with write->read coupling a
         }
     );
     const readCheckbox = container
-        .querySelectorAll('input[data-action="toggle-host-permission"]')
+        .querySelectorAll('[data-action="toggle-host-permission"]')
         .find((node) => node.getAttribute("data-permission") === "system_fs:read");
     readCheckbox.checked = false;
     readCheckbox.dispatchEvent({ stopPropagation() {}, type: "change" });

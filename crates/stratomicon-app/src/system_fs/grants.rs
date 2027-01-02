@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, Weak};
 #[cfg(not(target_os = "android"))]
 use std::thread;
 #[cfg(not(target_os = "android"))]
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{
@@ -74,6 +74,14 @@ const MAX_TOKEN_GENERATION_ATTEMPTS: usize = 8;
 
 /// Exact Base62 character length for unguessable system-file capability tokens (~262 bits entropy).
 pub(crate) const SYSTEM_FILE_GRANT_TOKEN_LEN: usize = 44;
+
+/// Idle wall-clock TTL after which an unaccessed desktop system-file grant expires (`30 min`).
+#[cfg(not(target_os = "android"))]
+const SYSTEM_FILE_GRANT_IDLE_TTL: Duration = Duration::from_mins(30);
+
+/// Absolute maximum wall-clock lifetime of a desktop system-file grant regardless of activity (`6 h`).
+#[cfg(not(target_os = "android"))]
+const SYSTEM_FILE_GRANT_MAX_TTL: Duration = Duration::from_hours(6);
 
 /// Conditional read/HEAD outcome for a verified system-file grant paired with its optional
 /// RFC 9110 `IMF-fixdate` `Last-Modified` header value.
@@ -208,11 +216,22 @@ struct GrantStore {
     next_access_seq: u64,
 }
 
-/// Internal stored entry pairing a [`SystemFileGrant`] with its last-access LRU sequence.
+/// Internal stored entry pairing a [`SystemFileGrant`] with its LRU sequence and wall-clock TTLs.
 #[cfg(not(target_os = "android"))]
 struct StoredGrant {
     grant: SystemFileGrant,
+    last_accessed_at: Instant,
     last_accessed_seq: u64,
+    minted_at: Instant,
+}
+
+#[cfg(not(target_os = "android"))]
+impl StoredGrant {
+    /// Returns true when this grant exceeded either its idle TTL or its hard maximum lifetime.
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_accessed_at) >= SYSTEM_FILE_GRANT_IDLE_TTL
+            || now.saturating_duration_since(self.minted_at) >= SYSTEM_FILE_GRANT_MAX_TTL
+    }
 }
 
 impl SystemFileGrantRegistry {
@@ -239,30 +258,46 @@ impl SystemFileGrantRegistry {
             .is_ok_and(|store| !store.entries.is_empty())
     }
 
-    /// Looks up a live grant by token, updating its LRU timestamp without holding locks across I/O.
+    /// Looks up a live grant by token, enforcing wall-clock TTL expiry and updating its LRU
+    /// timestamp without holding locks across I/O.
     ///
     /// # Errors
     ///
     /// Returns [`IpcError::SystemFsInvalidPath`] for malformed tokens,
-    /// [`IpcError::SystemFsNotFound`] when missing or revoked, or [`IpcError::StateUnavailable`]
-    /// on lock poisoning.
+    /// [`IpcError::SystemFsNotFound`] when missing, expired, or revoked, or
+    /// [`IpcError::StateUnavailable`] on lock poisoning.
     #[cfg(not(target_os = "android"))]
     pub(super) fn lookup(&self, token: &str) -> Result<SystemFileGrant, IpcError> {
+        self.lookup_at(token, Instant::now())
+    }
+
+    /// Looks up a live grant at an explicit monotonic timestamp `now` (used by `lookup` and tests).
+    #[cfg(not(target_os = "android"))]
+    fn lookup_at(&self, token: &str, now: Instant) -> Result<SystemFileGrant, IpcError> {
         if !is_valid_grant_token(token) {
             return Err(IpcError::SystemFsInvalidPath);
         }
         let mut store = self.state.lock().map_err(|_| IpcError::StateUnavailable)?;
+        let is_expired = store
+            .entries
+            .get(token)
+            .is_some_and(|entry| entry.is_expired(now));
+        if is_expired {
+            store.entries.remove(token);
+            return Err(IpcError::SystemFsNotFound);
+        }
         let access_seq = store.next_access_seq;
         store.next_access_seq = store.next_access_seq.saturating_add(1);
         let Some(entry) = store.entries.get_mut(token) else {
             return Err(IpcError::SystemFsNotFound);
         };
+        entry.last_accessed_at = now;
         entry.last_accessed_seq = access_seq;
         Ok(entry.grant.clone())
     }
 
-    /// Mints a new single-file capability grant token, evicting the least-recently-used entry when
-    /// at [`MAX_SYSTEM_FILE_GRANTS`].
+    /// Mints a new single-file capability grant token, opportunistically purging expired entries
+    /// before evicting the least-recently-used entry at [`MAX_SYSTEM_FILE_GRANTS`].
     ///
     /// # Errors
     ///
@@ -270,7 +305,14 @@ impl SystemFileGrantRegistry {
     /// if a unique token cannot be allocated.
     #[cfg(not(target_os = "android"))]
     pub(super) fn mint(&self, grant: SystemFileGrant) -> Result<String, IpcError> {
+        self.mint_at(grant, Instant::now())
+    }
+
+    /// Mints a new single-file capability grant at an explicit monotonic timestamp `now`.
+    #[cfg(not(target_os = "android"))]
+    fn mint_at(&self, grant: SystemFileGrant, now: Instant) -> Result<String, IpcError> {
         let mut store = self.state.lock().map_err(|_| IpcError::StateUnavailable)?;
+        store.entries.retain(|_, entry| !entry.is_expired(now));
         if store.entries.len() >= MAX_SYSTEM_FILE_GRANTS {
             let lru_token = store
                 .entries
@@ -290,7 +332,9 @@ impl SystemFileGrantRegistry {
                     token.clone(),
                     StoredGrant {
                         grant,
+                        last_accessed_at: now,
                         last_accessed_seq: access_seq,
+                        minted_at: now,
                     },
                 );
                 return Ok(token);
@@ -1239,6 +1283,82 @@ mod tests {
         assert!(!registry.revoke_token(&overflow).expect("revoke again"));
         registry.revoke_for_plugin("app-media");
         assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn grant_registry_enforces_idle_and_max_ttl_and_opportunistically_purges_on_mint() {
+        let registry = SystemFileGrantRegistry::new();
+        let start = Instant::now();
+        let active_token = registry
+            .mint_at(
+                sample_grant("ext-files", "app-media", Path::new("/tmp/active.webp")),
+                start,
+            )
+            .expect("mint active");
+        let idle_token = registry
+            .mint_at(
+                sample_grant("ext-files", "app-media", Path::new("/tmp/idle.webp")),
+                start,
+            )
+            .expect("mint idle");
+
+        // Accessing `active_token` at +20m extends its idle window past 30m.
+        assert!(registry
+            .lookup_at(&active_token, start + Duration::from_mins(20))
+            .is_ok());
+
+        // At +31m `idle_token` is expired while `active_token` remains live.
+        assert!(matches!(
+            registry.lookup_at(&idle_token, start + Duration::from_mins(31)),
+            Err(IpcError::SystemFsNotFound)
+        ));
+        assert!(registry
+            .lookup_at(&active_token, start + Duration::from_mins(31))
+            .is_ok());
+
+        // Opportunistic purge on mint removes expired entries before evicting fresh ones.
+        let expired_on_mint = registry
+            .mint_at(
+                sample_grant("ext-files", "app-media", Path::new("/tmp/stale.webp")),
+                start + Duration::from_mins(31),
+            )
+            .expect("mint stale");
+        assert_eq!(registry.len(), 2);
+        let fresh_after_purge = registry
+            .mint_at(
+                sample_grant("ext-files", "app-media", Path::new("/tmp/fresh.webp")),
+                start + Duration::from_mins(65),
+            )
+            .expect("mint after purge");
+        assert_eq!(
+            registry.len(),
+            1,
+            "expired entries must be purged opportunistically during mint"
+        );
+        assert!(matches!(
+            registry.lookup_at(&expired_on_mint, start + Duration::from_mins(65)),
+            Err(IpcError::SystemFsNotFound)
+        ));
+        assert!(registry
+            .lookup_at(&fresh_after_purge, start + Duration::from_mins(65))
+            .is_ok());
+
+        // Hard 6-hour max TTL expires grants even when kept continuously warm.
+        let mut cursor = start + Duration::from_mins(65);
+        for _ in 0..16 {
+            cursor += Duration::from_mins(20);
+            assert!(registry.lookup_at(&fresh_after_purge, cursor).is_ok());
+        }
+        assert!(
+            matches!(
+                registry.lookup_at(
+                    &fresh_after_purge,
+                    start + Duration::from_mins(65) + SYSTEM_FILE_GRANT_MAX_TTL,
+                ),
+                Err(IpcError::SystemFsNotFound)
+            ),
+            "grant must expire at hard max TTL regardless of recent accesses"
+        );
     }
 
     #[test]

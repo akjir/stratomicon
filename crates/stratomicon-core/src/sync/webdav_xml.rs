@@ -49,14 +49,37 @@ pub struct DavPropfindEntry {
     pub last_modified: Option<NomUtcTimestamp>,
 }
 
+/// Leaf `DAV:` element text capture target maintained in `O(1)` on element open/close.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CaptureTarget {
+    GetContentLength,
+    GetEtag,
+    GetLastModified,
+    Href,
+    None,
+    PropstatStatus,
+    ResponseStatus,
+}
+
+/// Canonical `DAV:` container path state tracked per element frame for `O(1)` transition checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DavPathState {
+    Multistatus,
+    Other,
+    Prop,
+    Propstat,
+    Resourcetype,
+    Response,
+}
+
 /// Active XML element frame borrowing slices directly from the XML input with an index into the
 /// parser-owned flat namespace undo stack.
 #[derive(Clone, Copy)]
 struct ElementFrame<'a> {
-    is_dav: bool,
-    local_name: &'a str,
+    capture_target: CaptureTarget,
     /// Starting index in [`MultistatusParser::namespace_undo`] for bindings introduced by this tag.
     namespace_undo_start: usize,
+    path_state: DavPathState,
     /// Exact opening tag qualified name (`prefix:local` or `local`) enforced on closing tag match.
     raw_qname: &'a str,
 }
@@ -91,8 +114,10 @@ struct ResponseBuilder {
 /// Stateful streaming parser converting a `207 Multi-Status` XML document into [`DavPropfindEntry`] records.
 struct MultistatusParser<'a> {
     bytes: &'a [u8],
+    capture_target: CaptureTarget,
     cursor: usize,
     entries: Vec<DavPropfindEntry>,
+    input: &'a str,
     /// Flat parser-owned undo stack restoring shadowed or added namespace prefixes on element close.
     namespace_undo: Vec<(&'a str, Option<bool>)>,
     /// Active namespace prefix bindings (`""` key represents default `xmlns="..."`; `true` iff `"DAV:"`).
@@ -110,8 +135,10 @@ impl<'a> MultistatusParser<'a> {
         let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         Self {
             bytes: stripped.as_bytes(),
+            capture_target: CaptureTarget::None,
             cursor: 0,
             entries: Vec::new(),
+            input: stripped,
             namespace_undo: Vec::with_capacity(8),
             namespaces: BTreeMap::new(),
             propstat: None,
@@ -162,10 +189,16 @@ impl<'a> MultistatusParser<'a> {
                     "unterminated CDATA section in PROPFIND response",
                 ));
             };
-            let cdata = std::str::from_utf8(&rest[9..9 + end_rel])
-                .map_err(|_| xml_corrupt("invalid UTF-8 inside CDATA section"))?;
+            let cdata_start = self.cursor + 9;
+            let cdata_end = cdata_start + end_rel;
+            let cdata = slice_input_str(
+                self.input,
+                cdata_start,
+                cdata_end,
+                "invalid UTF-8 inside CDATA section",
+            )?;
             self.append_text_if_capturing(cdata)?;
-            self.cursor += 9 + end_rel + 3;
+            self.cursor = cdata_end + 3;
             return Ok(());
         }
         if rest.starts_with(b"<?") {
@@ -194,8 +227,12 @@ impl<'a> MultistatusParser<'a> {
         let Some(gt_rel) = find_byte(&self.bytes[start..], b'>') else {
             return Err(xml_corrupt("unterminated closing XML tag"));
         };
-        let raw_content = std::str::from_utf8(&self.bytes[start..start + gt_rel])
-            .map_err(|_| xml_corrupt("invalid UTF-8 in closing XML tag"))?;
+        let raw_content = slice_input_str(
+            self.input,
+            start,
+            start + gt_rel,
+            "invalid UTF-8 in closing XML tag",
+        )?;
         let raw_name = raw_content.trim_end_matches([' ', '\t', '\r', '\n']);
         if raw_name.is_empty() || raw_name.chars().any(char::is_whitespace) {
             return Err(xml_corrupt(
@@ -229,8 +266,12 @@ impl<'a> MultistatusParser<'a> {
         if index == name_start {
             return Err(xml_corrupt("empty XML tag name in PROPFIND response"));
         }
-        let raw_qname = std::str::from_utf8(&bytes[name_start..index])
-            .map_err(|_| xml_corrupt("invalid UTF-8 in XML tag name"))?;
+        let raw_qname = slice_input_str(
+            self.input,
+            name_start,
+            index,
+            "invalid UTF-8 in XML tag name",
+        )?;
 
         if self.stack.len() >= MAX_XML_DEPTH {
             return Err(RemoteError::LimitExceeded {
@@ -240,8 +281,13 @@ impl<'a> MultistatusParser<'a> {
         }
 
         let namespace_undo_start = self.namespace_undo.len();
-        let parsed_end =
-            parse_tag_attributes(bytes, index, &mut self.namespaces, &mut self.namespace_undo)?;
+        let parsed_end = parse_tag_attributes(
+            self.input,
+            bytes,
+            index,
+            &mut self.namespaces,
+            &mut self.namespace_undo,
+        )?;
         self.cursor = parsed_end.next_cursor;
 
         let (prefix, local_name) = split_qname(raw_qname);
@@ -251,13 +297,14 @@ impl<'a> MultistatusParser<'a> {
             .copied()
             .unwrap_or(false);
 
+        let (path_state, capture_target) = self.classify_child_element(is_dav, local_name);
         let frame = ElementFrame {
-            is_dav,
-            local_name,
+            capture_target,
             namespace_undo_start,
+            path_state,
             raw_qname,
         };
-        self.on_element_start(&frame);
+        self.on_element_start(&frame, is_dav, local_name);
         if parsed_end.self_closing {
             self.finish_element(frame)?;
         } else {
@@ -269,6 +316,10 @@ impl<'a> MultistatusParser<'a> {
     /// Reconciles element close transitions and restores namespace bindings shadowed by `frame`.
     fn finish_element(&mut self, frame: ElementFrame<'a>) -> Result<(), RemoteError> {
         let end_result = self.on_element_end(&frame);
+        self.capture_target = self
+            .stack
+            .last()
+            .map_or(CaptureTarget::None, |parent| parent.capture_target);
         while self.namespace_undo.len() > frame.namespace_undo_start {
             if let Some((prefix_key, previous)) = self.namespace_undo.pop() {
                 match previous {
@@ -290,18 +341,22 @@ impl<'a> MultistatusParser<'a> {
         while self.cursor < self.bytes.len() && self.bytes[self.cursor] != b'<' {
             self.cursor += 1;
         }
-        if !self.is_capturing_text() {
+        if self.capture_target == CaptureTarget::None {
             return Ok(());
         }
-        let raw_text = std::str::from_utf8(&self.bytes[start..self.cursor])
-            .map_err(|_| xml_corrupt("invalid UTF-8 in XML text node"))?;
+        let raw_text = slice_input_str(
+            self.input,
+            start,
+            self.cursor,
+            "invalid UTF-8 in XML text node",
+        )?;
         let decoded = decode_xml_entities(raw_text)?;
         self.append_text_if_capturing(&decoded)
     }
 
     /// Appends decoded text into `text_buffer` under [`MAX_XML_TEXT_BYTES`] when capturing a leaf tag.
     fn append_text_if_capturing(&mut self, slice: &str) -> Result<(), RemoteError> {
-        if !self.is_capturing_text() {
+        if self.capture_target == CaptureTarget::None {
             return Ok(());
         }
         if self.text_buffer.len().saturating_add(slice.len()) > MAX_XML_TEXT_BYTES {
@@ -314,79 +369,83 @@ impl<'a> MultistatusParser<'a> {
         Ok(())
     }
 
-    /// Returns `true` when the active element stack matches one of the exact RFC 4918 `DAV:` text
-    /// leaf paths extracted by this parser.
-    fn is_capturing_text(&self) -> bool {
-        self.stack_matches_dav(&["multistatus", "response", "href"])
-            || self.stack_matches_dav(&["multistatus", "response", "status"])
-            || self.stack_matches_dav(&["multistatus", "response", "propstat", "status"])
-            || self.stack_matches_dav(&["multistatus", "response", "propstat", "prop", "getetag"])
-            || self.stack_matches_dav(&[
-                "multistatus",
-                "response",
-                "propstat",
-                "prop",
-                "getcontentlength",
-            ])
-            || self.stack_matches_dav(&[
-                "multistatus",
-                "response",
-                "propstat",
-                "prop",
-                "getlastmodified",
-            ])
+    /// Computes the `O(1)` `(DavPathState, CaptureTarget)` transition for an opening child element.
+    fn classify_child_element(
+        &self,
+        is_dav: bool,
+        local_name: &str,
+    ) -> (DavPathState, CaptureTarget) {
+        if !is_dav {
+            return (DavPathState::Other, CaptureTarget::None);
+        }
+        let parent_state = self.stack.last().map(|frame| frame.path_state);
+        match (parent_state, local_name) {
+            (None, "multistatus") => (DavPathState::Multistatus, CaptureTarget::None),
+            (Some(DavPathState::Multistatus), "response") => {
+                (DavPathState::Response, CaptureTarget::None)
+            }
+            (Some(DavPathState::Response), "href") => (DavPathState::Other, CaptureTarget::Href),
+            (Some(DavPathState::Response), "status") => {
+                (DavPathState::Other, CaptureTarget::ResponseStatus)
+            }
+            (Some(DavPathState::Response), "propstat") => {
+                (DavPathState::Propstat, CaptureTarget::None)
+            }
+            (Some(DavPathState::Propstat), "status") => {
+                (DavPathState::Other, CaptureTarget::PropstatStatus)
+            }
+            (Some(DavPathState::Propstat), "prop") => (DavPathState::Prop, CaptureTarget::None),
+            (Some(DavPathState::Prop), "resourcetype") => {
+                (DavPathState::Resourcetype, CaptureTarget::None)
+            }
+            (Some(DavPathState::Prop), "getetag") => (DavPathState::Other, CaptureTarget::GetEtag),
+            (Some(DavPathState::Prop), "getcontentlength") => {
+                (DavPathState::Other, CaptureTarget::GetContentLength)
+            }
+            (Some(DavPathState::Prop), "getlastmodified") => {
+                (DavPathState::Other, CaptureTarget::GetLastModified)
+            }
+            _ => (DavPathState::Other, CaptureTarget::None),
+        }
     }
 
-    /// Handles state transitions upon entering an XML element.
-    fn on_element_start(&mut self, frame: &ElementFrame<'a>) {
-        if !frame.is_dav {
+    /// Handles state transitions upon entering an XML element in `O(1)` time.
+    fn on_element_start(&mut self, frame: &ElementFrame<'a>, is_dav: bool, local_name: &str) {
+        self.capture_target = frame.capture_target;
+        if frame.capture_target != CaptureTarget::None {
+            self.text_buffer.clear();
             return;
         }
-        match frame.local_name {
-            "multistatus" if self.stack.is_empty() => {
+        match frame.path_state {
+            DavPathState::Multistatus => {
                 self.saw_multistatus = true;
             }
-            "response" if self.stack_matches_dav(&["multistatus"]) => {
+            DavPathState::Response => {
                 self.response = Some(ResponseBuilder::default());
             }
-            "propstat" if self.stack_matches_dav(&["multistatus", "response"]) => {
+            DavPathState::Propstat => {
                 self.propstat = Some(PropstatBuilder::default());
             }
-            "collection"
-                if self.stack_matches_dav(&[
-                    "multistatus",
-                    "response",
-                    "propstat",
-                    "prop",
-                    "resourcetype",
-                ]) =>
+            DavPathState::Other
+                if is_dav
+                    && local_name == "collection"
+                    && self
+                        .stack
+                        .last()
+                        .is_some_and(|parent| parent.path_state == DavPathState::Resourcetype) =>
             {
                 if let Some(propstat) = self.propstat.as_mut() {
                     propstat.is_collection = true;
                 }
             }
-            "href" | "status" if self.stack_matches_dav(&["multistatus", "response"]) => {
-                self.text_buffer.clear();
-            }
-            "status" if self.stack_matches_dav(&["multistatus", "response", "propstat"]) => {
-                self.text_buffer.clear();
-            }
-            "getetag" | "getcontentlength" | "getlastmodified"
-                if self.stack_matches_dav(&["multistatus", "response", "propstat", "prop"]) =>
-            {
-                self.text_buffer.clear();
-            }
-            _ => {}
+            DavPathState::Other | DavPathState::Prop | DavPathState::Resourcetype => {}
         }
     }
 
-    /// Handles state transitions upon leaving an XML element.
+    /// Handles state transitions upon leaving an XML element in `O(1)` time.
     fn on_element_end(&mut self, frame: &ElementFrame<'a>) -> Result<(), RemoteError> {
-        if !frame.is_dav {
-            return Ok(());
-        }
-        match frame.local_name {
-            "href" if self.stack_matches_dav(&["multistatus", "response"]) => {
+        match frame.capture_target {
+            CaptureTarget::Href => {
                 if let Some(response) = self.response.as_mut() {
                     let href = self.text_buffer.trim().to_owned();
                     if !href.is_empty() && response.href.is_none() {
@@ -394,22 +453,23 @@ impl<'a> MultistatusParser<'a> {
                     }
                 }
                 self.text_buffer.clear();
+                return Ok(());
             }
-            "status" if self.stack_matches_dav(&["multistatus", "response", "propstat"]) => {
+            CaptureTarget::PropstatStatus => {
                 if let Some(propstat) = self.propstat.as_mut() {
                     propstat.status_ok = Some(is_http_200_status_line(&self.text_buffer));
                 }
                 self.text_buffer.clear();
+                return Ok(());
             }
-            "status" if self.stack_matches_dav(&["multistatus", "response"]) => {
+            CaptureTarget::ResponseStatus => {
                 if let Some(response) = self.response.as_mut() {
                     response.status_ok = Some(is_http_200_status_line(&self.text_buffer));
                 }
                 self.text_buffer.clear();
+                return Ok(());
             }
-            "getetag"
-                if self.stack_matches_dav(&["multistatus", "response", "propstat", "prop"]) =>
-            {
+            CaptureTarget::GetEtag => {
                 if let Some(propstat) = self.propstat.as_mut() {
                     let trimmed = self.text_buffer.trim();
                     if !trimmed.is_empty() {
@@ -417,26 +477,29 @@ impl<'a> MultistatusParser<'a> {
                     }
                 }
                 self.text_buffer.clear();
+                return Ok(());
             }
-            "getcontentlength"
-                if self.stack_matches_dav(&["multistatus", "response", "propstat", "prop"]) =>
-            {
+            CaptureTarget::GetContentLength => {
                 if let Some(propstat) = self.propstat.as_mut() {
                     if let Ok(length) = self.text_buffer.trim().parse::<u64>() {
                         propstat.content_length = Some(length);
                     }
                 }
                 self.text_buffer.clear();
+                return Ok(());
             }
-            "getlastmodified"
-                if self.stack_matches_dav(&["multistatus", "response", "propstat", "prop"]) =>
-            {
+            CaptureTarget::GetLastModified => {
                 if let Some(propstat) = self.propstat.as_mut() {
                     propstat.last_modified = parse_http_or_iso_timestamp(self.text_buffer.trim());
                 }
                 self.text_buffer.clear();
+                return Ok(());
             }
-            "propstat" if self.stack_matches_dav(&["multistatus", "response"]) => {
+            CaptureTarget::None => {}
+        }
+
+        match frame.path_state {
+            DavPathState::Propstat => {
                 if let (Some(propstat), Some(response)) =
                     (self.propstat.take(), self.response.as_mut())
                 {
@@ -456,7 +519,7 @@ impl<'a> MultistatusParser<'a> {
                     }
                 }
             }
-            "response" if self.stack_matches_dav(&["multistatus"]) => {
+            DavPathState::Response => {
                 if let Some(response) = self.response.take() {
                     if response.status_ok == Some(false) {
                         return Ok(());
@@ -478,19 +541,12 @@ impl<'a> MultistatusParser<'a> {
                     }
                 }
             }
-            _ => {}
+            DavPathState::Multistatus
+            | DavPathState::Other
+            | DavPathState::Prop
+            | DavPathState::Resourcetype => {}
         }
         Ok(())
-    }
-
-    /// Returns `true` when `self.stack` matches the exact sequence of `DAV:` element local names.
-    fn stack_matches_dav(&self, expected_path: &[&str]) -> bool {
-        self.stack.len() == expected_path.len()
-            && self
-                .stack
-                .iter()
-                .zip(expected_path.iter())
-                .all(|(frame, &expected_local)| frame.is_dav && frame.local_name == expected_local)
     }
 }
 
@@ -586,21 +642,27 @@ fn is_http_200_status_line(raw: &str) -> bool {
     protocol.starts_with("HTTP/") && code == "200"
 }
 
-/// Parses an RFC 9110 `IMF-fixdate` (`Day, DD Mon YYYY HH:MM:SS GMT`) into [`NomUtcTimestamp`].
+/// Parses an RFC 9110 `IMF-fixdate` (`Day, DD Mon YYYY HH:MM:SS GMT`) into [`NomUtcTimestamp`]
+/// without heap allocation.
 fn parse_imf_fixdate(raw: &str) -> Option<NomUtcTimestamp> {
     let after_comma = match raw.split_once(',') {
         Some((_, rest)) => rest.trim(),
         None => raw,
     };
-    let parts: Vec<&str> = after_comma.split_ascii_whitespace().collect();
-    if parts.len() != 5 {
+    let mut parts = after_comma.split_ascii_whitespace();
+    let day_token = parts.next()?;
+    let month_token = parts.next()?;
+    let year_token = parts.next()?;
+    let time_token = parts.next()?;
+    let zone_token = parts.next()?;
+    if parts.next().is_some() {
         return None;
     }
-    if !parts[4].eq_ignore_ascii_case("GMT") && !parts[4].eq_ignore_ascii_case("UTC") {
+    if !zone_token.eq_ignore_ascii_case("GMT") && !zone_token.eq_ignore_ascii_case("UTC") {
         return None;
     }
-    let day = parts[0].parse::<u8>().ok()?;
-    let month = match parts[1] {
+    let day = day_token.parse::<u8>().ok()?;
+    let month = match month_token {
         "Jan" => 1_u8,
         "Feb" => 2,
         "Mar" => 3,
@@ -615,8 +677,8 @@ fn parse_imf_fixdate(raw: &str) -> Option<NomUtcTimestamp> {
         "Dec" => 12,
         _ => return None,
     };
-    let year = parts[2].parse::<u16>().ok()?;
-    let mut time_parts = parts[3].split(':');
+    let year = year_token.parse::<u16>().ok()?;
+    let mut time_parts = time_token.split(':');
     let hour = time_parts.next()?.parse::<u8>().ok()?;
     let minute = time_parts.next()?.parse::<u8>().ok()?;
     let second = time_parts.next()?.parse::<u8>().ok()?;
@@ -666,6 +728,7 @@ fn parse_numeric_char_ref(entity: &str) -> Result<char, RemoteError> {
 /// Parses XML tag attributes starting at `start_index`, decoding and recording only bounded
 /// `xmlns` / `xmlns:*` bindings directly into `namespaces` and the flat `namespace_undo` log.
 fn parse_tag_attributes<'a>(
+    input: &'a str,
     bytes: &'a [u8],
     start_index: usize,
     namespaces: &mut BTreeMap<&'a str, bool>,
@@ -711,8 +774,12 @@ fn parse_tag_attributes<'a>(
         {
             index += 1;
         }
-        let key = std::str::from_utf8(&bytes[key_start..index])
-            .map_err(|_| xml_corrupt("invalid UTF-8 in XML attribute name"))?;
+        let key = slice_input_str(
+            input,
+            key_start,
+            index,
+            "invalid UTF-8 in XML attribute name",
+        )?;
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
@@ -734,8 +801,12 @@ fn parse_tag_attributes<'a>(
         if index >= bytes.len() {
             return Err(xml_corrupt("unterminated XML attribute value"));
         }
-        let raw_value = std::str::from_utf8(&bytes[value_start..index])
-            .map_err(|_| xml_corrupt("invalid UTF-8 in XML attribute value"))?;
+        let raw_value = slice_input_str(
+            input,
+            value_start,
+            index,
+            "invalid UTF-8 in XML attribute value",
+        )?;
         if raw_value.len() > MAX_XML_TEXT_BYTES {
             return Err(RemoteError::LimitExceeded {
                 limit: MAX_XML_TEXT_BYTES,
@@ -762,6 +833,18 @@ fn parse_tag_attributes<'a>(
         index += 1;
     }
     Err(xml_corrupt("unterminated opening XML tag"))
+}
+
+/// Slices a validated UTF-8 `&str` range in `O(1)` without re-scanning interior bytes.
+fn slice_input_str<'a>(
+    input: &'a str,
+    start: usize,
+    end: usize,
+    error_reason: &str,
+) -> Result<&'a str, RemoteError> {
+    input
+        .get(start..end)
+        .ok_or_else(|| xml_corrupt(error_reason))
 }
 
 /// Splits an XML `QName` into `(optional_prefix, local_name)`.
@@ -1137,5 +1220,38 @@ mod tests {
         let parsed = parse_propfind_multistatus(&xml).expect("parse large multistatus XML");
         assert_eq!(parsed.len(), expected.len());
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn capture_target_state_machine_handles_nested_child_tags_and_imf_fixdate_edge_cases() {
+        let xml = concat!(
+            "<d:multistatus xmlns:d=\"DAV:\">",
+            "<d:response>",
+            "<d:href>/dav/<ignored>secret</ignored>nested.nom</d:href>",
+            "<d:propstat>",
+            "<d:prop>",
+            "<d:getetag>\"e<noise>x</noise>1\"</d:getetag>",
+            "<d:getcontentlength>4<noise>9</noise>2</d:getcontentlength>",
+            "<d:getlastmodified>Sun, 06 Nov 2026 08:49:37 UTC</d:getlastmodified>",
+            "</d:prop>",
+            "<d:status>HTTP/1.1 200 OK</d:status>",
+            "</d:propstat>",
+            "</d:response>",
+            "</d:multistatus>"
+        );
+        let parsed = parse_propfind_multistatus(xml).expect("parse nested leaf tags");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].href, "/dav/nested.nom");
+        assert_eq!(parsed[0].etag.as_deref(), Some("\"e1\""));
+        assert_eq!(parsed[0].content_length, Some(42));
+        assert_eq!(
+            parsed[0].last_modified.map(|ts| ts.to_string()).as_deref(),
+            Some("2026-11-06T08:49:37Z")
+        );
+
+        assert!(parse_http_or_iso_timestamp("Tue, 15 Dec 2026 08:12:31 GMT").is_some());
+        assert!(parse_http_or_iso_timestamp("Tue, 15 Dec 2026 08:12:31 EST").is_none());
+        assert!(parse_http_or_iso_timestamp("Tue, 15 Dec 2026 08:12:31 GMT extra").is_none());
+        assert!(parse_http_or_iso_timestamp("Tue, 31 Feb 2026 08:12:31 GMT").is_none());
     }
 }

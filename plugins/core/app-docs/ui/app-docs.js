@@ -126,7 +126,17 @@ export function activate(context) {
         }
         clearRemoteEntityBlocksCache(runtime);
         runtime.thumbnails?.trimMemory?.();
-        for (const pane of runtime.getVisiblePanes()) {
+        const visiblePanes = runtime.getVisiblePanes();
+        /** @type {Set<string>} */
+        const visibleEntityIds = new Set();
+        for (const pane of visiblePanes) {
+            const activeEntityId = pane.activeDetail?.file?.entity?.id ?? null;
+            if (typeof activeEntityId === "string" && activeEntityId.length > 0) {
+                visibleEntityIds.add(activeEntityId);
+            }
+        }
+        controllers.undo?.trimMemory?.(visibleEntityIds);
+        for (const pane of visiblePanes) {
             pane.activeDisplayView?.trimMemory?.();
             if (typeof pane.activePluginHost?.trimMemory === "function") {
                 try {

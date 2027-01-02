@@ -11,6 +11,16 @@
  */
 
 import { MAX_MEDIA_BLOB_FALLBACK_BYTES, decodeBase64ToBytes } from "./media_model.js";
+import {
+    emitMediaLog,
+    measureMediaDurationMs,
+    readMediaPerfNow,
+} from "./media_playback_diagnostics.js";
+import {
+    MAX_MEDIA_BASE64_BYTES,
+    isSafeRasterArtworkMime,
+    isWithinBase64ByteCap,
+} from "./media_security.js";
 
 export const MAX_AUDIO_ARTWORK_BYTES = 4 * 1024 * 1024;
 export const MAX_AUDIO_ARTWORK_RANGE_READS = 6;
@@ -42,16 +52,30 @@ const PICTURE_TYPE_FRONT_COVER = 3;
  *     sourceKind: "vault" | "system",
  *   },
  *   globalObject?: StratomiconGlobalObject,
+ *   log?: Readonly<PluginLogApi> | null,
  *   signal?: AbortSignal | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  * }} options Extraction dependencies.
  * @returns {Promise<ExtractedAudioArtwork | null>}
  */
 export async function extractAudioArtworkForFile(options) {
-    const { file, globalObject = globalThis, signal = null, transport = null } = options;
+    const { file, globalObject = globalThis, log = null, signal = null, transport = null } = options;
     if (signal?.aborted) {
         return null;
     }
+
+    const startedAtMs = readMediaPerfNow(globalObject);
+    const emitArtworkProbeTrace = (artwork, viaRange) => {
+        if (signal?.aborted) {
+            return;
+        }
+        emitMediaLog(log, "trace", "media.audio.artwork_probe", {
+            duration_ms: measureMediaDurationMs(startedAtMs, globalObject),
+            found: artwork !== null,
+            sourceKind: file.sourceKind,
+            viaRange,
+        });
+    };
 
     const rangeReader = resolveFileRangeReader(file, transport, signal);
     if (rangeReader !== null) {
@@ -64,7 +88,12 @@ export async function extractAudioArtworkForFile(options) {
             return null;
         }
         if (!rangeOutcome.probeFailed) {
-            return rangeOutcome.artwork;
+            const safeArtwork =
+                rangeOutcome.artwork !== null && isSafeRasterArtworkMime(rangeOutcome.artwork.mimeType)
+                    ? rangeOutcome.artwork
+                    : null;
+            emitArtworkProbeTrace(safeArtwork, true);
+            return safeArtwork;
         }
     }
 
@@ -73,18 +102,31 @@ export async function extractAudioArtworkForFile(options) {
         Number.isFinite(file.sizeBytes) &&
         file.sizeBytes > MAX_MEDIA_BLOB_FALLBACK_BYTES
     ) {
+        emitArtworkProbeTrace(null, false);
         return null;
     }
 
     const binaryPayload = await readAudioFallbackBase64(file, transport);
     if (signal?.aborted || typeof binaryPayload?.bytesBase64 !== "string") {
+        emitArtworkProbeTrace(null, false);
+        return null;
+    }
+    if (!isWithinBase64ByteCap(binaryPayload.bytesBase64, MAX_MEDIA_BASE64_BYTES)) {
+        emitArtworkProbeTrace(null, false);
         return null;
     }
     const rawBytes = decodeBase64ToBytes(binaryPayload.bytesBase64, globalObject);
     if (rawBytes === null || rawBytes.length < MIN_RASTER_IMAGE_BYTES) {
+        emitArtworkProbeTrace(null, false);
         return null;
     }
-    return parseEmbeddedAudioArtworkBytes(rawBytes, globalObject);
+    const parsedArtwork = parseEmbeddedAudioArtworkBytes(rawBytes, globalObject);
+    const safeArtwork =
+        parsedArtwork !== null && isSafeRasterArtworkMime(parsedArtwork.mimeType)
+            ? parsedArtwork
+            : null;
+    emitArtworkProbeTrace(safeArtwork, false);
+    return safeArtwork;
 }
 
 /**

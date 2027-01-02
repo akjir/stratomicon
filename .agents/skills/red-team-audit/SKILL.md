@@ -8,11 +8,11 @@ description: Adversarial 5-pillar audit (security, stability, speed, readability
 Trigger: `/red`, `/red all`, `/red changed`, or `/red <path...>`. Enforce `AGENTS.md`, [rust-standards](../rust-standards/SKILL.md), [javascript-standards](../javascript-standards/SKILL.md), [UI & logging](../stratomicon-dev-workflow/references/core-plugin-ui-and-logging.md), and `docs/specs/*.md`.
 
 ## 1. Scope & Domain-Sliced Dispatch
-Run `python3 -B scripts/agent-orient.py` on target paths first (plus `python3 -B scripts/check-rules.py --audit-diff HEAD` on `/red changed`).
-- **Small scope (`1..=3` files):** Audit directly (or `1` `research` subagent) focused strictly on those files.
+Run `python3 -B scripts/agent-orient.py --brief` (`--symbols` for large files) on target paths first (plus `python3 -B scripts/check-rules.py --audit-diff HEAD` on `/red changed`).
+- **Small scope (`1..=3` files):** Audit directly (or `1` `research` subagent) strictly on those files.
 - **Multi-file / dir / `changed`:** Expand to `.rs`, `.js`, `.css`, `.html`, `plugin.nom` (skip `target/`, `build/`, `gen/`, `.wasm`). For `changed`, collect non-deleted tracked (`git diff --name-only --diff-filter=d HEAD`) + untracked (`git ls-files --others --exclude-standard`); stop if empty.
-- **Domain slices:** Partition into cohesive domain slices (`<= 6` concurrent `research` subagents, `Model: "inherit"`, `8 min` watchdog -> `60s` wrap-up `send_message` before kill). Read external files only to verify contracts.
-- **Full workspace (`/red`, `/red all`):** Use bounded bottom-up domain waves (never 1 subagent per file; wait and clean up per wave):
+- **Domain slices:** Partition into cohesive slices (`<= 6` concurrent `research` subagents, `Model: "inherit"`, `8m` watchdog -> `60s` wrap-up before kill). Read external files only to verify contracts.
+- **Full workspace (`/red`, `/red all`):** Run 3 bottom-up domain waves (wait and clean up per wave):
   - **Wave 1:** `library`/`ruleset`/`plugin`/`app-pdf/wasm`; `core` (storage/mutation/config/logging); `core` (`sync/` + `api/sync*`) + `protocol`.
   - **Wave 2:** `server` + `app` (`src/`, `build.rs`, `tauri.conf.json`); `frontend/{transport,shared,tiling,shell,declarative,app.js}`; `frontend/{plugin-host,views,stratomicon-ui,styles,index.html}`.
   - **Wave 3:** `plugins/core/{app-docs,app-table}/`; `plugins/core/{app-graph,app-gallery,app-media,app-pdf/ui,app-log,app-sync}/`.

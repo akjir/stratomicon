@@ -85,12 +85,20 @@ interface UiDisposableScope {
 /** Declarative `.nom` / file-handler Web Component definition accepted by `context.ui.dom.defineNomElement`. */
 interface UiNomElementSpec {
     chrome?: "default" | "framed" | "inline";
-    commitMode?: "explicit" | "live";
+    commitMode?: "ctrl-enter" | "enter" | "explicit" | "live";
     mount: (
         host: HTMLElement,
         context: any,
         scope: UiDisposableScope
-    ) => void | (() => void) | { dispose?: () => void; update?: (nextContext: any) => boolean | void };
+    ) =>
+        | void
+        | (() => void)
+        | {
+              dispose?: () => void;
+              trimMemory?: () => void;
+              update?: (nextContext: any) => boolean | void;
+          };
+    trimMemory?: (host: HTMLElement, context: any) => void;
 }
 
 /** Options accepted by `context.ui.dom.observeTileVisibility`. */
@@ -833,7 +841,7 @@ interface UiOverlayChoiceOption {
     variant?: "danger" | "default" | "primary";
 }
 
-/** Specification for a multi-action choice modal with optional batch apply-to-all checkbox. */
+/** Specification for a multi-action choice modal with optional batch apply-to-all toggle. */
 interface UiOverlayChoiceSpec {
     applyToAllLabel?: string;
     choices: ReadonlyArray<UiOverlayChoiceOption>;

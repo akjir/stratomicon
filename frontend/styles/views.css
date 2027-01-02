@@ -539,13 +539,20 @@
     gap: 6px;
 }
 
+.skit-toggle-row.plugin-host-permission-toggle,
 .plugin-host-permission-toggle {
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: 8px;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
     font-size: 12px;
     color: var(--text);
-    cursor: pointer;
+}
+
+.plugin-host-permission-toggle .skit-toggle-label {
+    font-size: 12px;
+    font-weight: 500;
 }
 
 .plugin-host-permission-readonly-item {
@@ -686,11 +693,27 @@
     user-select: none;
 }
 
-/* File handling settings rows */
-.file-handling-list-scroll {
+/* File handling & Vault storage settings rows */
+.file-handling-list-scroll,
+.vault-storage-settings-scroll {
     display: flex;
     flex-direction: column;
     gap: 16px;
+}
+
+.vault-storage-group-block {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.vault-storage-group-heading {
+    margin: 0;
+    padding-top: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    border-top: 1px solid var(--border-subtle);
 }
 
 .file-handling-section {
@@ -1526,13 +1549,188 @@
     }
 }
 
+/* Central Actions Overview (Settings -> Actions) */
+.actions-overview-root {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.actions-overview-intro {
+    margin: 0;
+}
+
+.skit-toolbar.actions-overview-toolbar {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 0;
+    border: none;
+    background: transparent;
+}
+
+.actions-overview-toolbar .skit-toolbar-left {
+    flex: 1 1 200px;
+    min-width: 0;
+}
+
+.actions-overview-toolbar .skit-toolbar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.actions-overview-search {
+    width: 100%;
+    min-width: 160px;
+}
+
+.skit-select.actions-overview-filter-select {
+    width: auto;
+    min-width: 132px;
+    max-width: 196px;
+}
+
+.actions-overview-count {
+    white-space: nowrap;
+}
+
+.skit-card.actions-overview-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-alt);
+    overflow: hidden;
+}
+
+.actions-overview-list {
+    display: flex;
+    flex-direction: column;
+    contain: layout paint;
+}
+
+.actions-overview-row {
+    display: flex;
+    flex-direction: column;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    transition: background-color 110ms ease;
+}
+
+.actions-overview-row:last-child {
+    border-bottom: none;
+}
+
+.actions-overview-row:hover {
+    background: var(--surface-hover);
+}
+
+.actions-overview-row-expanded {
+    background: var(--surface);
+}
+
+.actions-overview-row-expanded:hover {
+    background: var(--surface);
+}
+
+.actions-overview-row-main {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    min-width: 0;
+}
+
+.actions-overview-row-leading {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.actions-overview-row-icon {
+    color: var(--text-muted);
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+
+.actions-overview-row-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.actions-overview-title-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.actions-overview-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.actions-overview-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.actions-overview-context-chips {
+    margin-top: 2px;
+}
+
+.actions-overview-row-controls {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.actions-overview-shortcut-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 4px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+}
+
+.actions-overview-shortcut-group.is-collision {
+    border-color: var(--warn);
+    background: var(--warn-soft);
+}
+
+.actions-overview-shortcut-sep {
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.actions-overview-details {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+}
+
 @media (max-width: 639px) {
     .settings-panel-row,
     .file-handling-row,
     .link-handling-row,
     .thumbnail-settings-row,
     .image-tag-storage-settings-row,
-    .vault-watcher-settings-row {
+    .vault-watcher-settings-row,
+    .actions-overview-row-main {
         flex-direction: column;
         align-items: stretch;
         gap: 8px;
@@ -1540,10 +1738,15 @@
 
     .skit-select.file-handling-select,
     .skit-select.image-tag-storage-select,
+    .skit-select.actions-overview-filter-select,
     .file-handling-select,
     .image-tag-storage-select {
         min-width: 0;
         max-width: 100%;
         width: 100%;
+    }
+
+    .actions-overview-row-controls {
+        justify-content: flex-start;
     }
 }

@@ -6,6 +6,7 @@
  * popover geometry helpers backing `overlay_service.js`.
  */
 
+import { createToggle } from "./components_controls.js";
 import { clampNumber, createElement, createKbdBadge, readBoundingRect } from "./dom_helpers.js";
 
 const POPOVER_ESTIMATED_HEIGHT_PX = 210;
@@ -14,7 +15,7 @@ const POPOVER_GAP_PX = 6;
 const POPOVER_MARGIN_PX = 8;
 
 /**
- * Builds the safe-DOM multi-action choice content with optional batch apply-to-all checkbox
+ * Builds the safe-DOM multi-action choice content with optional batch apply-to-all toggle switch
  * and left/right keyboard focus cycling.
  * @param {Document} documentObject DOM document factory.
  * @param {UiOverlayChoiceSpec} spec Choice dialog specification.
@@ -41,23 +42,28 @@ export function buildChoiceContent(documentObject, spec, onSelect) {
         );
     }
 
-    /** @type {HTMLInputElement | null} */
-    let applyCheckbox = null;
+    /** @type {UiToggleHandle | null} */
+    let applyToggle = null;
     if (typeof spec?.applyToAllLabel === "string" && spec.applyToAllLabel.length > 0) {
-        const label = createElement(documentObject, "label", {
+        applyToggle = createToggle(documentObject, {
+            ariaLabel: spec.applyToAllLabel,
+            checked: false,
             className: "skit-choice-apply-all",
+            label: spec.applyToAllLabel,
+            signal: contentAbort.signal,
         });
-        applyCheckbox = /** @type {HTMLInputElement} */ (
-            createElement(documentObject, "input", {
-                attrs: { "data-skit-choice-apply-all": "true" },
-                type: "checkbox",
-            })
-        );
-        label.append(
-            applyCheckbox,
-            createElement(documentObject, "span", { textContent: spec.applyToAllLabel })
-        );
-        root.appendChild(label);
+        applyToggle.button.setAttribute("data-skit-choice-apply-all", "true");
+        const labelInfo = applyToggle.root.querySelector?.(".skit-toggle-info") ?? null;
+        if (labelInfo !== null && typeof labelInfo.addEventListener === "function") {
+            labelInfo.addEventListener(
+                "click",
+                () => {
+                    applyToggle?.button.click();
+                },
+                { signal: contentAbort.signal }
+            );
+        }
+        root.appendChild(applyToggle.root);
     }
 
     const actions = createElement(documentObject, "div", { className: "skit-dialog-actions" });
@@ -66,7 +72,7 @@ export function buildChoiceContent(documentObject, spec, onSelect) {
         documentObject,
         actions,
         choices,
-        () => Boolean(applyCheckbox?.checked),
+        () => Boolean(applyToggle?.isChecked()),
         onSelect,
         contentAbort.signal
     );
@@ -413,7 +419,7 @@ function buildShortcutSection(documentObject, section) {
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLElement} actions Actions container.
  * @param {ReadonlyArray<UiOverlayChoiceOption>} choices Choice definitions.
- * @param {() => boolean} readApplyAll Checkbox state reader.
+ * @param {() => boolean} readApplyAll Toggle state reader.
  * @param {(actionId: string, applyToAll: boolean) => void} onSelect Selection callback.
  * @param {AbortSignal} signal Cleanup signal.
  * @returns {{ defaultButton: HTMLButtonElement | null, enabledButtons: Array<HTMLButtonElement> }}

@@ -2079,12 +2079,20 @@ interface UiDisposableScope {
 /** Declarative `.nom` / file-handler Web Component definition accepted by `context.ui.dom.defineNomElement`. */
 interface UiNomElementSpec {
     chrome?: "default" | "framed" | "inline";
-    commitMode?: "explicit" | "live";
+    commitMode?: "ctrl-enter" | "enter" | "explicit" | "live";
     mount: (
         host: HTMLElement,
         context: any,
         scope: UiDisposableScope
-    ) => void | (() => void) | { dispose?: () => void; update?: (nextContext: any) => boolean | void };
+    ) =>
+        | void
+        | (() => void)
+        | {
+              dispose?: () => void;
+              trimMemory?: () => void;
+              update?: (nextContext: any) => boolean | void;
+          };
+    trimMemory?: (host: HTMLElement, context: any) => void;
 }
 
 /** Options accepted by `context.ui.dom.observeTileVisibility`. */
@@ -2827,7 +2835,7 @@ interface UiOverlayChoiceOption {
     variant?: "danger" | "default" | "primary";
 }
 
-/** Specification for a multi-action choice modal with optional batch apply-to-all checkbox. */
+/** Specification for a multi-action choice modal with optional batch apply-to-all toggle. */
 interface UiOverlayChoiceSpec {
     applyToAllLabel?: string;
     choices: ReadonlyArray<UiOverlayChoiceOption>;
@@ -4305,6 +4313,16 @@ interface ClipboardTargetSpec {
     priority?: number;
 }
 
+/** Ambient augmentation adding `maxBytes` budget metadata onto `PluginThumbnailPoolOptions` / `PluginThumbnailPoolStats`. */
+interface PluginThumbnailPoolOptions {
+    maxBytes?: number;
+}
+
+interface PluginThumbnailPoolStats {
+    cachedBytes?: number;
+    maxBytes?: number;
+}
+
 /** Unified host-brokered clipboard API exposed as `context.shell.clipboard`. */
 interface ShellClipboardApi {
     clear: () => Promise<boolean> | boolean;
@@ -4735,12 +4753,21 @@ interface PluginSettingsApi {
 
 /** Options accepted by `context.files.createMediaUrlPool`. */
 interface PluginMediaUrlPoolOptions {
+    maxEntries?: number;
     signal?: AbortSignal | null;
 }
 
 /** Source descriptor accepted by `PluginMediaUrlPool.acquire`. */
 type PluginMediaUrlSource =
-    | { kind: "vault"; mimeType?: string; relativePath: string }
+    | {
+          kind: "vault";
+          maxBase64Bytes?: number;
+          mimeType?: string;
+          relativePath: string;
+          validateDecodedBytes?:
+              | ((bytes: Uint8Array, payloadMimeType?: string | null) => string | null)
+              | null;
+      }
 
 /** Resolved direct or Blob URL handle returned by `PluginMediaUrlPool.acquire`. */
 interface PluginMediaUrlHandle {
@@ -4761,7 +4788,7 @@ interface PluginMediaUrlPool {
         options?: { mimeType?: string }
     ) => Promise<Readonly<PluginMediaUrlHandle> | null>;
     dispose: () => void;
-    getStats: () => Readonly<{ activeBlobUrls: number }>;
+    getStats: () => Readonly<{ activeBlobUrls: number; maxActiveBlobUrls?: number }>;
     trimMemory: () => void;
 }
 
@@ -4916,6 +4943,7 @@ interface ShellActionSpec {
     run: (actionContext?: Readonly<ShellActionContext> | null) => Promise<unknown> | unknown;
     shortLabel?: string;
     shortcut?: string;
+    shortcuts?: ReadonlyArray<string>;
     title: string;
     when?: (actionContext?: Readonly<ShellActionContext> | null) => boolean;
     whenContext?: Readonly<Record<string, boolean | number | string>>;
@@ -4939,11 +4967,21 @@ interface ShellCommandSnapshot {
 
 /** Public read-only action catalog snapshot exposed to context menus and menu configurators. */
 interface ShellActionSnapshot extends ShellCommandSnapshot {
+    canExecuteGlobally: boolean;
     contexts: ReadonlyArray<string>;
     danger: boolean;
+    hasDynamicCondition: boolean;
+    isBuiltIn: boolean;
+    isCore: boolean;
     menuGroup: string;
     menuOrder: number;
+    origin: "core" | "external" | "shell";
+    placements: ReadonlyArray<string>;
+    routing: "focused_window" | "spawn_or_focus" | null;
     shortLabel: string;
+    shortcuts: ReadonlyArray<string>;
+    sourceKind: "command" | "context_action";
+    windowTypeId: string | null;
 }
 
 /** Filter parameters accepted by `listAllActions` and `shell.listActions`. */

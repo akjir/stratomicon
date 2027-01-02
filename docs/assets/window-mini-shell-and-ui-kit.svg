@@ -56,7 +56,7 @@
   <text x="222" y="160" text-anchor="middle" class="mono">Badge</text>
   <text x="614" y="160" text-anchor="end" class="mono">[L] [R] [B]  [□] [⋮] [×]</text>
 
-  <text x="44" y="188" class="label-muted">Header compacts &lt;=459px/&lt;=319px. Modes: normal | pane-full | app-fullscreen | os-fullscreen (Esc -&gt; prev).</text>
+  <text x="44" y="188" class="label-muted">Focus-guarded anti-flicker; compact &lt;=459px/&lt;=319px; 4 presentation modes (Esc -&gt; prev).</text>
 
   <!-- Window Body Container -->
   <rect x="44" y="200" width="582" height="384" rx="6" class="panel" />
@@ -167,7 +167,7 @@
   <rect x="934" y="204" width="16" height="14" rx="3" fill="#2260c4" />
   <text x="956" y="215" class="label-dark-muted">--accent       #2260c4</text>
 
-  <text x="676" y="253" class="label-muted">Overlays: --backdrop &amp; --scrim (0 blur); :focus-visible; STRAT-UI-017..019 UX.</text>
+  <text x="676" y="253" class="label-muted">Universal .skit-toggle switches; --backdrop/--scrim (0 blur); STRAT-UI-017..019.</text>
   <text x="676" y="269" class="label-muted">Rule: Plugins use Tier 2 CSS vars or readThemeSnapshot(); zero hardcoded UI hex colors.</text>
 
   <!-- Card 2: context.ui 7 Namespaces -->
@@ -177,7 +177,7 @@
   <!-- Row 1 -->
   <rect x="676" y="332" width="234" height="36" rx="5" class="ns-tile" />
   <text x="688" y="348" class="mono">components</text>
-  <text x="688" y="362" class="label-muted">25 .skit-* (Search, KV, Chips, VGrid)</text>
+  <text x="688" y="362" class="label-muted">25 .skit-* (Toggle, Search, KV, VGrid)</text>
 
   <rect x="922" y="332" width="234" height="36" rx="5" class="ns-tile" />
   <text x="934" y="348" class="mono">theme</text>
@@ -216,7 +216,7 @@
 
   <rect x="676" y="600" width="480" height="26" rx="4" class="z-modal" />
   <text x="688" y="617" class="mono-amber">1220  hostModal</text>
-  <text x="1144" y="617" text-anchor="end" class="label-muted">Settings, Vault, Fast Switcher / Palette</text>
+  <text x="1144" y="617" text-anchor="end" class="label-muted">Settings (3-group, Actions), Vault, Palette</text>
 
   <rect x="676" y="632" width="480" height="26" rx="4" class="z-ext" />
   <text x="688" y="649" class="mono-purple">&lt;=1200 extensionOverlay</text>

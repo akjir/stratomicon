@@ -182,6 +182,7 @@ export function createGraphDataLoader(options) {
                       selectFields,
                   };
 
+        const startedAtMs = readLoaderMonotonicMs();
         try {
             const snapshot = await transport.getLinkGraph(request);
             if (
@@ -198,6 +199,15 @@ export function createGraphDataLoader(options) {
             pane.lastRequestedMaxNodes = effectiveMaxNodes;
             pane.lastRequestedDirection = effectiveDirection;
             pane.loadErrorMessage = null;
+            const nodeCount = Array.isArray(snapshot.nodes) ? snapshot.nodes.length : 0;
+            const edgeCount = Array.isArray(snapshot.edges) ? snapshot.edges.length : 0;
+            emitGraphLoaderLog(log, "trace", "graph.load", {
+                duration_ms: Math.max(0, Math.round(readLoaderMonotonicMs() - startedAtMs)),
+                edge_count: edgeCount,
+                mode: pane.state.mode,
+                node_count: nodeCount,
+                truncated: Boolean(snapshot.truncated),
+            });
             const isDegradedSnapshot =
                 snapshot.indexStatus === "degraded" || snapshot.indexStatus === "rebuilding";
             pane.degradedMessage = isDegradedSnapshot
@@ -378,7 +388,7 @@ export function createGraphDataLoader(options) {
 /**
  * Emits a structured graph data loader log entry safely without risking unhandled rejections.
  * @param {Readonly<PluginLogApi> | null | undefined} log Scoped plugin log API.
- * @param {"error" | "info" | "warn"} level Severity level.
+ * @param {"error" | "info" | "trace" | "warn"} level Severity level.
  * @param {string} event Event identifier.
  * @param {Record<string, unknown>} fields Sanitized metadata.
  * @param {string | null} [message] Optional human summary.
@@ -393,4 +403,11 @@ function emitGraphLoaderLog(log, level, event, fields, message = null) {
     } catch {
         // Isolate diagnostic logging failures from graph rendering.
     }
+}
+
+function readLoaderMonotonicMs() {
+    if (typeof globalThis.performance?.now === "function") {
+        return globalThis.performance.now();
+    }
+    return Date.now();
 }

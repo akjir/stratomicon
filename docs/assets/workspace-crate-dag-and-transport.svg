@@ -94,8 +94,9 @@
   <text x="40" y="310" class="label-muted">• http (ETag / Range)</text>
   <text x="40" y="328" class="label-muted">• time/ (UTC ISO-8601)</text>
   <text x="40" y="346" class="label-muted">• base64 / path / exclusions</text>
-  <text x="40" y="364" class="label-muted">• tags / xmp / image_xmp</text>
+  <text x="40" y="364" class="label-muted">• tags / hardened xmp, SVG</text>
   <text x="40" y="382" class="label-muted">• thumbnail (PNG / anim)</text>
+  <text x="40" y="400" class="label-muted">• media_probe (codecs)</text>
 
   <rect x="40" y="458" width="154" height="44" rx="5" class="sub-card" />
   <text x="50" y="476" class="mono-green">Zero disk / network I/O</text>
@@ -110,12 +111,12 @@
   <text x="246" y="149" class="title-sm">stratomicon-plugin</text>
   <text x="246" y="166" class="mono-amber">STRAT-PLUGIN</text>
   <line x1="246" y1="176" x2="428" y2="176" stroke="#5a4926" />
-  <text x="246" y="196" class="label-muted">• plugin.nom + dir / .nomp R/W</text>
+  <text x="246" y="196" class="label-muted">• plugin.nom + .nomp + paths</text>
   <text x="246" y="213" class="label-muted">• CorePluginWhitelist SHA</text>
   <text x="246" y="230" class="label-muted">• Risk &amp; trust policies</text>
   <text x="246" y="247" class="label-muted">• 4-stage file + thumb routing</text>
   <text x="246" y="264" class="label-muted">• DeclarativeView parser</text>
-  <text x="246" y="281" class="label-muted">• wasmi ABI v2 + PNG enc</text>
+  <text x="246" y="281" class="label-muted">• wasmi ABI v2 + capped PNG</text>
   <text x="246" y="314" class="mono-amber">No core / SQLite / axum / UI</text>
 
   <!-- ================= RANK 1B: stratomicon-ruleset ================= -->
@@ -145,12 +146,12 @@
   <text x="480" y="190" class="label-md">Authoritative Subsystems:</text>
   <text x="480" y="207" class="label-muted">• api/ + 5-stage MutationCoordinator</text>
   <text x="480" y="223" class="label-muted">• FileStore (atomic disk I/O)</text>
-  <text x="480" y="239" class="label-muted">• IndexService (SQLite v9 FTS5)</text>
+  <text x="480" y="239" class="label-muted">• IndexService (v9 bulk/diff)</text>
   <text x="480" y="255" class="label-muted">• query_engine/ (VaultQuery)</text>
   <text x="480" y="271" class="label-muted">• HistoryStore + workspace_state</text>
   <text x="480" y="287" class="label-muted">• SyncEngine + WebDavRemote</text>
   <text x="480" y="303" class="label-muted">• SettingsService (JSON + .nom)</text>
-  <text x="480" y="319" class="label-muted">• EventBus + LogStore (7d)</text>
+  <text x="480" y="319" class="label-muted">• EventBus + LogStore/PerfTrace</text>
   <text x="480" y="335" class="label-muted">• Thumbnails (OS/WASM) + Tier B</text>
   <text x="480" y="351" class="label-muted">• Single-vault vault_epoch</text>
 
@@ -177,7 +178,7 @@
   <text x="732" y="198" class="label-md">Parity &amp; Concurrency:</text>
   <text x="732" y="218" class="label-muted">• Entity-blind JSON DTOs</text>
   <text x="732" y="236" class="label-muted">• api-contract.json (1:1)</text>
-  <text x="732" y="254" class="label-muted">• 223 commands / 218 errs</text>
+  <text x="732" y="254" class="label-muted">• 226 commands / 218 errs</text>
   <text x="732" y="272" class="label-muted">• Single-writer CoreApi</text>
   <text x="732" y="290" class="label-muted">• Parallel WAL readers</text>
   <text x="732" y="308" class="label-muted">• Off-lock WASM &amp; index</text>
@@ -200,14 +201,14 @@
   <text x="938" y="166" class="mono">Windows, Linux, Android</text>
   <text x="938" y="186" class="label-muted">• Direct Tauri IPC (0 UI port)</text>
   <text x="938" y="203" class="label-muted">• stratomicon://core-event push</text>
-  <text x="938" y="220" class="label-muted">• stratomicon-plugin:// + /thumb</text>
+  <text x="938" y="220" class="label-muted">• plugin:// + MediaLimiter/thumb</text>
   <text x="938" y="237" class="label-muted">• system_fs, watcher, capture, MPRIS2</text>
 
   <!-- Consumer B: stratomicon-server HTTP/SSE -->
   <rect x="926" y="270" width="246" height="114" rx="8" class="card-http" />
   <text x="938" y="293" class="title-sm">stratomicon-server (HTTP/SSE)</text>
   <text x="938" y="310" class="mono-green">axum loopback (127.0.0.1:3847)</text>
-  <text x="938" y="330" class="label-muted">• REST /api/* + Range / 304</text>
+  <text x="938" y="330" class="label-muted">• REST /api/* + FileChunkStream</text>
   <text x="938" y="347" class="label-muted">• SSE /api/events + --frontend-dir</text>
   <text x="938" y="364" class="label-muted">• Host/Origin/Bearer; no systemFs</text>
 
@@ -262,6 +263,6 @@
   <text x="900" y="656" class="mono-green">CoreReadHandle -&gt; WAL ReadPool</text>
 
   <text x="622" y="694" class="label-muted">• Search, backlinks, VaultQuery, and MCP reads run concurrently without writer lock waits.</text>
-  <text x="622" y="712" class="label-muted">• WASM, WebDAV sync, staging rebuilds, and Range reads execute off-lock.</text>
+  <text x="622" y="712" class="label-muted">• WASM, sync, ephemeral staging rebuilds, and FileChunkStream run off-lock.</text>
   <text x="622" y="728" class="mono-muted">• Windows-safe drain gate closes pooled WAL readers cleanly on vault close or rebuild.</text>
 </svg>

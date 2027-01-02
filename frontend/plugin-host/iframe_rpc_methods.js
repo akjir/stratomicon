@@ -57,6 +57,8 @@ const FORBIDDEN_WHEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const EMPTY_PLUGIN_EVENT_PERMISSIONS = Object.freeze({ approvedHost: new Set(), permissions: new Set(), rawApprovedHost: null, rawPermissions: null });
 const FILTER_TRANSPORT_METHODS = Object.freeze(["listEntities", "listEntitiesPage", "listVaultFilesPage"]);
 const GROUP_ID_TRANSPORT_METHODS = Object.freeze(["finishChangeGroup", "getChangeGroup"]);
+/** @type {WeakMap<object, { blurTarget: any, captureTarget: any, holders: Set<{ documentObject: any, getIframe: (() => any) | null, now: () => number }>, onBlur: (event: any) => void, onTrustedInput: (event: any) => void }>} */
+const HOST_INTERACTION_TRACKER_BY_GLOBAL = new WeakMap();
 /** @type {WeakMap<object, number>} */
 const LAST_TRUSTED_INTERACTION_BY_GLOBAL = new WeakMap();
 const MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32;
@@ -99,6 +101,126 @@ const TRUSTED_INTERACTION_WINDOW_MS = 5_000;
 let nextFallbackFrameSeq = 0;
 
 /**
+ * Acquires a single ref-counted trusted host interaction tracker per `globalObject` so any number
+ * of mounted external plugin iframes share exactly 2 capture listeners (`pointerdown`, `keydown`)
+ * plus 1 non-capture host `window` `blur` listener (detecting OS/browser focus transfer into a
+ * live mounted sandbox iframe). All listeners detach cleanly when the ref-count drops to `0`.
+ * @param {unknown} globalObject Host window/global object.
+ * @param {{ documentObject?: Document | null, getIframe?: (() => HTMLIFrameElement | null) | null, now?: (() => number) | null }} [options] Optional document, live iframe getter, and clock source.
+ * @returns {() => void} Idempotent release function.
+ */
+export function acquireHostTrustedInteractionTracker(globalObject, options = {}) {
+    if (
+        !globalObject ||
+        (typeof globalObject !== "object" && typeof globalObject !== "function")
+    ) {
+        return () => {};
+    }
+    const hostGlobal = /** @type {Record<string, any>} */ (globalObject);
+    const holder = {
+        documentObject: options?.documentObject ?? hostGlobal.document ?? null,
+        getIframe: typeof options?.getIframe === "function" ? options.getIframe : null,
+        now: typeof options?.now === "function" ? options.now : defaultNowMs,
+    };
+
+    let tracker = HOST_INTERACTION_TRACKER_BY_GLOBAL.get(hostGlobal);
+    if (!tracker) {
+        const captureTarget =
+            typeof hostGlobal.addEventListener === "function"
+                ? hostGlobal
+                : typeof holder.documentObject?.addEventListener === "function"
+                  ? holder.documentObject
+                  : null;
+        const blurTarget = typeof hostGlobal.addEventListener === "function" ? hostGlobal : null;
+        const holders = new Set();
+        const resolveNowMs = () => {
+            /** @type {() => number} */
+            let clockFn = defaultNowMs;
+            for (const activeHolder of holders) {
+                if (activeHolder.now !== defaultNowMs) {
+                    clockFn = activeHolder.now;
+                }
+            }
+            return clockFn();
+        };
+        const onTrustedInput = (event) => {
+            if (event?.isTrusted === true) {
+                recordHostTrustedInteraction(hostGlobal, resolveNowMs());
+            }
+        };
+        const onBlur = (event) => {
+            if (event?.isTrusted !== true) {
+                return;
+            }
+            for (const activeHolder of holders) {
+                const doc = activeHolder.documentObject ?? hostGlobal.document ?? null;
+                const activeElement = doc?.activeElement ?? null;
+                if (!activeElement) {
+                    continue;
+                }
+                const iframe = activeHolder.getIframe?.() ?? null;
+                if (
+                    iframe !== null &&
+                    activeElement === iframe &&
+                    !iframe.hidden &&
+                    Boolean(iframe.parentNode)
+                ) {
+                    recordHostTrustedInteraction(hostGlobal, resolveNowMs());
+                    return;
+                }
+            }
+        };
+        if (captureTarget !== null) {
+            captureTarget.addEventListener("pointerdown", onTrustedInput, {
+                capture: true,
+                passive: true,
+            });
+            captureTarget.addEventListener("keydown", onTrustedInput, {
+                capture: true,
+                passive: true,
+            });
+        }
+        if (blurTarget !== null) {
+            blurTarget.addEventListener("blur", onBlur, { passive: true });
+        }
+        tracker = { blurTarget, captureTarget, holders, onBlur, onTrustedInput };
+        HOST_INTERACTION_TRACKER_BY_GLOBAL.set(hostGlobal, tracker);
+    }
+
+    tracker.holders.add(holder);
+    let released = false;
+    return () => {
+        if (released) {
+            return;
+        }
+        released = true;
+        const currentTracker = HOST_INTERACTION_TRACKER_BY_GLOBAL.get(hostGlobal);
+        if (!currentTracker) {
+            return;
+        }
+        currentTracker.holders.delete(holder);
+        if (currentTracker.holders.size === 0) {
+            if (currentTracker.captureTarget !== null) {
+                currentTracker.captureTarget.removeEventListener?.(
+                    "pointerdown",
+                    currentTracker.onTrustedInput,
+                    true
+                );
+                currentTracker.captureTarget.removeEventListener?.(
+                    "keydown",
+                    currentTracker.onTrustedInput,
+                    true
+                );
+            }
+            if (currentTracker.blurTarget !== null) {
+                currentTracker.blurTarget.removeEventListener?.("blur", currentTracker.onBlur);
+            }
+            HOST_INTERACTION_TRACKER_BY_GLOBAL.delete(hostGlobal);
+        }
+    };
+}
+
+/**
  * Builds the complete `plugin-bridge/1` RPC handler table scoped to one verified plugin's
  * transport, settings, files, log, state, systemFs, shell, windowShell, and surface callbacks.
  * @param {Record<string, any>} options Bound host capabilities and policy checks.
@@ -107,11 +229,13 @@ let nextFallbackFrameSeq = 0;
  */
 export function buildRpcMethodTable(options, activeModalReleasers) {
     const {
+        documentObject = null,
         fileCallbacks = null,
         frameId = null,
         getFrameClientRect = null,
         getLastTrustedInteractionMs = null,
         getPluginDescriptor = null,
+        getSessionIframe = null,
         globalObject = globalThis,
         isAuthorizedInteractive: explicitInteractiveCheck = null,
         isModalOpen: explicitModalCheck = null,
@@ -210,41 +334,13 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         return false;
     };
 
-    const nowFunction = typeof now === "function" ? now : () => Date.now();
-    const onTrustedHostInteraction = (event) => {
-        if (event?.isTrusted === true) {
-            recordHostTrustedInteraction(globalObject, nowFunction());
-        }
-    };
-    /** @type {Array<{ addEventListener?: Function, removeEventListener?: Function }>} */
-    const interactionTargets = [];
-    if (typeof globalObject?.addEventListener === "function") {
-        interactionTargets.push(globalObject);
-    }
-    if (
-        globalObject?.document &&
-        globalObject.document !== globalObject &&
-        typeof globalObject.document.addEventListener === "function"
-    ) {
-        interactionTargets.push(globalObject.document);
-    }
-    for (const target of interactionTargets) {
-        for (const eventType of ["pointerdown", "keydown"]) {
-            target.addEventListener?.(eventType, onTrustedHostInteraction, {
-                capture: true,
-                passive: true,
-            });
-        }
-    }
-    if (interactionTargets.length > 0) {
-        activeModalReleasers.add(() => {
-            for (const target of interactionTargets) {
-                for (const eventType of ["pointerdown", "keydown"]) {
-                    target.removeEventListener?.(eventType, onTrustedHostInteraction, true);
-                }
-            }
-        });
-    }
+    const nowFunction = typeof now === "function" ? now : defaultNowMs;
+    const releaseInteractionTracker = acquireHostTrustedInteractionTracker(globalObject, {
+        documentObject,
+        getIframe: getSessionIframe,
+        now: nowFunction,
+    });
+    activeModalReleasers.add(releaseInteractionTracker);
 
     const requireExternalLaunchActivation = (methodLabel) => {
         if (!isInteractiveAuthorized()) {
@@ -266,7 +362,8 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
             return;
         }
         // Fail closed when Navigator.userActivation is unavailable: require a recent trusted
-        // host-side interaction (validated sandbox:focus or trusted host pointer/key input).
+        // host-side interaction (trusted host pointer/key input or OS/browser host window blur
+        // onto a live mounted sandbox iframe; never untrusted sandbox:focus messages).
         const nowMs = nowFunction();
         const globalInteractionMs =
             globalObject !== null &&
@@ -1749,6 +1846,10 @@ function bridgeError(code, message, denialReason = null) {
         /** @type {any} */ (error).denialReason = denialReason;
     }
     return error;
+}
+
+function defaultNowMs() {
+    return Date.now();
 }
 
 function clampOptionalString(rawValue, maxLength) {

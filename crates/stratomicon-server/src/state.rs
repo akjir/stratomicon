@@ -23,11 +23,14 @@ use stratomicon_protocol::{
     SettingsBatchEntryDto, SettingsScopeDto, SettingsSnapshotDto, VaultMutationResultDto,
     VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Semaphore};
 
 use crate::error::ServerError;
 use crate::events::{self, BroadcastCoreEvent, EventStreamSetup, SseConnectionGuard};
 use crate::security;
+
+/// Maximum concurrent streaming `/api/files/raw/*` HTTP media readers permitted per server.
+pub const MAX_CONCURRENT_HTTP_MEDIA_STREAMS: usize = 32;
 
 /// Maximum concurrent Server-Sent Events (`/api/events`) client streams permitted per server.
 pub const MAX_SSE_CONNECTIONS: usize = 64;
@@ -147,6 +150,7 @@ impl ServerState {
                     address: None,
                     generation: 0,
                 }),
+                media_stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_MEDIA_STREAMS)),
                 shutdown_sender: shutdown_sender.clone(),
             }),
             shutdown_sender,
@@ -376,14 +380,19 @@ impl ServerState {
     ///
     /// Returns [`ServerError`] when remote switching is locked, the directory is missing, or indexing fails.
     pub fn open_existing_vault(&self, raw_path: &str) -> Result<VaultSnapshotDto, ServerError> {
-        if self.inner.host_mode == ServerHostMode::Standalone {
-            return Ok(self.bridge.open_existing_vault(raw_path)?);
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::Core(CoreError::EmptyVaultPath));
         }
-        self.with_embedded_vault_switch_guard(|api| Ok(api.open_existing_vault(raw_path)?))
+        if self.inner.host_mode == ServerHostMode::Standalone {
+            return Ok(self.bridge.open_existing_vault(trimmed)?);
+        }
+        self.with_embedded_vault_switch_guard(|api| Ok(api.open_existing_vault(trimmed)?))
             .map(VaultSnapshotDto::from)
     }
 
-    /// Opens a local vault directory (using configured defaults when `raw_path` is omitted).
+    /// Opens a local vault directory (using configured defaults, active vault, or saved startup
+    /// preference when `raw_path` is omitted or blank).
     ///
     /// # Errors
     ///
@@ -397,21 +406,44 @@ impl ServerState {
         let has_default = default_path
             .is_some_and(|path| path.to_str().is_none_or(|text| !text.trim().is_empty()));
         if self.inner.host_mode == ServerHostMode::Standalone {
-            let current_path = if raw_path.is_some_and(|raw| !raw.trim().is_empty()) || has_default
-            {
-                None
-            } else {
-                self.bridge.get_runtime_status()?.vault_path
-            };
-            let target_path =
-                resolve_target_vault_path(raw_path, default_path, current_path.as_deref())?;
-            return Ok(self.bridge.open_vault(&target_path, seed_if_empty)?);
-        }
-        self.with_embedded_vault_switch_guard(|api| {
+            let (current_path, preferred_path) =
+                if raw_path.is_some_and(|raw| !raw.trim().is_empty()) || has_default {
+                    (None, None)
+                } else {
+                    let current = self.bridge.get_runtime_status()?.vault_path;
+                    let preferred = if current
+                        .as_deref()
+                        .is_some_and(|path| !path.trim().is_empty())
+                    {
+                        None
+                    } else {
+                        self.bridge.preferred_startup_vault_path()?
+                    };
+                    (current, preferred)
+                };
             let target_path = resolve_target_vault_path(
                 raw_path,
                 default_path,
-                api.get_runtime_status().vault_path.as_deref(),
+                current_path.as_deref(),
+                preferred_path.as_deref(),
+            )?;
+            return Ok(self.bridge.open_vault(&target_path, seed_if_empty)?);
+        }
+        self.with_embedded_vault_switch_guard(|api| {
+            let current_path = api.get_runtime_status().vault_path;
+            let preferred_path = if current_path
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty())
+            {
+                None
+            } else {
+                api.preferred_startup_vault_path()
+            };
+            let target_path = resolve_target_vault_path(
+                raw_path,
+                default_path,
+                current_path.as_deref(),
+                preferred_path.as_deref(),
             )?;
             Ok(api.open_vault(&target_path, seed_if_empty)?)
         })
@@ -674,6 +706,12 @@ impl ServerState {
         );
     }
 
+    /// Returns the shared semaphore bounding concurrent HTTP raw media file streams.
+    #[must_use]
+    pub(crate) fn media_stream_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.inner.media_stream_semaphore)
+    }
+
     /// Atomically subscribes to the live broadcast channel and captures replay history for SSE.
     ///
     /// # Errors
@@ -822,6 +860,7 @@ struct ServerStateInner {
     latest_event_sequence: Arc<AtomicU64>,
     latest_vault_epoch: Arc<AtomicU64>,
     listener_slot: Mutex<ListenerSlot>,
+    media_stream_semaphore: Arc<Semaphore>,
     shutdown_sender: watch::Sender<bool>,
 }
 
@@ -865,28 +904,39 @@ async fn spawn_blocking_boxed(
         .map_err(|_| ServerError::StateUnavailable)?
 }
 
-/// Resolves an explicit vault path or falls back to configured default or active vault path.
+/// Resolves an explicit vault path or falls back to configured default, active, or preferred
+/// startup vault path while trimming surrounding whitespace.
 fn resolve_target_vault_path(
     explicit_path: Option<&str>,
     default_vault_path: Option<&Path>,
     current_vault_path: Option<&str>,
+    preferred_startup_path: Option<&str>,
 ) -> Result<String, ServerError> {
     if let Some(raw) = explicit_path {
-        if !raw.trim().is_empty() {
-            return Ok(raw.to_owned());
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
         }
     }
     if let Some(default_path) = default_vault_path {
         let Some(default_text) = default_path.to_str() else {
             return Err(ServerError::Core(CoreError::InvalidVaultPathSegment));
         };
-        if !default_text.trim().is_empty() {
-            return Ok(default_text.to_owned());
+        let trimmed = default_text.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
         }
     }
     if let Some(active) = current_vault_path {
-        if !active.trim().is_empty() {
-            return Ok(active.to_owned());
+        let trimmed = active.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    if let Some(preferred) = preferred_startup_path {
+        let trimmed = preferred.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
         }
     }
     Err(ServerError::Core(CoreError::EmptyVaultPath))
@@ -1091,6 +1141,53 @@ mod tests {
             explicit_outcome.is_ok(),
             "explicit valid UTF-8 raw_path must still open: {explicit_outcome:?}"
         );
+    }
+
+    #[test]
+    fn open_vault_trims_whitespace_and_falls_back_to_preferred_startup_vault_path() {
+        let base = env::temp_dir().join(format!(
+            "stratomicon-open-vault-fallback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault_dir = base.join("saved-vault");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        let vault_path_str = vault_dir.to_str().expect("utf8 vault path").to_owned();
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let _ = state
+            .configure_settings_path(&base.join(stratomicon_core::LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings");
+
+        // Opening with padded whitespace trims cleanly and registers the vault as startup preference.
+        let padded = format!("  {vault_path_str}  ");
+        let opened = state
+            .open_vault(Some(&padded), false)
+            .expect("padded raw_path must trim and open");
+        assert!(opened.vault_path.ends_with("saved-vault"));
+
+        // Closing clears current_vault_path while preserving preferred_startup_vault_path.
+        let closed = state.close_vault().expect("close vault");
+        assert_eq!(closed.vault_state, "closed");
+        assert!(closed.vault_path.is_none());
+
+        // Blank/omitted raw_path falls back to preferred_startup_vault_path just like commands/vault.rs.
+        let reopened = state
+            .open_vault(Some("   "), false)
+            .expect("blank raw_path must fall back to preferred startup vault");
+        assert!(reopened.vault_path.ends_with("saved-vault"));
+
+        // open_existing_vault also trims padded paths and rejects whitespace-only inputs.
+        assert!(matches!(
+            state.open_existing_vault("   "),
+            Err(ServerError::Core(CoreError::EmptyVaultPath))
+        ));
+        let reopened_existing = state
+            .open_existing_vault(&padded)
+            .expect("open_existing_vault must trim whitespace");
+        assert!(reopened_existing.vault_path.ends_with("saved-vault"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

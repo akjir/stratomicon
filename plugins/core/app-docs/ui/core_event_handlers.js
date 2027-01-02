@@ -7,6 +7,7 @@
  */
 
 import {
+    cancelRuntimeTimer,
     clearRemoteEntityBlocksCache,
     evictRemoteEntityBlocksCache,
 } from "./app_docs_runtime.js";
@@ -84,6 +85,9 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("window:focused", (payload) => {
             const focusedWindowId = payload?.windowId;
             if (typeof focusedWindowId === "string" && runtime.windows.has(focusedWindowId)) {
+                if (focusedWindowId === runtime.state.workspace.focusedPaneId) {
+                    return;
+                }
                 runtime.state.workspace.focusedPaneId = focusedWindowId;
                 runtime.autocomplete.close();
                 controllers.hoverPreview?.close?.();
@@ -158,6 +162,7 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
             controllers.conflict?.closeActiveDialog();
             controllers.hoverPreview?.close?.();
             controllers.hoverPreview?.clearCache?.();
+            controllers.undo?.clearAll?.();
             clearRemoteEntityBlocksCache(runtime);
             controllers.save.clearAutoSaveTimer("all");
             controllers.save.clearRawValidationTimer("all");
@@ -225,16 +230,17 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     controllers.conflict?.closeActiveDialog();
     controllers.hoverPreview?.close?.();
     controllers.hoverPreview?.clearCache?.();
+    controllers.undo?.clearAll?.();
     controllers.save.clearAutoSaveTimer("all");
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");
     clearReactiveRefreshTimer(runtime);
     if (state.searchTimerId !== null) {
-        clearTimeout(state.searchTimerId);
+        cancelRuntimeTimer(runtime, state.searchTimerId);
         state.searchTimerId = null;
     }
     for (const pane of runtime.getVisiblePanes()) {
-        resetPaneRuntimeState(pane);
+        resetPaneRuntimeState(pane, runtime);
         pane.backlinksFilter = "";
         pane.outgoingFilter = "";
         pane.outlineFilter = "";
@@ -268,6 +274,7 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.vaultGeneration += 1;
     runtime.documentStore?.resetForVaultGeneration(state.vaultGeneration);
     state.catalogResyncQueued = false;
+    state.catalogRevision = (state.catalogRevision ?? 0) + 1;
     state.indexRebuildSyncInFlight = null;
     state.lastHandledRebuildSeq = 0;
     state.lastIndexHealthStatus = null;
@@ -449,6 +456,7 @@ function handleCoreEntityDeleted(runtime, controllers, envelope) {
     if (entityId !== null) {
         evictRemoteEntityBlocksCache(runtime, entityId);
         controllers.hoverPreview?.invalidateEntity?.(entityId, { closeIfShowing: true });
+        controllers.undo?.clearEntity?.(entityId);
     }
     const clearedAny =
         entityId !== null ? clearDeletedEntityFromPanes(runtime, controllers, entityId) : false;
@@ -950,6 +958,7 @@ function handleCoreFolderDeleted(runtime, controllers, envelope) {
     let removedAnyView = false;
 
     for (const deletedId of delta.deletedEntityIds ?? []) {
+        controllers.undo?.clearEntity?.(deletedId);
         if (clearDeletedEntityFromPanes(runtime, controllers, deletedId)) {
             clearedAnyPane = true;
         }

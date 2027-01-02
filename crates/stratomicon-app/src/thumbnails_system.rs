@@ -19,6 +19,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 #[cfg(not(target_os = "android"))]
 use std::thread;
+#[cfg(not(target_os = "android"))]
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 #[cfg(not(target_os = "android"))]
@@ -69,6 +71,14 @@ const MAX_RPC_ANIMATED_PASSTHROUGH_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum retry attempts when generating a non-colliding Base62 thumbnail capability token.
 #[cfg(not(target_os = "android"))]
 const MAX_TOKEN_GENERATION_ATTEMPTS: usize = 8;
+
+/// Idle wall-clock TTL after which an unaccessed desktop thumbnail grant expires (`30 min`).
+#[cfg(not(target_os = "android"))]
+const SYSTEM_THUMB_GRANT_IDLE_TTL: Duration = Duration::from_mins(30);
+
+/// Absolute maximum wall-clock lifetime of a desktop thumbnail grant regardless of activity (`6 h`).
+#[cfg(not(target_os = "android"))]
+const SYSTEM_THUMB_GRANT_MAX_TTL: Duration = Duration::from_hours(6);
 
 /// Serializable wire response for `plugin_resolve_system_thumbnail_token`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -140,6 +150,28 @@ pub(crate) struct SystemThumbnailGrant {
     pub(crate) preserve_animation_source: bool,
     /// Active `vault_epoch` at grant minting time.
     pub(crate) vault_epoch: u64,
+}
+
+#[cfg(not(target_os = "android"))]
+impl SystemThumbnailGrant {
+    /// Returns true when `self` and `other` request the exact same caller, canonical path,
+    /// bucket, animation mode, and vault epoch.
+    fn matches_dedup_key(&self, other: &Self) -> bool {
+        self.caller_plugin_id == other.caller_plugin_id
+            && self.canonical_path == other.canonical_path
+            && self.bucket == other.bucket
+            && self.preserve_animation_source == other.preserve_animation_source
+            && self.vault_epoch == other.vault_epoch
+    }
+
+    /// Returns true when `self` and `other` still pin the exact same file identity and content type.
+    fn matches_pinned_identity(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if self.device != other.device || self.inode != other.inode {
+            return false;
+        }
+        self.content_type == other.content_type
+    }
 }
 
 /// Conditional response returned by [`read_system_thumbnail_grant_conditional`] supporting
@@ -224,7 +256,18 @@ struct ThumbnailGrantStore {
 #[cfg(not(target_os = "android"))]
 struct StoredThumbnailGrant {
     grant: SystemThumbnailGrant,
+    last_accessed_at: Instant,
     last_accessed_seq: u64,
+    minted_at: Instant,
+}
+
+#[cfg(not(target_os = "android"))]
+impl StoredThumbnailGrant {
+    /// Returns true when this grant exceeded either its idle TTL or its hard maximum lifetime.
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_accessed_at) >= SYSTEM_THUMB_GRANT_IDLE_TTL
+            || now.saturating_duration_since(self.minted_at) >= SYSTEM_THUMB_GRANT_MAX_TTL
+    }
 }
 
 impl SystemThumbnailGrantRegistry {
@@ -258,26 +301,70 @@ impl SystemThumbnailGrantRegistry {
         self.state.lock().map_or(0, |store| store.entries.len())
     }
 
-    /// Looks up a live grant by token, updating its LRU timestamp without holding locks across I/O.
+    /// Looks up a live grant by token, enforcing wall-clock TTL expiry and updating LRU state
+    /// without holding locks across I/O.
     #[cfg(not(target_os = "android"))]
     pub(crate) fn lookup(&self, token: &str) -> Result<SystemThumbnailGrant, IpcError> {
+        self.lookup_at(token, Instant::now())
+    }
+
+    /// Looks up a live grant at an explicit monotonic timestamp `now` (used by `lookup` and tests).
+    #[cfg(not(target_os = "android"))]
+    fn lookup_at(&self, token: &str, now: Instant) -> Result<SystemThumbnailGrant, IpcError> {
         if !is_valid_grant_token(token) {
             return Err(IpcError::SystemFsInvalidPath);
         }
         let mut store = self.state.lock().map_err(|_| IpcError::StateUnavailable)?;
+        let is_expired = store
+            .entries
+            .get(token)
+            .is_some_and(|entry| entry.is_expired(now));
+        if is_expired {
+            store.entries.remove(token);
+            return Err(IpcError::SystemFsNotFound);
+        }
         let access_seq = store.next_access_seq;
         store.next_access_seq = store.next_access_seq.saturating_add(1);
         let Some(entry) = store.entries.get_mut(token) else {
             return Err(IpcError::SystemFsNotFound);
         };
+        entry.last_accessed_at = now;
         entry.last_accessed_seq = access_seq;
         Ok(entry.grant.clone())
     }
 
-    /// Mints a new bounded capability token, evicting the least-recently-used entry at capacity.
+    /// Mints (or reuses an active deduplicated) bounded capability token, purging expired entries
+    /// first and evicting the least-recently-used entry only when still at capacity.
     #[cfg(not(target_os = "android"))]
     pub(crate) fn mint(&self, grant: SystemThumbnailGrant) -> Result<String, IpcError> {
+        self.mint_at(grant, Instant::now())
+    }
+
+    /// Mints or deduplicates a grant at an explicit monotonic timestamp `now`.
+    #[cfg(not(target_os = "android"))]
+    fn mint_at(&self, grant: SystemThumbnailGrant, now: Instant) -> Result<String, IpcError> {
         let mut store = self.state.lock().map_err(|_| IpcError::StateUnavailable)?;
+        store.entries.retain(|_, entry| !entry.is_expired(now));
+
+        let existing_match = store
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.grant.matches_dedup_key(&grant))
+            .map(|(token, entry)| (token.clone(), entry.grant.matches_pinned_identity(&grant)));
+        if let Some((existing_token, same_identity)) = existing_match {
+            if same_identity {
+                let access_seq = store.next_access_seq;
+                store.next_access_seq = store.next_access_seq.saturating_add(1);
+                if let Some(entry) = store.entries.get_mut(&existing_token) {
+                    entry.last_accessed_at = now;
+                    entry.last_accessed_seq = access_seq;
+                    return Ok(existing_token);
+                }
+            } else {
+                store.entries.remove(&existing_token);
+            }
+        }
+
         if store.entries.len() >= MAX_SYSTEM_THUMB_GRANTS {
             let oldest_token = store
                 .entries
@@ -297,7 +384,9 @@ impl SystemThumbnailGrantRegistry {
                     token.clone(),
                     StoredThumbnailGrant {
                         grant,
+                        last_accessed_at: now,
                         last_accessed_seq: access_seq,
+                        minted_at: now,
                     },
                 );
                 return Ok(token);
@@ -496,6 +585,13 @@ pub(crate) fn plugin_get_system_thumbnail(
                     });
                 }
             }
+            let (pinned_file, pinned_metadata) = open_verified_pinned_regular_file(
+                &canonical_path,
+                #[cfg(unix)]
+                device,
+                #[cfg(unix)]
+                inode,
+            )?;
             let resolution = execute_system_thumbnail_job(
                 bridge,
                 &canonical_path,
@@ -504,6 +600,16 @@ pub(crate) fn plugin_get_system_thumbnail(
                 bucket,
                 vault_epoch,
             )?;
+            verify_pinned_path_still_matches(
+                &canonical_path,
+                &pinned_file,
+                &pinned_metadata,
+                #[cfg(unix)]
+                device,
+                #[cfg(unix)]
+                inode,
+            )?;
+            drop((pinned_file, pinned_metadata));
             verify_caller_postcondition(bridge, plugin_id, vault_epoch)?;
             match resolution {
                 ThumbnailResolution::Ready(artifact) => {
@@ -661,6 +767,13 @@ pub(crate) fn plugin_resolve_system_thumbnail_token(
                     });
                 }
             }
+            let (pinned_file, pinned_metadata) = open_verified_pinned_regular_file(
+                &canonical_path,
+                #[cfg(unix)]
+                device,
+                #[cfg(unix)]
+                inode,
+            )?;
             let resolution = execute_system_thumbnail_job(
                 bridge,
                 &canonical_path,
@@ -669,6 +782,16 @@ pub(crate) fn plugin_resolve_system_thumbnail_token(
                 bucket,
                 vault_epoch,
             )?;
+            verify_pinned_path_still_matches(
+                &canonical_path,
+                &pinned_file,
+                &pinned_metadata,
+                #[cfg(unix)]
+                device,
+                #[cfg(unix)]
+                inode,
+            )?;
+            drop((pinned_file, pinned_metadata));
             match resolution {
                 ThumbnailResolution::Ready(artifact) => {
                     let stream_animated = preserve_animation
@@ -825,7 +948,7 @@ pub(crate) fn read_system_thumbnail_grant_conditional(
     };
 
     if grant.preserve_animation_source {
-        if is_head {
+        if is_head || if_none_match.is_some() {
             let summary = stream_hash_verified_animated_file(
                 &mut file,
                 &metadata,
@@ -834,27 +957,53 @@ pub(crate) fn read_system_thumbnail_grant_conditional(
             if if_none_match_matches(if_none_match, &summary.etag) {
                 return Ok(SystemThumbnailProtocolResponse::NotModified { etag: summary.etag });
             }
-            return Ok(SystemThumbnailProtocolResponse::Head {
+            if is_head {
+                return Ok(SystemThumbnailProtocolResponse::Head {
+                    animated: true,
+                    cache_hit: false,
+                    content_length: summary.byte_len,
+                    content_type: grant.content_type,
+                    etag: summary.etag,
+                    height: summary.header.map_or(0, |info| info.height),
+                    provider_id: ANIMATED_PASSTHROUGH_PROVIDER_ID.to_owned(),
+                    source_height: summary.header.map(|info| info.height),
+                    source_width: summary.header.map(|info| info.width),
+                    width: summary.header.map_or(0, |info| info.width),
+                });
+            }
+            file.seek(SeekFrom::Start(0))
+                .map_err(|_| IpcError::SystemFsOperationFailed)?;
+            let refreshed_metadata = file
+                .metadata()
+                .map_err(|_| IpcError::SystemFsOperationFailed)?;
+            let (bytes, etag) = read_and_hash_verified_animated_bytes(
+                file,
+                &refreshed_metadata,
+                MAX_DIRECT_ANIMATED_PASSTHROUGH_BYTES,
+            )?;
+            if if_none_match_matches(if_none_match, &etag) {
+                return Ok(SystemThumbnailProtocolResponse::NotModified { etag });
+            }
+            let header = inspect_image_header(&bytes);
+            return Ok(SystemThumbnailProtocolResponse::Ready(ThumbnailArtifact {
                 animated: true,
+                bytes,
                 cache_hit: false,
-                content_length: summary.byte_len,
+                cache_key: String::new(),
                 content_type: grant.content_type,
-                etag: summary.etag,
-                height: summary.header.map_or(0, |info| info.height),
+                etag,
+                height: header.map_or(0, |info| info.height),
                 provider_id: ANIMATED_PASSTHROUGH_PROVIDER_ID.to_owned(),
-                source_height: summary.header.map(|info| info.height),
-                source_width: summary.header.map(|info| info.width),
-                width: summary.header.map_or(0, |info| info.width),
-            });
+                source_height: header.map(|info| info.height),
+                source_width: header.map(|info| info.width),
+                width: header.map_or(0, |info| info.width),
+            }));
         }
         let (bytes, etag) = read_and_hash_verified_animated_bytes(
             file,
             &metadata,
             MAX_DIRECT_ANIMATED_PASSTHROUGH_BYTES,
         )?;
-        if if_none_match_matches(if_none_match, &etag) {
-            return Ok(SystemThumbnailProtocolResponse::NotModified { etag });
-        }
         let header = inspect_image_header(&bytes);
         return Ok(SystemThumbnailProtocolResponse::Ready(ThumbnailArtifact {
             animated: true,
@@ -871,15 +1020,28 @@ pub(crate) fn read_system_thumbnail_grant_conditional(
         }));
     }
 
-    drop((file, metadata));
-    match execute_system_thumbnail_job(
+    let resolution = execute_system_thumbnail_job(
         bridge,
         &grant.canonical_path,
         &grant.file_name,
         &grant.mime_type,
         grant.bucket,
         grant.vault_epoch,
-    )? {
+    )?;
+    if let Err(error) = verify_pinned_path_still_matches(
+        &grant.canonical_path,
+        &file,
+        &metadata,
+        #[cfg(unix)]
+        grant.device,
+        #[cfg(unix)]
+        grant.inode,
+    ) {
+        let _ = grants.revoke_token(token);
+        return Err(error);
+    }
+    drop((file, metadata));
+    match resolution {
         ThumbnailResolution::Ready(artifact) => {
             if if_none_match_matches(if_none_match, &artifact.etag) {
                 Ok(SystemThumbnailProtocolResponse::NotModified {
@@ -973,6 +1135,7 @@ pub(crate) fn plugin_inspect_system_file_preview(
             .filter(|name| !name.is_empty())
             .unwrap_or("Folder");
         let preview = build_folder_preview(&canonical_dir, folder_name)?;
+        verified_dir.verify_path_unchanged()?;
         drop(verified_dir);
         return Ok(FilePreviewDto::from(preview));
     }
@@ -986,8 +1149,25 @@ pub(crate) fn plugin_inspect_system_file_preview(
     )? {
         return Ok(vault_preview);
     }
+    let (pinned_file, pinned_metadata) = open_verified_pinned_regular_file(
+        &meta.canonical_path,
+        #[cfg(unix)]
+        meta.device,
+        #[cfg(unix)]
+        meta.inode,
+    )?;
     let mime_type = mime_type_for_path(&meta.file_name);
     let preview = build_regular_file_preview(&meta.canonical_path, &meta.file_name, mime_type)?;
+    verify_pinned_path_still_matches(
+        &meta.canonical_path,
+        &pinned_file,
+        &pinned_metadata,
+        #[cfg(unix)]
+        meta.device,
+        #[cfg(unix)]
+        meta.inode,
+    )?;
+    drop((pinned_file, pinned_metadata));
     Ok(FilePreviewDto::from(preview))
 }
 
@@ -1334,6 +1514,37 @@ fn verify_caller_postcondition(
     Ok(())
 }
 
+/// Re-opens `canonical_path` with `O_NOFOLLOW` while `pinned_file` stays open, failing closed if
+/// the path was swapped, unlinked, or replaced with a symlink/reparse point during path-based I/O.
+#[cfg(not(target_os = "android"))]
+fn verify_pinned_path_still_matches(
+    canonical_path: &std::path::Path,
+    pinned_file: &File,
+    pinned_metadata: &Metadata,
+    #[cfg(unix)] expected_device: u64,
+    #[cfg(unix)] expected_inode: u64,
+) -> Result<(), IpcError> {
+    let _ = pinned_file;
+    let (_reopened, reopened_metadata) = open_verified_pinned_regular_file(
+        canonical_path,
+        #[cfg(unix)]
+        expected_device,
+        #[cfg(unix)]
+        expected_inode,
+    )?;
+    #[cfg(not(unix))]
+    {
+        if reopened_metadata.len() != pinned_metadata.len()
+            || reopened_metadata.modified().ok() != pinned_metadata.modified().ok()
+        {
+            return Err(IpcError::SystemFsInvalidPath);
+        }
+    }
+    #[cfg(unix)]
+    let _ = (pinned_metadata, reopened_metadata);
+    Ok(())
+}
+
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
@@ -1375,6 +1586,156 @@ mod tests {
             registry.lookup(&token),
             Err(IpcError::SystemFsNotFound)
         ));
+    }
+
+    #[test]
+    fn thumbnail_grant_registry_deduplicates_active_grants_and_enforces_ttl_expiry() {
+        let registry = SystemThumbnailGrantRegistry::new();
+        let base_time = Instant::now();
+        let make_grant = |bucket: ThumbnailBucket, inode: u64| {
+            #[cfg(not(unix))]
+            let _ = inode;
+            SystemThumbnailGrant {
+                bucket,
+                caller_plugin_id: "ext-files".to_owned(),
+                canonical_path: PathBuf::from("/tmp/dedup.png"),
+                content_type: "image/png",
+                #[cfg(unix)]
+                device: 7,
+                file_name: "dedup.png".to_owned(),
+                #[cfg(unix)]
+                inode,
+                mime_type: "image/png".to_owned(),
+                preserve_animation_source: false,
+                vault_epoch: 3,
+            }
+        };
+
+        let first = registry
+            .mint_at(make_grant(ThumbnailBucket::Md, 99), base_time)
+            .expect("mint first");
+        let second = registry
+            .mint_at(
+                make_grant(ThumbnailBucket::Md, 99),
+                base_time + Duration::from_mins(5),
+            )
+            .expect("dedup second");
+        assert_eq!(
+            first, second,
+            "identical active thumbnail grant must reuse existing token"
+        );
+        assert_eq!(registry.len(), 1);
+
+        // Distinct bucket or animation mode mints a separate grant.
+        let lg_token = registry
+            .mint_at(
+                make_grant(ThumbnailBucket::Lg, 99),
+                base_time + Duration::from_mins(5),
+            )
+            .expect("mint lg");
+        assert_ne!(lg_token, first);
+        assert_eq!(registry.len(), 2);
+
+        // Idle expiry after 30 minutes evicts unaccessed grants cleanly.
+        assert!(matches!(
+            registry.lookup_at(&lg_token, base_time + Duration::from_mins(36)),
+            Err(IpcError::SystemFsNotFound)
+        ));
+
+        // Repeated lookups refresh idle TTL until the 6-hour hard maximum lifetime.
+        let mut current_time = base_time + Duration::from_mins(20);
+        for _ in 0..16 {
+            assert!(registry.lookup_at(&first, current_time).is_ok());
+            current_time += Duration::from_mins(20);
+        }
+        assert!(
+            matches!(
+                registry.lookup_at(&first, base_time + SYSTEM_THUMB_GRANT_MAX_TTL),
+                Err(IpcError::SystemFsNotFound)
+            ),
+            "thumbnail grant must expire at hard max TTL even when actively polled"
+        );
+
+        // Unix inode replacement for the same dedup key revokes the stale token and mints fresh.
+        #[cfg(unix)]
+        {
+            let fresh_token = registry
+                .mint_at(make_grant(ThumbnailBucket::Md, 99), base_time)
+                .expect("mint pre-swap");
+            let replacement_token = registry
+                .mint_at(
+                    make_grant(ThumbnailBucket::Md, 100),
+                    base_time + Duration::from_secs(10),
+                )
+                .expect("mint post-swap");
+            assert_ne!(replacement_token, fresh_token);
+            assert!(matches!(
+                registry.lookup_at(&fresh_token, base_time + Duration::from_secs(11)),
+                Err(IpcError::SystemFsNotFound)
+            ));
+        }
+    }
+
+    #[test]
+    fn verify_pinned_path_still_matches_detects_unix_file_replacement_toctou() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static PIN_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-thumb-pin-toctou-{}-{nanos}-{}",
+            std::process::id(),
+            PIN_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).expect("create root");
+        let target = root.join("image.png");
+        fs::write(&target, b"original-png").expect("write original");
+        let meta = open_and_sample_system_file(&target).expect("sample original");
+        let (pinned_file, pinned_meta) = open_verified_pinned_regular_file(
+            &meta.canonical_path,
+            #[cfg(unix)]
+            meta.device,
+            #[cfg(unix)]
+            meta.inode,
+        )
+        .expect("open pinned");
+        assert!(verify_pinned_path_still_matches(
+            &meta.canonical_path,
+            &pinned_file,
+            &pinned_meta,
+            #[cfg(unix)]
+            meta.device,
+            #[cfg(unix)]
+            meta.inode,
+        )
+        .is_ok());
+
+        // Replace target atomically while pinned_file stays open (Unix allows renaming over
+        // an open file handle; Windows rejects renaming over an open handle with sharing error).
+        #[cfg(unix)]
+        {
+            let replacement = root.join("replacement.png");
+            fs::write(&replacement, b"swapped-longer-payload").expect("write replacement");
+            fs::rename(&replacement, &meta.canonical_path).expect("swap target");
+            assert!(
+                matches!(
+                    verify_pinned_path_still_matches(
+                        &meta.canonical_path,
+                        &pinned_file,
+                        &pinned_meta,
+                        meta.device,
+                        meta.inode,
+                    ),
+                    Err(IpcError::SystemFsInvalidPath)
+                ),
+                "swapping file while handle is pinned must fail closed"
+            );
+        }
+        drop((pinned_file, pinned_meta));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -19,8 +19,13 @@ use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus};
 
 use super::store::ReadOnlyVaultIndex;
 
-/// Maximum number of idle read-only `SQLite` WAL connections retained per open vault.
-const MAX_POOLED_READ_CONNECTIONS: usize = 4;
+/// Maximum number of idle read-only `SQLite` WAL connections retained per open vault on Android.
+#[cfg(target_os = "android")]
+const MAX_POOLED_READ_CONNECTIONS: usize = 1;
+
+/// Maximum number of idle read-only `SQLite` WAL connections retained per open vault on desktop.
+#[cfg(not(target_os = "android"))]
+const MAX_POOLED_READ_CONNECTIONS: usize = 2;
 
 /// RAII drain guard held exclusively by the single writer during an atomic staging index swap.
 ///
@@ -178,7 +183,10 @@ impl IndexReadPool {
             let opened = ReadOnlyVaultIndex::open(&self.database_path)?;
             handle.connection = Some(opened);
         }
-        Ok((VaultReadCheckout::Healthy(handle, health), wait_duration))
+        Ok((
+            VaultReadCheckout::Healthy(Box::new(handle), health),
+            wait_duration,
+        ))
     }
 
     /// Blocks new readers, closes all idle handles, and waits until every in-flight reader drops
@@ -283,7 +291,7 @@ impl IndexReadPool {
 /// Atomic checkout outcome returned by [`IndexReadPool::acquire_for_vault_snapshot`].
 pub(crate) enum VaultReadCheckout {
     Degraded(IndexHealthSnapshot),
-    Healthy(PooledReadConnection, IndexHealthSnapshot),
+    Healthy(Box<PooledReadConnection>, IndexHealthSnapshot),
 }
 
 /// Checked-out read-only `SQLite` WAL connection automatically returned or closed on [`Drop`].
@@ -313,6 +321,9 @@ impl PooledReadConnection {
 
 impl Drop for PooledReadConnection {
     fn drop(&mut self) {
+        if let Some(connection) = self.connection.as_ref() {
+            connection.shrink_memory();
+        }
         let connection_to_close = {
             let mut state = lock_unpoisoned(&self.pool.state);
             match self.connection.take() {
@@ -612,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_pool_capacity_is_capped_at_four_connections() {
+    fn idle_pool_capacity_is_capped_at_platform_limit() {
         let (dir, db_path) = temp_db_path("pool-cap");
         let writer = VaultIndex::open(&db_path).expect("open WAL writer");
         let pool = Arc::new(IndexReadPool::new(
@@ -630,8 +641,8 @@ mod tests {
 
         assert_eq!(
             pool.idle_connection_count(),
-            4,
-            "idle WAL read pool must cap retained connections at 4 to bound SQLite page cache RAM"
+            MAX_POOLED_READ_CONNECTIONS,
+            "idle WAL read pool must cap retained connections at MAX_POOLED_READ_CONNECTIONS to bound SQLite page cache RAM"
         );
 
         pool.close_and_drain();

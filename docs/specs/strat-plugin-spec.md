@@ -1,6 +1,6 @@
 # Stratomicon Plugin Architecture Specification
 
-**Version:** 0.34.0
+**Version:** 0.35.0
 **Status:** Active (manifest wire header `plugin_spec 0.5.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `plugin`
@@ -390,7 +390,7 @@ Every permission MUST be enforced in Rust (`stratomicon-plugin` / `CoreApi`) and
    2. Local `device` `global:file-handling` overrides (`external`, `none`, or active `plugin:<id>`) win over automatic routing.
    3. Automatic active resolution (`PluginRegistry::resolve_file_handler`) orders by: (a) highest `priority`, (b) `Core` over `External`, (c) lexicographically smallest `<plugin_id>`. A winning `file_handler.window_slot` routes `shell.openVaultFile` directly to `<plugin_id>:<slot_id>` (reusing `findWindowForVaultFile` unless `newWindow: true`); omitting `window_slot` routes to `vault_file_host`; `external_open` launches OS directly without focusing `vault_file_host`.
    4. Unmatched files fall back to UTF-8 `RawText` (`<= MAX_RAW_TEXT_FILE_BYTES = 2_097_152` / `2 MiB`) or `BinaryUnsupported`.
-   5. **Deterministic `/system-file/<token>` Grant Revocation:** Desktop `shell.openSystemFile` grants (`frontend/shell/file_routing.js`) MUST revoke prior/unused tokens (`revokeSystemFileGrant`) on sibling navigation (`step_system_file_grant_sibling`), target switches, error fallbacks, window close, or plugin teardown.
+   5. **Deterministic `/system-file/<token>` Grant Revocation & Media URL Pool Validation:** Desktop `shell.openSystemFile` grants (`frontend/shell/file_routing.js`) MUST revoke prior/unused tokens (`revokeSystemFileGrant`) on sibling navigation (`step_system_file_grant_sibling`), target switches, error fallbacks, window close, or plugin teardown. `context.files.createMediaUrlPool` (`PluginMediaUrlSource`) supports optional `maxBase64Bytes` (enforcing both pre-decode character ceiling and decoded byte length) and `validateDecodedBytes(bytes, payloadMime)` magic-byte verification to block active HTML/XHTML/XML/JS and unverified SVG blobs (downgrading active MIME types to `application/octet-stream` when no validator is provided). Core `app-gallery` Settings links directly to `Settings -> Vault & storage` (`vault_storage`) for vault exclusions, image tag storage, thumbnails, and disposable cache controls.
 4. **Registrable External Link Routing (`link_handler` & `shell.openExternalLink`):**
    - `CoreApi::list_link_handlers` / `set_link_handler` manage `link-handling` overrides (`external`, `none`, `plugin:<id>`).
    - `shell.openExternalLink(kind, target, options)` stops on `"none"`, dispatches `"plugin:<id>"` to matching `link_handler.window_slot` (`onOpenLink` or host-only `shell:open-link`), or launches validated `http(s)://` URLs / reveal-only local paths via OS.
@@ -415,7 +415,7 @@ Pure-Rust `WasmiEngine` (`wasm-runtime` feature, portable across Windows/Linux/A
 | `DEFAULT_MAX_CACHED_WASM_MODULES` (LRU cache) | `32` desktop / `8` Android, keyed by `(plugin_id, package_sha256, rel_path)` |
 | `WASM_ABI_VERSION` | `2` (ABI v1 rejected with `WasmExecutionFailed`) |
 
-- **Cache Eviction:** Disablement, reload, policy revocation, or `CoreApi::trim_memory` evicts affected/all cached modules immediately.
+- **Single-Flight Cold Compilation, Zero-Copy Output, & Cache Eviction:** `WasmiEngine` coordinates cold cache misses per `WasmModuleCacheKey` using single-flight locking (`Mutex` + `Condvar` with strict deadlock-free `in_flight -> module_cache` lock ordering) so concurrent callers compile each binary once. Guest output decoding (`read_packed_guest_output_slice`) borrows the packed response slice directly from guest linear memory into `serde_json::from_slice` with zero intermediate heap copy. Disablement, reload, policy revocation, or `CoreApi::trim_memory` evicts affected/all cached modules immediately.
 - **Host Imports (`"stratomicon_host"`):**
   - `file_size() -> i64`: Bound file size (`>= 0`) or `-1` if none.
   - `read_file_slice(offset: i64, dst_ptr: i32, len: i32) -> i32`: Reads up to `min(len, MAX_WASM_FILE_SLICE_BYTES)` into guest linear memory; returns bytes read (`>= 0`), `0` at EOF/`len == 0`, `-1` (`HOST_ERR_NO_FILE`), `-2` (`HOST_ERR_INVALID_ARGS`), or `-3` (`HOST_ERR_IO_OR_LIMIT`).
@@ -472,6 +472,7 @@ Every external JS UI plugin (windows, Top Bar, Settings, `.nom` handlers, file h
    - Under Tauri, frames load immutable `/sandbox` (`GET`/`HEAD` only, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, zero CORS) emitting HTTP CSP:
      `default-src 'none'; script-src 'sha256-<static_loader_digest>' blob:; style-src 'unsafe-inline' blob:; img-src data: blob:; font-src data:; media-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'`
    - HTTP/browser fallback loads a host `blob:` HTML bootstrap (revoked on handshake/teardown) with equivalent `<meta>` SHA-256 CSP (zero `'unsafe-inline'` scripts, zero `'unsafe-eval'`).
+   - **Slim Non-Window Bootstrap & Byte-Bounded Host Caches:** `buildSandboxFrameDocument` / `buildSandboxBootstrapScriptSource` cache separate full (`window`) and slim non-`"window"` bootstrap documents (`top_bar`, `settings`, `nom_block`, `nom_entity`, `file_handler`, `background`), omitting `WindowShell` drawer and transfer controllers from non-window iframes to cut parse time and JS heap usage. Host-side plugin asset text, rewritten module, and module graph caches (`frontend/plugin-host/iframe_assets.js`) use `ByteBoundedLruMap` bounded at `8 MiB` per cache (`MAX_PLUGIN_ASSET_TEXT_CACHE_BYTES`, `MAX_PLUGIN_MODULE_GRAPH_CACHE_BYTES`, `MAX_PLUGIN_REWRITTEN_MODULE_CACHE_BYTES`).
    - Flat zero-reparent BSP projection (`.tile-stage-windows`) hides background workspaces with `visibility: hidden; inert = true` so splits, swaps, maximize, and workspace switches NEVER reload an iframe.
 3. **Authenticated `MessageChannel` Handshake & In-Frame Runtime:**
    - Host passes a fresh 128-bit CSPRNG `#nonce=<hex>` and verifies `event.source === iframe.contentWindow`, `event.origin === "null"`, `protocol === "plugin-bridge/1"`, and exact `nonce`.

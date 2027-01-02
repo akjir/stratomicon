@@ -260,3 +260,230 @@ test("window_shell_drawers avoids synchronous tabs.clientWidth layout reads duri
         "applyGeometry/syncDrawerLayoutMode must pass explicitInnerWidthPx and perform zero synchronous clientWidth reads"
     );
 });
+
+test("WindowShell flicker fixes: excludes IFRAME from lastFocusedDescendant, falls back on CSS-hidden candidate, suppresses programmatic focusin recursion, avoids double drag-zone onFocus, passes preventScroll on overlay drawer focus, syncs stale drawer view ID, and focuses B before blurring A", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    documentObject.defaultView = globalObject;
+    /** @type {Set<object>} */
+    const hiddenByCss = new Set();
+    globalObject.getComputedStyle = (el) => ({
+        display: hiddenByCss.has(el) ? "none" : "block",
+        visibility: "visible",
+    });
+
+    const stageContainer = documentObject.createElement("div");
+    documentObject.body.appendChild(stageContainer);
+
+    const store = createWorkspaceStore({
+        windowTypes: [
+            {
+                default: true,
+                icon: "file-text",
+                id: "demo:panel",
+                mount({ container, windowShell }) {
+                    const iframe = documentObject.createElement("iframe");
+                    const hiddenBtn = documentObject.createElement("button");
+                    container.append(iframe, hiddenBtn);
+                    windowShell.registerDrawerView("left", {
+                        default: true,
+                        icon: "folder",
+                        id: "valid-left",
+                        mount(drawerContainer) {
+                            const drawerBtn = documentObject.createElement("button");
+                            drawerContainer.appendChild(drawerBtn);
+                        },
+                        title: "Valid left",
+                    });
+                },
+                order: 10,
+                pluginId: "demo",
+                title: "Demo",
+                windowMode: "multi",
+            },
+        ],
+    });
+    const winA = store.spawnWindow("demo:panel");
+    const winB = store.spawnWindow("demo:panel");
+    assert.ok(winA && winB);
+
+    /** @type {string[]} */
+    const onFocusCalls = [];
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject,
+        globalObject,
+        onFocusWindow: (windowId) => {
+            onFocusCalls.push(windowId);
+            store.focusWindow(windowId, { switchWorkspace: false });
+        },
+        onKeyboardResizeSplit() {},
+        onResetSplitRatio() {},
+        onSpawnType() {},
+        onStartDrawerResize() {},
+        onStartGutterResize() {},
+        onStartWindowDrag() {},
+        onWindowAction() {},
+        store,
+    });
+    t.after(() => stage.dispose());
+
+    stage.reconcile(
+        { height: 700, width: 1200, x: 0, y: 0 },
+        {
+            breakpoint: "desktop",
+            effectiveMode: "tiled",
+            gapPx: 6,
+            gutterHitPx: 10,
+            headerMode: "pinned",
+            hoverFocusEnabled: false,
+            outerGapPx: 6,
+        }
+    );
+
+    const shellA = stage.getWindowShell(winA.windowId);
+    const shellB = stage.getWindowShell(winB.windowId);
+    assert.ok(shellA && shellB);
+
+    // 1. IFRAME must never be stored in lastFocusedDescendant.
+    const iframeA = shellA.root.querySelector("iframe");
+    assert.ok(iframeA);
+    shellA.root.dispatchEvent({ bubbles: true, target: iframeA, type: "focusin" });
+    onFocusCalls.length = 0;
+    shellA.focusTile();
+    assert.equal(documentObject.activeElement === shellA.root, true, "focusTile must focus root instead of IFRAME");
+    assert.equal(onFocusCalls.length, 0, "programmatic focusTile must suppress recursive onFocus");
+
+    // 2. CSS-hidden lastFocusedDescendant must fall back to root.focus({ preventScroll: true }).
+    const btnA = shellA.root.querySelector(".tile-window-surface button");
+    assert.ok(btnA);
+    btnA.focus();
+    shellA.root.dispatchEvent({ bubbles: true, target: btnA, type: "focusin" });
+    hiddenByCss.add(btnA);
+    /** @type {unknown[]} */
+    const rootFocusOpts = [];
+    const origRootFocus = shellA.root.focus.bind(shellA.root);
+    shellA.root.focus = (opts) => {
+        rootFocusOpts.push(opts);
+        origRootFocus();
+    };
+    shellA.focusTile();
+    assert.equal(documentObject.activeElement === shellA.root, true, "CSS-hidden candidate must fall back to root");
+    assert.deepEqual(rootFocusOpts, [{ preventScroll: true }]);
+
+    // 3. Clicking .tile-window-drag-zone must invoke onFocus at most once (no duplicate bubble call).
+    onFocusCalls.length = 0;
+    const dragZoneB = shellB.root.querySelector(".tile-window-drag-zone");
+    assert.ok(dragZoneB);
+    dragZoneB.dispatchEvent({ bubbles: true, button: 0, clientX: 700, clientY: 12, type: "pointerdown" });
+    assert.equal(onFocusCalls.length, 1, "drag-zone pointerdown must not double-fire onFocus");
+
+    // 4. applyFocusChange moves focus to B BEFORE unfocusing A, and skips blurring A when activeElement already moved to B.
+    shellA.focusTile();
+    /** @type {string[]} */
+    const order = [];
+    let blurACount = 0;
+    const origFocusB = shellB.focusTile.bind(shellB);
+    const origSetFocusedA = shellA.setFocused.bind(shellA);
+    const origRootABlur = shellA.root.blur.bind(shellA.root);
+    shellA.root.blur = () => {
+        blurACount += 1;
+        return origRootABlur();
+    };
+    shellB.focusTile = () => {
+        order.push("focus:B");
+        return origFocusB();
+    };
+    shellA.setFocused = (focused) => {
+        if (!focused) {
+            order.push("unfocus:A");
+        }
+        return origSetFocusedA(focused);
+    };
+    const applied = stage.applyFocusChange(winA.windowId, winB.windowId, { focusNewTile: true });
+    assert.equal(applied, true);
+    assert.deepEqual(order, ["focus:B", "unfocus:A"]);
+    assert.equal(blurACount, 0, "A must not blur after focus already landed on B");
+    assert.equal(documentObject.activeElement === shellB.root, true, "focus must land on B without falling to body");
+
+    // 5. Overlay drawer focus passes { preventScroll: true } and stale activeLeftViewId syncs via onDrawerStateChange.
+    /** @type {Array<Record<string, unknown>>} */
+    const drawerChanges = [];
+    const narrowShell = createWindowShell({
+        callbacks: {
+            onClose() {},
+            onDrawerStateChange: (_id, patch) => drawerChanges.push(patch),
+            onFocus() {},
+            onOpenActionMenu() {},
+            onStartDrawerResize() {},
+            onStartWindowDrag() {},
+            onToggleMaximize() {},
+            onUpdateMeta() {},
+        },
+        documentObject,
+        record: {
+            badge: null,
+            dirty: false,
+            drawerState: {
+                activeBottomViewId: null,
+                activeLeftViewId: "stale-removed-view",
+                activeRightViewId: null,
+                bottomHeightPx: 180,
+                bottomOpen: false,
+                leftOpen: true,
+                leftWidthPx: 228,
+                rightOpen: false,
+                rightWidthPx: 236,
+            },
+            icon: "file-text",
+            pluginId: "demo",
+            subtitle: "",
+            title: "Narrow",
+            typeId: "demo:panel",
+            windowId: "win-narrow",
+            workspaceId: 1,
+        },
+    });
+    t.after(() => narrowShell.dispose());
+    /** @type {unknown[]} */
+    const drawerFocusOpts = [];
+    narrowShell.windowShellApi.registerDrawerView("left", {
+        default: true,
+        icon: "folder",
+        id: "valid-view",
+        mount(drawerContainer) {
+            const input = documentObject.createElement("button");
+            const origFocus = input.focus.bind(input);
+            input.focus = (opts) => {
+                drawerFocusOpts.push(opts);
+                origFocus();
+            };
+            drawerContainer.appendChild(input);
+        },
+        title: "Valid",
+    });
+    assert.equal(
+        drawerChanges.some((patch) => patch.activeLeftViewId === "valid-view"),
+        true,
+        "stale activeLeftViewId must sync back via onDrawerStateChange"
+    );
+    documentObject.body.appendChild(narrowShell.root);
+    narrowShell.applyGeometry({ height: 500, width: 420, x: 0, y: 0 }, { headerMode: "pinned", isMaximized: false });
+    const leftDrawerRoot = narrowShell.root.querySelector(".tile-drawer-left");
+    assert.ok(leftDrawerRoot);
+    for (const button of leftDrawerRoot.querySelectorAll("button")) {
+        const origFocus = button.focus.bind(button);
+        button.focus = (opts) => {
+            drawerFocusOpts.push(opts);
+            origFocus();
+        };
+    }
+    narrowShell.focusTile();
+    narrowShell.toggleDrawer("left", false);
+    narrowShell.toggleDrawer("left", true);
+    assert.equal(
+        drawerFocusOpts.some((opt) => opt && typeof opt === "object" && /** @type {any} */ (opt).preventScroll === true),
+        true,
+        "overlay drawer focus must pass { preventScroll: true }"
+    );
+});

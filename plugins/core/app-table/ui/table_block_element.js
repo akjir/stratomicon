@@ -177,6 +177,7 @@ class TableBlockController {
                 documentObject,
                 initialFocusHint: nom.focusHint ?? null,
                 initialModel,
+                log: this.#context?.log ?? null,
                 nom,
                 onModelChange: (nextModel) => {
                     const baseBlock = this.#latestBlock ?? block;
@@ -251,17 +252,6 @@ class TableBlockController {
         const table = documentObject.createElement("table");
         table.className = "table-block-table";
 
-        const startCellEdit = (event, section, rowIndex, colIndex) => {
-            if (nom.readOnly || isInteractiveTarget(event.target, container)) {
-                return;
-            }
-            if (typeof nom.hasSelectedText === "function" && nom.hasSelectedText()) {
-                return;
-            }
-            event.stopPropagation();
-            nom.onStartEdit?.({ col: colIndex, row: rowIndex, section });
-        };
-
         if (model.hasHeader) {
             const thead = documentObject.createElement("thead");
             const tr = documentObject.createElement("tr");
@@ -271,14 +261,14 @@ class TableBlockController {
                 th.scope = "col";
                 th.className = alignment === "right" ? "table-block-th skit-tabular" : "table-block-th";
                 th.setAttribute("data-align", alignment);
+                th.setAttribute("data-cell-section", "header");
+                th.setAttribute("data-cell-row", "0");
+                th.setAttribute("data-cell-col", String(col));
                 const cellText = model.header[col] ?? "";
                 if (cellText.length > 0) {
                     appendRenderedCellText(documentObject, nom, th, cellText);
                 } else {
                     th.textContent = "\u00A0";
-                }
-                if (!nom.readOnly) {
-                    restingScope.on(th, "click", (event) => startCellEdit(event, "header", 0, col));
                 }
                 tr.appendChild(th);
             }
@@ -295,22 +285,36 @@ class TableBlockController {
                 const td = documentObject.createElement("td");
                 td.className = alignment === "right" ? "table-block-td skit-tabular" : "table-block-td";
                 td.setAttribute("data-align", alignment);
+                td.setAttribute("data-cell-section", "body");
+                td.setAttribute("data-cell-row", String(rowIndex));
+                td.setAttribute("data-cell-col", String(col));
                 const cellText = row[col] ?? "";
                 if (cellText.length > 0) {
                     appendRenderedCellText(documentObject, nom, td, cellText);
                 } else {
                     td.textContent = "\u00A0";
                 }
-                if (!nom.readOnly) {
-                    restingScope.on(td, "click", (event) =>
-                        startCellEdit(event, "body", rowIndex, col)
-                    );
-                }
                 tr.appendChild(td);
             }
             tbody.appendChild(tr);
         }
         table.appendChild(tbody);
+        if (!nom.readOnly) {
+            restingScope.on(table, "click", (event) => {
+                if (isInteractiveTarget(event.target, container)) {
+                    return;
+                }
+                if (typeof nom.hasSelectedText === "function" && nom.hasSelectedText()) {
+                    return;
+                }
+                const cell = findRestingTableCell(event.target, table);
+                if (cell === null) {
+                    return;
+                }
+                event.stopPropagation();
+                nom.onStartEdit?.(cell);
+            });
+        }
         scrollWrap.appendChild(table);
         container.appendChild(scrollWrap);
         this.#host.replaceChildren(container);
@@ -426,6 +430,29 @@ function createElementScope(ui, parentSignal) {
         },
         signal: controller.signal,
     };
+}
+
+/**
+ * Resolves the clicked resting table cell coordinates by walking up to `table`.
+ * @param {EventTarget | null} target Click target node.
+ * @param {HTMLTableElement} table Enclosing resting table element.
+ * @returns {{ col: number, row: number, section: "body" | "header" } | null}
+ */
+function findRestingTableCell(target, table) {
+    let current = /** @type {Node | null} */ (target);
+    while (current && current !== table) {
+        const element = /** @type {HTMLElement} */ (current);
+        const section = element.getAttribute?.("data-cell-section");
+        if (section === "header" || section === "body") {
+            const row = Number.parseInt(element.getAttribute("data-cell-row") ?? "", 10);
+            const col = Number.parseInt(element.getAttribute("data-cell-col") ?? "", 10);
+            if (Number.isSafeInteger(row) && row >= 0 && Number.isSafeInteger(col) && col >= 0) {
+                return { col, row, section };
+            }
+        }
+        current = current.parentNode ?? null;
+    }
+    return null;
 }
 
 /**

@@ -351,12 +351,26 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
         await app.ready;
         await settleSandboxMessages(25);
 
-        // Core plugin settings merge alphabetically into normal Settings, not Plugin options.
+        // Core plugin settings appear under the dedicated Core plugins nav section, separate from Plugin options.
         const coreNavList = doc.getElementById("settings-core-nav-list");
+        const corePluginsNavList = doc.getElementById("settings-core-plugins-nav-list");
         const pluginNavList = doc.getElementById("settings-plugin-nav-list");
         assert.deepEqual(
             coreNavList.childNodes.map((node) => node.textContent),
-            ["Appearance", "Backups", "Context menu", "File handling", "Local server", "Plugins"]
+            [
+                "Appearance",
+                "Vault & storage",
+                "Files & links",
+                "Context menu",
+                "Actions",
+                "Local server",
+                "Plugins",
+            ]
+        );
+        assert.equal(doc.getElementById("settings-core-plugins-nav-section").hidden, false);
+        assert.deepEqual(
+            corePluginsNavList.childNodes.map((node) => node.textContent),
+            ["Backups"]
         );
         assert.equal(doc.getElementById("settings-plugin-nav-section").hidden, false);
         assert.deepEqual(
@@ -423,14 +437,35 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
         assert.equal(doc.getElementById("settings-pane-appearance").hidden, false);
         assert.deepEqual(
             coreNavList.childNodes.map((node) => node.textContent),
-            ["Appearance", "Backups", "Context menu", "File handling", "Local server", "Plugins"]
+            [
+                "Appearance",
+                "Vault & storage",
+                "Files & links",
+                "Context menu",
+                "Actions",
+                "Local server",
+                "Plugins",
+            ]
+        );
+        assert.deepEqual(
+            corePluginsNavList.childNodes.map((node) => node.textContent),
+            ["Backups"]
         );
 
-        // Disposing Core Backups restores the built-in Settings tabs cleanly.
+        // Disposing Core Backups hides the Core plugins section while preserving built-in tabs cleanly.
         disposeCoreSettings();
+        assert.equal(doc.getElementById("settings-core-plugins-nav-section").hidden, true);
         assert.deepEqual(
             coreNavList.childNodes.map((node) => node.textContent),
-            ["Appearance", "Context menu", "File handling", "Local server", "Plugins"]
+            [
+                "Appearance",
+                "Vault & storage",
+                "Files & links",
+                "Context menu",
+                "Actions",
+                "Local server",
+                "Plugins",
+            ]
         );
     } finally {
         app.dispose();

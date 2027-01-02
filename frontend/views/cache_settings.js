@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM `Application cache` settings section rendered inside `Settings -> File handling`
+ * Safe-DOM `Application cache` settings section rendered inside `Settings -> Vault & storage`
  * displaying live persistent (`LOCAL_CACHE`) and session-ephemeral (`LOCAL_TEMP`) disk usage
  * alongside immediate `Clear persistent cache` and `Clear session temp` controls.
  */

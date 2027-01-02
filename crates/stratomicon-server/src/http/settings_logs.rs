@@ -21,7 +21,7 @@ use stratomicon_protocol::{
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson, BoundedOptionalJson, EmptyJsonObject};
+use super::middleware::{BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request wrapper for `POST /api/logs/event`.
 #[derive(Deserialize)]
@@ -153,28 +153,24 @@ async fn handle_clear_logs(
     BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let snapshot = run_blocking(move || Ok(state.core().clear_logs()?)).await?;
-    middleware::log_debug("core", "Handled POST /api/logs/clear.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `GET /api/diagnostics/lock-telemetry` without locking `CoreApi`.
 async fn handle_get_lock_telemetry(State(state): State<ServerState>) -> Response {
     let snapshot = state.core().lock_telemetry_snapshot();
-    middleware::log_debug("core", "Handled GET /api/diagnostics/lock-telemetry.");
     Json(snapshot).into_response()
 }
 
 /// Handles `GET /api/logs`.
 async fn handle_get_logs(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let snapshot = run_blocking(move || Ok(state.core().get_logs()?)).await?;
-    middleware::log_debug("core", "Handled GET /api/logs.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `GET /api/settings`.
 async fn handle_get_settings(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let snapshot = run_blocking(move || Ok(state.core().get_settings()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/settings.");
     Ok(Json(snapshot).into_response())
 }
 
@@ -333,7 +329,6 @@ async fn handle_plugin_settings_get(
     BoundedJson(payload): BoundedJson<PluginSettingsGetRequestDto>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().plugin_settings_get(payload)?)).await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/settings/get.");
     Ok(Json(result).into_response())
 }
 
@@ -344,7 +339,6 @@ async fn handle_plugin_settings_remove(
 ) -> Result<Response, ServerError> {
     state.ensure_settings_option_mutation_allowed(&payload.scope, &payload.key)?;
     let snapshot = run_blocking(move || Ok(state.core().plugin_settings_remove(payload)?)).await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/settings/remove.");
     Ok(Json(snapshot).into_response())
 }
 
@@ -355,7 +349,6 @@ async fn handle_plugin_settings_set(
 ) -> Result<Response, ServerError> {
     state.ensure_settings_option_mutation_allowed(&payload.scope, &payload.key)?;
     let snapshot = run_blocking(move || Ok(state.core().plugin_settings_set(payload)?)).await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/settings/set.");
     Ok(Json(snapshot).into_response())
 }
 
@@ -367,7 +360,6 @@ async fn handle_plugin_settings_set_batch(
     state.ensure_settings_batch_mutation_allowed(&payload.scope, &payload.entries)?;
     let snapshot =
         run_blocking(move || Ok(state.core().plugin_settings_set_batch(payload)?)).await?;
-    middleware::log_debug("plugin", "Handled POST /api/plugins/settings/set-batch.");
     Ok(Json(snapshot).into_response())
 }
 
@@ -377,10 +369,6 @@ async fn handle_reset_lock_telemetry(
     BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Response {
     let snapshot = state.core().reset_lock_telemetry();
-    middleware::log_debug(
-        "core",
-        "Handled POST /api/diagnostics/lock-telemetry/reset.",
-    );
     Json(snapshot).into_response()
 }
 
@@ -390,7 +378,6 @@ async fn handle_settings_get(
     BoundedJson(payload): BoundedJson<SettingsGetRequestDto>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().settings_get(payload)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/settings/get.");
     Ok(Json(result).into_response())
 }
 
@@ -401,7 +388,6 @@ async fn handle_settings_remove(
 ) -> Result<Response, ServerError> {
     state.ensure_settings_option_mutation_allowed(&payload.scope, &payload.key)?;
     let snapshot = run_blocking(move || Ok(state.core().settings_remove(payload)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/settings/remove.");
     Ok(Json(snapshot).into_response())
 }
 
@@ -412,7 +398,6 @@ async fn handle_settings_reset_scope(
 ) -> Result<Response, ServerError> {
     state.ensure_settings_scope_reset_allowed(&payload.scope)?;
     let snapshot = run_blocking(move || Ok(state.core().settings_reset_scope(payload)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/settings/reset-scope.");
     Ok(Json(snapshot).into_response())
 }
 
@@ -423,7 +408,6 @@ async fn handle_settings_set(
 ) -> Result<Response, ServerError> {
     state.ensure_settings_option_mutation_allowed(&payload.scope, &payload.key)?;
     let snapshot = run_blocking(move || Ok(state.core().settings_set(payload)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/settings/set.");
     Ok(Json(snapshot).into_response())
 }
 
@@ -434,6 +418,5 @@ async fn handle_settings_set_batch(
 ) -> Result<Response, ServerError> {
     state.ensure_settings_batch_mutation_allowed(&payload.scope, &payload.entries)?;
     let snapshot = run_blocking(move || Ok(state.core().settings_set_batch(payload)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/settings/set-batch.");
     Ok(Json(snapshot).into_response())
 }

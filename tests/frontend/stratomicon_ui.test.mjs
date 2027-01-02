@@ -797,9 +797,19 @@ test("overlay_service works without shell, uses actionId/defaultFocus/note, alig
     );
     const keepBothBtn = doc.body.querySelector('[data-skit-choice="rename"]');
     const replaceBtn = doc.body.querySelector('[data-skit-choice="replace"]');
-    const applyAllCheckbox = doc.body.querySelector("[data-skit-choice-apply-all]");
-    assert.equal(doc.activeElement, keepBothBtn);
-    applyAllCheckbox.checked = true;
+    const applyAllToggle = doc.body.querySelector("[data-skit-choice-apply-all]");
+    assert.equal(doc.activeElement === keepBothBtn, true);
+    assert.ok(applyAllToggle, "choose() must render apply-to-all toggle switch");
+    assert.equal(applyAllToggle.getAttribute("role"), "switch");
+    assert.equal(applyAllToggle.classList.contains("skit-toggle"), true);
+    assert.equal(applyAllToggle.getAttribute("aria-checked"), "false");
+    assert.equal(
+        doc.body.querySelector('input[type="checkbox"]') === null,
+        true,
+        "choose() must not render raw checkbox"
+    );
+    applyAllToggle.click();
+    assert.equal(applyAllToggle.getAttribute("aria-checked"), "true");
     replaceBtn.click();
     assert.deepEqual(await choicePromise, { actionId: "replace", applyToAll: true });
     assert.equal(overlay.isModalOpen(), false);
@@ -3300,4 +3310,87 @@ test("stratomicon-ui.css transitions .skit-progress-fill with composite-only tra
     assert.equal(block.includes("transform-origin: left center;"), true);
     assert.equal(block.includes("transition: transform 140ms ease, background-color 140ms ease;"), true);
     assert.equal(block.includes("transition: width"), false);
+});
+
+test("defineNomElement exposes trimMemory() delegating to mounted handle and spec hook while isolating errors and disconnect", () => {
+    const doc = createMockDocument();
+    const fakeGlobal = {
+        HTMLElement: doc.createElement("div").constructor,
+        customElements: doc.customElements,
+    };
+    const calls = [];
+    let shouldThrowMounted = false;
+    const defined = STRATOMICON_UI.dom.defineNomElement(
+        "strat-test-trim-el",
+        {
+            mount(_host, context) {
+                return {
+                    dispose() {
+                        calls.push("dispose");
+                    },
+                    trimMemory() {
+                        calls.push(`mounted:${context.pluginId}`);
+                        if (shouldThrowMounted) {
+                            throw new Error("mounted-trim-fail");
+                        }
+                    },
+                };
+            },
+            trimMemory(_host, context) {
+                calls.push(`spec:${context.pluginId}`);
+            },
+        },
+        fakeGlobal
+    );
+    assert.equal(defined, true);
+
+    const element = doc.createElement("strat-test-trim-el");
+    assert.equal(typeof element.trimMemory, "function");
+
+    // Calling trimMemory before setPluginContext is a safe no-op.
+    element.trimMemory();
+    assert.deepEqual(calls, []);
+
+    const abortController = new AbortController();
+    element.setPluginContext({ pluginId: "ext-trim-test", signal: abortController.signal });
+    element.trimMemory();
+    assert.deepEqual(calls, ["mounted:ext-trim-test", "spec:ext-trim-test"]);
+
+    // Error thrown by mounted.trimMemory must not block spec.trimMemory.
+    calls.length = 0;
+    shouldThrowMounted = true;
+    element.trimMemory();
+    assert.deepEqual(calls, ["mounted:ext-trim-test", "spec:ext-trim-test"]);
+
+    // After disconnectedCallback, trimMemory is a safe no-op.
+    calls.length = 0;
+    element.disconnectedCallback();
+    element.trimMemory();
+    assert.deepEqual(calls, ["dispose"]);
+});
+
+test("overlay.choose toggles apply-to-all via switch label click and renders zero raw checkboxes", async () => {
+    const doc = createMockDocument();
+    const overlay = createOverlayService({
+        documentObject: doc,
+        globalObject: { innerHeight: 800, innerWidth: 1200 },
+    });
+    const promise = overlay.choose({
+        applyToAllLabel: "Apply to all conflicts",
+        choices: [
+            { id: "overwrite", label: "Overwrite", variant: "primary" },
+            { id: "skip", label: "Skip" },
+        ],
+        title: "Conflict",
+    });
+    assert.equal(doc.body.querySelector('input[type="checkbox"]') === null, true);
+    const labelInfo = doc.body.querySelector(".skit-choice-apply-all .skit-toggle-info");
+    const toggleBtn = doc.body.querySelector("[data-skit-choice-apply-all]");
+    assert.ok(labelInfo);
+    assert.ok(toggleBtn);
+    labelInfo.click();
+    assert.equal(toggleBtn.getAttribute("aria-checked"), "true");
+    doc.body.querySelector('[data-skit-choice="overwrite"]').click();
+    assert.deepEqual(await promise, { actionId: "overwrite", applyToAll: true });
+    overlay.dispose();
 });

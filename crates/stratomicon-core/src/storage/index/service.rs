@@ -23,6 +23,7 @@ use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
 use crate::error::CoreError;
 use crate::fs_util::{read_regular_file_bounded_utf8, rename_with_retry, FileStatSignature};
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction};
+use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::query_engine::{QueryResult, VaultQuery};
 use crate::revision::Revision;
@@ -100,6 +101,7 @@ pub(crate) struct IndexService {
     index: Option<VaultIndex>,
     #[cfg(test)]
     injected_fault: Option<InjectedIndexFault>,
+    log_queue: Option<DeferredLogQueue>,
     read_pool: Arc<IndexReadPool>,
     vault_root: PathBuf,
 }
@@ -118,6 +120,7 @@ impl IndexService {
             &state_dir,
             registry,
             Arc::new(PathExclusionSet::empty()),
+            None,
         )
     }
 
@@ -138,15 +141,22 @@ impl IndexService {
         state_dir: &Path,
         registry: &CompiledRegistry,
         exclusions: Arc<PathExclusionSet>,
+        log_queue: Option<&DeferredLogQueue>,
     ) -> (Self, StartupRecoveryOutcome) {
+        let trace_span = log_queue.map(DeferredLogQueue::start_trace_span);
         cleanup_orphaned_staging_files(state_dir);
         let database_path = state_dir.join(INDEX_FILE_NAME);
         let ledger_path = recovery_ledger_path(state_dir);
 
-        match RecoveryLedgerState::load(&ledger_path) {
-            RecoveryLedgerLoadOutcome::Clean => {
-                Self::open_case_a_clean(vault_root, state_dir, database_path, registry, exclusions)
-            }
+        let (service, outcome) = match RecoveryLedgerState::load(&ledger_path) {
+            RecoveryLedgerLoadOutcome::Clean => Self::open_case_a_clean(
+                vault_root,
+                state_dir,
+                database_path,
+                registry,
+                exclusions,
+                log_queue.cloned(),
+            ),
             RecoveryLedgerLoadOutcome::Loaded(ledger)
                 if !ledger.rebuilding && !ledger.full_rebuild_required =>
             {
@@ -157,6 +167,7 @@ impl IndexService {
                     ledger,
                     registry,
                     exclusions,
+                    log_queue.cloned(),
                 )
             }
             RecoveryLedgerLoadOutcome::Loaded(_) => Self::open_case_c_full_rebuild(
@@ -165,6 +176,7 @@ impl IndexService {
                 database_path,
                 registry,
                 exclusions,
+                log_queue.cloned(),
                 "Recovered from interrupted SQLite index rebuild.".to_owned(),
             ),
             RecoveryLedgerLoadOutcome::Corrupt(reason) => Self::open_case_c_full_rebuild(
@@ -173,9 +185,29 @@ impl IndexService {
                 database_path,
                 registry,
                 exclusions,
+                log_queue.cloned(),
                 reason,
             ),
+        };
+        if let (Some(queue), Some(span)) = (log_queue, trace_span) {
+            let action = outcome.action.as_str();
+            let status = outcome.health.status.as_str();
+            span.finish_with(|elapsed_us, formatted_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "index.open_recovery",
+                    None,
+                    |fields| {
+                        fields.insert("action".to_owned(), action.to_owned());
+                        fields.insert("duration_ms".to_owned(), formatted_ms);
+                        fields.insert("duration_us".to_owned(), elapsed_us.to_string());
+                        fields.insert("status".to_owned(), status.to_owned());
+                    },
+                );
+            });
         }
+        (service, outcome)
     }
 
     /// Replaces the compiled vault-level path exclusion matcher used by future syncs and repairs.
@@ -227,6 +259,10 @@ impl IndexService {
         query: &VaultQuery,
         registry: &CompiledRegistry,
     ) -> Result<QueryResult, CoreError> {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         let health_status = self.health.status();
         if matches!(
             health_status,
@@ -234,8 +270,28 @@ impl IndexService {
         ) {
             return Err(CoreError::IndexDegraded);
         }
-        self.require_index()?
-            .execute_vault_query(query, registry, health_status)
+        let result = self
+            .require_index()?
+            .execute_vault_query(query, registry, health_status)?;
+        if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+            let returned_items = result.items.len();
+            let total_count = result.total_count;
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "index.query",
+                    None,
+                    |fields| {
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("returned_items".to_owned(), returned_items.to_string());
+                        fields.insert("total_count".to_owned(), total_count.to_string());
+                    },
+                );
+            });
+        }
+        Ok(result)
     }
 
     /// Lists all indexed `(entity_id, relative_path)` rows whose normalized path matches
@@ -447,6 +503,20 @@ impl IndexService {
         self.require_index()?.list_entity_path_metadata()
     }
 
+    /// Lists lightweight `(relative_path, id, directive)` metadata strictly for `relative_paths`
+    /// using chunked `IN (?, ...)` lookups on `UNIQUE(relative_path)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn list_entity_path_metadata_for_paths(
+        &self,
+        relative_paths: &[&str],
+    ) -> Result<Vec<EntityPathMetadata>, CoreError> {
+        self.require_index()?
+            .list_entity_path_metadata_for_paths(relative_paths)
+    }
+
     /// Lists lightweight `(relative_path, id, directive)` metadata for indexed `.nom` entities
     /// nested under `folder_prefix`.
     ///
@@ -512,6 +582,7 @@ impl IndexService {
             rulesets,
             Arc::clone(&self.exclusions),
         )
+        .with_log_queue(self.log_queue.clone())
     }
 
     /// Validates `entity_id` syntax and returns its indexed relative path or [`CoreError::EntityNotFound`].
@@ -630,12 +701,14 @@ impl IndexService {
         registry: &CompiledRegistry,
     ) -> Result<(IndexStats, Option<IndexHealthSnapshot>), CoreError> {
         let exclusions = Arc::clone(&self.exclusions);
+        let log_queue = self.log_queue.clone();
         let mut stats = self
             .require_index_mut()?
             .rebuild_from_vault_directory_with_exclusions(
                 vault_root,
                 registry,
                 exclusions.as_ref(),
+                log_queue.as_ref(),
             )?;
         let health_change = self.health.mark_current();
         if self.health.status() == IndexHealthStatus::Degraded {
@@ -651,7 +724,21 @@ impl IndexService {
     pub(crate) fn prepare_for_close(&mut self) {
         self.read_pool.close_and_drain();
         if let Some(index) = self.index.as_mut() {
-            let _ = index.trim_memory();
+            if let Err(error) = index.trim_memory() {
+                if let Some(queue) = self.log_queue.as_ref() {
+                    let reason = sanitize_index_error(&error);
+                    queue.record_lazy(
+                        LogLevel::Warn,
+                        LogSubsystem::Index,
+                        "index.trim_memory_failed",
+                        Some("Best-effort SQLite index trim failed during vault close."),
+                        |fields| {
+                            fields.insert("context".to_owned(), "close".to_owned());
+                            fields.insert("reason".to_owned(), reason);
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -745,7 +832,8 @@ impl IndexService {
         }
 
         if let Some(index) = self.index.as_ref() {
-            if index.check_integrity().is_err() {
+            if let Err(error) = index.check_integrity() {
+                self.log_repair_escalation("integrity_check_failed", Some(&error));
                 return self.execute_full_rebuild_with_transitions(registry, &mut on_transition);
             }
         }
@@ -764,7 +852,10 @@ impl IndexService {
                     stats,
                 })
             }
-            Err(_) => self.execute_full_rebuild_with_transitions(registry, &mut on_transition),
+            Err(error) => {
+                self.log_repair_escalation("targeted_repair_failed", Some(&error));
+                self.execute_full_rebuild_with_transitions(registry, &mut on_transition)
+            }
         }
     }
 
@@ -788,6 +879,10 @@ impl IndexService {
     where
         F: FnOnce(&mut VaultIndex) -> Result<T, CoreError>,
     {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         if self.database_path != database_path {
             return Err(CoreError::StaleVaultEpoch);
         }
@@ -877,6 +972,21 @@ impl IndexService {
                     let index_available =
                         self.index.is_some() && self.health.status() != IndexHealthStatus::Degraded;
                     drain_guard.finish(index_available, self.health.snapshot());
+                    if let (Some(queue), Some(span)) = (self.log_queue.as_ref(), trace_span) {
+                        span.finish_with(|duration_us, duration_ms| {
+                            queue.record_lazy(
+                                LogLevel::Trace,
+                                LogSubsystem::Index,
+                                "index.swap",
+                                None,
+                                |fields| {
+                                    fields.insert("duration_ms".to_owned(), duration_ms);
+                                    fields
+                                        .insert("duration_us".to_owned(), duration_us.to_string());
+                                },
+                            );
+                        });
+                    }
                     Ok((value, health_change))
                 }
                 Err(error) => {
@@ -935,15 +1045,38 @@ impl IndexService {
         vault_root: &Path,
         registry: &CompiledRegistry,
     ) -> Result<(IndexStats, bool), CoreError> {
+        let trace_span = self
+            .log_queue
+            .as_ref()
+            .map(DeferredLogQueue::start_trace_span);
         let exclusions = Arc::clone(&self.exclusions);
+        let log_queue = self.log_queue.clone();
         let (mut stats, changed) = self
             .require_index_mut()?
             .sync_from_vault_directory_reporting_changes(
                 vault_root,
                 registry,
                 exclusions.as_ref(),
+                log_queue.as_ref(),
             )?;
         stats.index_status = self.health.status();
+        if let (Some(queue), Some(span)) = (log_queue.as_ref(), trace_span) {
+            let entity_count = stats.entity_count;
+            span.finish_with(|duration_us, duration_ms| {
+                queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "index.sync",
+                    None,
+                    |fields| {
+                        fields.insert("changed".to_owned(), changed.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("entity_count".to_owned(), entity_count.to_string());
+                    },
+                );
+            });
+        }
         Ok((stats, changed))
     }
 
@@ -955,7 +1088,23 @@ impl IndexService {
     /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
     pub(crate) fn trim_memory(&mut self) -> Result<(), CoreError> {
         self.read_pool.clear_idle();
-        self.require_index_mut()?.trim_memory()
+        let result = self.require_index_mut()?.trim_memory();
+        if let Err(ref error) = result {
+            if let Some(queue) = self.log_queue.as_ref() {
+                let reason = sanitize_index_error(error);
+                queue.record_lazy(
+                    LogLevel::Warn,
+                    LogSubsystem::Index,
+                    "index.trim_memory_failed",
+                    Some("SQLite index trim_memory failed."),
+                    |fields| {
+                        fields.insert("context".to_owned(), "trim_memory".to_owned());
+                        fields.insert("reason".to_owned(), reason);
+                    },
+                );
+            }
+        }
+        result
     }
 
     /// Inserts or replaces a single entity, its fields, block tree, and extracted links atomically.
@@ -1110,24 +1259,43 @@ impl IndexService {
 
     // --- Internal startup recovery, targeted repair, and rebuild escalation helpers ---
 
-    /// Case A startup path: no recovery ledger -> verify `SQLite` integrity and run incremental sync,
-    /// escalating automatically to Case C full staging rebuild on corruption or open failure.
+    /// Case A startup path: no recovery ledger -> build fresh missing databases directly through
+    /// ephemeral staging bulk mode (skipping WAL amplification and index drop/recreate), or verify
+    /// existing `SQLite` integrity and run incremental sync, escalating automatically to Case C
+    /// full staging rebuild on corruption or open failure.
     fn open_case_a_clean(
         vault_root: &Path,
         state_dir: &Path,
         database_path: PathBuf,
         registry: &CompiledRegistry,
         exclusions: Arc<PathExclusionSet>,
+        log_queue: Option<DeferredLogQueue>,
     ) -> (Self, StartupRecoveryOutcome) {
-        let open_result = VaultIndex::open(&database_path).and_then(|mut index| {
-            index.check_integrity()?;
-            let _ = index.sync_from_vault_directory_with_exclusions(
+        let is_missing_fresh_db = matches!(
+            fs::symlink_metadata(&database_path),
+            Err(error) if error.kind() == ErrorKind::NotFound
+        );
+        let open_result = if is_missing_fresh_db {
+            Self::open_fresh_staging_bulk(
                 vault_root,
+                state_dir,
+                &database_path,
                 registry,
                 exclusions.as_ref(),
-            )?;
-            Ok(index)
-        });
+                log_queue.as_ref(),
+            )
+        } else {
+            VaultIndex::open(&database_path).and_then(|mut index| {
+                let _ = index.check_integrity_and_sync_from_vault_directory_only(
+                    vault_root,
+                    registry,
+                    exclusions.as_ref(),
+                    log_queue.as_ref(),
+                )?;
+                index.shrink_memory();
+                Ok(index)
+            })
+        };
         match open_result {
             Ok(index) => {
                 let health = IndexHealthTracker::new(state_dir);
@@ -1145,6 +1313,7 @@ impl IndexService {
                         index: Some(index),
                         #[cfg(test)]
                         injected_fault: None,
+                        log_queue,
                         read_pool,
                         vault_root: vault_root.to_path_buf(),
                     },
@@ -1162,6 +1331,7 @@ impl IndexService {
                     state_dir,
                     database_path,
                     exclusions,
+                    log_queue,
                     sanitize_index_error(&error),
                 )
             }
@@ -1171,9 +1341,44 @@ impl IndexService {
                 database_path,
                 registry,
                 exclusions,
+                log_queue,
                 sanitize_index_error(&error),
             ),
         }
+    }
+
+    /// Cold-builds a brand-new `SQLite` index in ephemeral bulk mode (`journal_mode = OFF`,
+    /// `synchronous = OFF`, deferred secondary indexes) and atomically renames it into place.
+    fn open_fresh_staging_bulk(
+        vault_root: &Path,
+        state_dir: &Path,
+        database_path: &Path,
+        registry: &CompiledRegistry,
+        exclusions: &PathExclusionSet,
+        log_queue: Option<&DeferredLogQueue>,
+    ) -> Result<VaultIndex, CoreError> {
+        validate_sqlite_database_paths(database_path, true, false)?;
+        let sequence = next_staging_sequence();
+        let staging_path = state_dir.join(format!(
+            "rebuild-staging-{}-{sequence}.sqlite3",
+            process::id()
+        ));
+        cleanup_sqlite_files(&staging_path);
+        let build_result = (|| -> Result<VaultIndex, CoreError> {
+            let mut staging_index = VaultIndex::open_staging_bulk(&staging_path)?;
+            staging_index
+                .rebuild_staging_bulk_no_stats(vault_root, registry, exclusions, log_queue)?;
+            staging_index.finalize_for_rename()?;
+            rename_with_retry(&staging_path, database_path)?;
+            remove_sqlite_sidecar_files(database_path)?;
+            let opened = VaultIndex::open(database_path)?;
+            opened.shrink_memory();
+            Ok(opened)
+        })();
+        if build_result.is_err() {
+            cleanup_sqlite_files(&staging_path);
+        }
+        build_result
     }
 
     /// Case B startup path: dirty recovery ledger without rebuild flag -> run targeted single-file
@@ -1186,6 +1391,7 @@ impl IndexService {
         ledger: RecoveryLedgerState,
         registry: &CompiledRegistry,
         exclusions: Arc<PathExclusionSet>,
+        log_queue: Option<DeferredLogQueue>,
     ) -> (Self, StartupRecoveryOutcome) {
         let open_result = VaultIndex::open(&database_path).and_then(|index| {
             index.check_integrity()?;
@@ -1202,6 +1408,7 @@ impl IndexService {
                     state_dir,
                     database_path,
                     exclusions,
+                    log_queue,
                     sanitize_index_error(&error),
                 );
             }
@@ -1212,6 +1419,7 @@ impl IndexService {
                     database_path,
                     registry,
                     exclusions,
+                    log_queue,
                     sanitize_index_error(&error),
                 );
             }
@@ -1224,6 +1432,7 @@ impl IndexService {
                 database_path,
                 registry,
                 exclusions,
+                log_queue,
                 "Active rulesets or vault exclusions changed while pending index recovery entries existed.".to_owned(),
             );
         }
@@ -1246,6 +1455,7 @@ impl IndexService {
             index: Some(index),
             #[cfg(test)]
             injected_fault: None,
+            log_queue,
             read_pool,
             vault_root: vault_root.to_path_buf(),
         };
@@ -1255,36 +1465,41 @@ impl IndexService {
                 let _ = service.sync_from_vault_directory(vault_root, registry)?;
                 Ok(repaired_paths)
             });
-        if let Ok(repaired_paths) = case_b_outcome {
-            let _ = service.health.mark_current();
-            service.sync_read_pool_state();
-            let snapshot = service.health.snapshot();
-            let outcome = StartupRecoveryOutcome {
-                action: IndexRepairAction::SingleFileRepair,
-                diagnostic: Some(format!(
-                    "Recovered {} pending index path(s) on vault open.",
-                    repaired_paths.len()
-                )),
-                had_recovery_or_degradation: true,
-                health: snapshot,
-            };
-            (service, outcome)
-        } else {
-            let mut outcome_diagnostic =
-                "Targeted startup repair failed; escalated to full index rebuild.".to_owned();
-            if let Err(rebuild_error) =
-                service.execute_full_rebuild_with_transitions(registry, &mut |_| {})
-            {
-                outcome_diagnostic = sanitize_index_error(&rebuild_error);
+        match case_b_outcome {
+            Ok(repaired_paths) => {
+                let _ = service.health.mark_current();
+                service.sync_read_pool_state();
+                let snapshot = service.health.snapshot();
+                let outcome = StartupRecoveryOutcome {
+                    action: IndexRepairAction::SingleFileRepair,
+                    diagnostic: Some(format!(
+                        "Recovered {} pending index path(s) on vault open.",
+                        repaired_paths.len()
+                    )),
+                    had_recovery_or_degradation: true,
+                    health: snapshot,
+                };
+                (service, outcome)
             }
-            let snapshot = service.health.snapshot();
-            let outcome = StartupRecoveryOutcome {
-                action: IndexRepairAction::FullRebuild,
-                diagnostic: Some(outcome_diagnostic),
-                had_recovery_or_degradation: true,
-                health: snapshot,
-            };
-            (service, outcome)
+            Err(repair_error) => {
+                service
+                    .log_repair_escalation("startup_targeted_repair_failed", Some(&repair_error));
+                let mut outcome_diagnostic =
+                    "Targeted startup repair failed; escalated to full index rebuild.".to_owned();
+                if let Err(rebuild_error) =
+                    service.execute_full_rebuild_with_transitions(registry, &mut |_| {})
+                {
+                    outcome_diagnostic = sanitize_index_error(&rebuild_error);
+                }
+                let snapshot = service.health.snapshot();
+                let outcome = StartupRecoveryOutcome {
+                    action: IndexRepairAction::FullRebuild,
+                    diagnostic: Some(outcome_diagnostic),
+                    had_recovery_or_degradation: true,
+                    health: snapshot,
+                };
+                (service, outcome)
+            }
         }
     }
 
@@ -1296,6 +1511,7 @@ impl IndexService {
         database_path: PathBuf,
         registry: &CompiledRegistry,
         exclusions: Arc<PathExclusionSet>,
+        log_queue: Option<DeferredLogQueue>,
         reason: String,
     ) -> (Self, StartupRecoveryOutcome) {
         let health = IndexHealthTracker::new(state_dir);
@@ -1311,6 +1527,7 @@ impl IndexService {
             index: None,
             #[cfg(test)]
             injected_fault: None,
+            log_queue,
             read_pool,
             vault_root: vault_root.to_path_buf(),
         };
@@ -1335,6 +1552,7 @@ impl IndexService {
         state_dir: &Path,
         database_path: PathBuf,
         exclusions: Arc<PathExclusionSet>,
+        log_queue: Option<DeferredLogQueue>,
         reason: String,
     ) -> (Self, StartupRecoveryOutcome) {
         let mut health = IndexHealthTracker::new(state_dir);
@@ -1353,6 +1571,7 @@ impl IndexService {
                 index: None,
                 #[cfg(test)]
                 injected_fault: None,
+                log_queue,
                 read_pool,
                 vault_root: vault_root.to_path_buf(),
             },
@@ -1363,6 +1582,25 @@ impl IndexService {
                 health: snapshot,
             },
         )
+    }
+
+    /// Emits a structured warning when targeted repair escalates to a full staging rebuild.
+    fn log_repair_escalation(&self, cause: &'static str, error: Option<&CoreError>) {
+        if let Some(queue) = self.log_queue.as_ref() {
+            let reason = error.map(sanitize_index_error);
+            queue.record_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Index,
+                "index.repair.escalated_to_rebuild",
+                Some("Targeted SQLite index repair escalated to full staging rebuild."),
+                |fields| {
+                    fields.insert("cause".to_owned(), cause.to_owned());
+                    if let Some(detail) = reason {
+                        fields.insert("reason".to_owned(), detail);
+                    }
+                },
+            );
+        }
     }
 
     /// Executes an atomic staging rebuild (`Rebuilding -> Current | Degraded`) while emitting
@@ -1404,6 +1642,7 @@ impl IndexService {
             Arc::new(registry.clone()),
             Arc::clone(&self.exclusions),
         )
+        .with_log_queue(self.log_queue.clone())
         .build_staging()
         .and_then(|mut built| {
             let database_path = built.database_path().to_path_buf();

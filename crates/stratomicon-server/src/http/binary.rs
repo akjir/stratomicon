@@ -9,32 +9,31 @@ use std::fs::{File, Metadata};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::http::header::{
-    HeaderName, HeaderValue, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, RANGE,
+    HeaderName, HeaderValue, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, RANGE,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
 use stratomicon_core::{CoreError, LogLevel, LogSubsystem};
-use stratomicon_library::http;
+use stratomicon_library::http::{self, ACTIVE_DOCUMENT_SANDBOX_CSP};
 use stratomicon_library::{
     if_none_match_matches, is_valid_http_field_value, is_valid_strong_etag,
     parse_single_byte_range, trim_http_ows, ByteRangeResult, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 use stratomicon_protocol::{ConditionalBinaryResponse, CoreBridge};
-use tokio::sync::mpsc;
+use tokio::fs::File as AsyncFile;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{mpsc, Semaphore};
 
 use crate::error::ServerError;
 use crate::security;
-
-/// Strict sandbox CSP applied to untrusted active document MIME types (`text/html`, `image/svg+xml`,
-/// `application/xhtml+xml`) to block script execution and network exfiltration.
-const ACTIVE_DOCUMENT_SANDBOX_CSP: &str = "sandbox; default-src 'none'";
 
 /// Security header applying strict sandbox CSP on active document responses.
 const CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
@@ -152,25 +151,32 @@ pub(super) enum PreparedVaultFileStream {
     RangeNotSatisfiable { total_size: u64 },
 }
 
-/// Bounded `futures_core::Stream` delivering file chunks from a blocking reader without full buffering.
+/// Bounded `futures_core::Stream` delivering file chunks over Tokio async file I/O without full
+/// buffering or pinning blocking threads across paused consumer backpressure.
 struct FileChunkStream {
     first_chunk: Option<Bytes>,
     receiver: mpsc::Receiver<Result<Bytes, IoError>>,
 }
 
 impl FileChunkStream {
-    /// Spawns a bounded blocking chunk reader streaming `remaining` bytes from `file`, logging
-    /// mid-stream disk read failures or unexpected truncations via `log_bridge`.
+    /// Spawns a bounded async chunk reader streaming `remaining` bytes from `file` under
+    /// `stream_semaphore`, logging mid-stream disk read failures or unexpected truncations via
+    /// `log_bridge` without holding blocking OS threads during downstream backpressure.
     fn spawn(
         file: File,
         first_chunk: Option<Bytes>,
         remaining: u64,
         log_bridge: Option<CoreBridge>,
+        stream_semaphore: Arc<Semaphore>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(STREAM_FILE_CHANNEL_CAPACITY);
-        drop(tokio::task::spawn_blocking(move || {
-            stream_opened_file_chunks(file, remaining, &sender, log_bridge.as_ref());
-        }));
+        drop(tokio::spawn(stream_opened_file_chunks_async(
+            file,
+            remaining,
+            sender,
+            log_bridge,
+            stream_semaphore,
+        )));
         Self {
             first_chunk,
             receiver,
@@ -231,6 +237,7 @@ fn build_conditional_binary_response_with_policy(
             let mut not_modified = StatusCode::NOT_MODIFIED.into_response();
             let headers = not_modified.headers_mut();
             headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
             if let Ok(etag_value) = HeaderValue::from_str(&etag) {
                 headers.insert(ETAG, etag_value);
             }
@@ -346,12 +353,14 @@ fn build_conditional_binary_response_with_policy(
 }
 
 /// Builds a streaming HTTP response (`200`, `206`, `304`, `416`) for `/api/files/raw/*`
-/// applying untrusted-file MIME downgrading, active-document sandbox CSP, `Last-Modified`, and
-/// bounded-chunk body streaming without buffering large media files in RAM.
+/// applying untrusted-file MIME downgrading, active-document sandbox CSP, `Content-Disposition`
+/// defense-in-depth, `Last-Modified`, and bounded-chunk async body streaming without buffering
+/// large media files in RAM or pinning blocking threads.
 #[must_use]
 pub(super) fn build_streaming_vault_file_response(
     prepared: PreparedVaultFileStream,
     core: &CoreBridge,
+    stream_semaphore: Arc<Semaphore>,
 ) -> Response {
     let policy = BinaryContentPolicy::UntrustedFile;
     match prepared {
@@ -362,6 +371,7 @@ pub(super) fn build_streaming_vault_file_response(
             let mut not_modified = StatusCode::NOT_MODIFIED.into_response();
             let headers = not_modified.headers_mut();
             headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
             if let Ok(etag_value) = HeaderValue::from_str(&etag) {
                 headers.insert(ETAG, etag_value);
             }
@@ -421,7 +431,13 @@ pub(super) fn build_streaming_vault_file_response(
             total_size,
         } => {
             let effective_mime = effective_content_type(content_type, policy);
-            let stream = FileChunkStream::spawn(file, None, total_size, Some(core.clone()));
+            let stream = FileChunkStream::spawn(
+                file,
+                None,
+                total_size,
+                Some(core.clone()),
+                stream_semaphore,
+            );
             let mut response = Response::new(Body::from_stream(stream));
             *response.status_mut() = StatusCode::OK;
             apply_full_vault_file_headers(
@@ -479,6 +495,7 @@ pub(super) fn build_streaming_vault_file_response(
                         Some(first_chunk),
                         remaining,
                         Some(core.clone()),
+                        stream_semaphore,
                     ))
                 } else {
                     Body::from(first_chunk)
@@ -912,69 +929,102 @@ fn read_up_to_bytes(file: &mut File, limit: usize) -> Result<Vec<u8>, IoError> {
     Ok(output)
 }
 
-/// Streams up to `remaining` bytes from `file` into `sender` in bounded 64 KiB chunks, emitting
-/// privacy-safe transport diagnostics when disk reads fail or truncate mid-stream.
-fn stream_opened_file_chunks(
-    mut file: File,
-    mut remaining: u64,
-    sender: &mpsc::Sender<Result<Bytes, IoError>>,
+/// Offloads a mid-stream truncation or disk-read error diagnostic onto Tokio's blocking pool
+/// when core logging accepts `level`, keeping async worker threads lock-free.
+async fn log_stream_diagnostic_async(
     log_bridge: Option<&CoreBridge>,
+    level: LogLevel,
+    event: &'static str,
+    io_error_kind: Option<ErrorKind>,
+    remaining: u64,
 ) {
-    let mut buffer = vec![0_u8; STREAM_FILE_CHUNK_BYTES];
+    let Some(bridge) = log_bridge else {
+        return;
+    };
+    if !bridge.should_log_core(level) {
+        return;
+    }
+    let worker_bridge = bridge.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ =
+            worker_bridge.log_event_lazy(level, LogSubsystem::Transport, event, None, |fields| {
+                if let Some(kind) = io_error_kind {
+                    fields.insert("io_error_kind".to_owned(), format!("{kind:?}"));
+                }
+                fields.insert("remaining_bytes".to_owned(), remaining.to_string());
+            });
+    })
+    .await;
+}
+
+/// Streams up to `remaining` bytes from `file` into `sender` in zero-copy 64 KiB async chunks
+/// under `stream_semaphore`, releasing blocking threads between reads so paused consumers never
+/// exhaust the Tokio blocking pool.
+async fn stream_opened_file_chunks_async(
+    file: File,
+    mut remaining: u64,
+    sender: mpsc::Sender<Result<Bytes, IoError>>,
+    log_bridge: Option<CoreBridge>,
+    stream_semaphore: Arc<Semaphore>,
+) {
+    let _permit = tokio::select! {
+        biased;
+        () = sender.closed() => return,
+        acquired = stream_semaphore.acquire_owned() => match acquired {
+            Ok(permit) => permit,
+            Err(_) => return,
+        },
+    };
+    let mut async_file = AsyncFile::from_std(file);
     while remaining > 0 {
         let chunk_limit = usize::try_from(remaining)
             .unwrap_or(STREAM_FILE_CHUNK_BYTES)
             .min(STREAM_FILE_CHUNK_BYTES);
-        let Some(target) = buffer.get_mut(..chunk_limit) else {
-            break;
+        let mut chunk = Vec::with_capacity(chunk_limit);
+        let limit_u64 = u64::try_from(chunk_limit).unwrap_or(u64::MAX);
+        let mut limited = (&mut async_file).take(limit_u64);
+        let read_result = tokio::select! {
+            biased;
+            () = sender.closed() => break,
+            outcome = limited.read_buf(&mut chunk) => outcome,
         };
-        match file.read(target) {
+        match read_result {
             Ok(0) => {
-                if let Some(bridge) = log_bridge {
-                    let _ = bridge.log_event_lazy(
-                        LogLevel::Warn,
-                        LogSubsystem::Transport,
-                        "server.media_stream.truncated_eof",
-                        None,
-                        |fields| {
-                            fields.insert("remaining_bytes".to_owned(), remaining.to_string());
-                        },
-                    );
-                }
-                let _ = sender.blocking_send(Err(IoError::new(
-                    ErrorKind::UnexpectedEof,
-                    "Vault file truncated while streaming.",
-                )));
+                log_stream_diagnostic_async(
+                    log_bridge.as_ref(),
+                    LogLevel::Warn,
+                    "server.media_stream.truncated_eof",
+                    None,
+                    remaining,
+                )
+                .await;
+                let _ = sender
+                    .send(Err(IoError::new(
+                        ErrorKind::UnexpectedEof,
+                        "Vault file truncated while streaming.",
+                    )))
+                    .await;
                 break;
             }
             Ok(bytes_read) => {
                 let consumed = u64::try_from(bytes_read).unwrap_or(u64::MAX);
                 remaining = remaining.saturating_sub(consumed);
-                if let Some(slice) = target.get(..bytes_read) {
-                    if sender
-                        .blocking_send(Ok(Bytes::copy_from_slice(slice)))
-                        .is_err()
-                    {
-                        break;
-                    }
+                if sender.send(Ok(Bytes::from(chunk))).await.is_err() {
+                    break;
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => {
-                if let Some(bridge) = log_bridge {
-                    let error_kind = error.kind();
-                    let _ = bridge.log_event_lazy(
-                        LogLevel::Error,
-                        LogSubsystem::Transport,
-                        "server.media_stream.read_failed",
-                        None,
-                        |fields| {
-                            fields.insert("io_error_kind".to_owned(), format!("{error_kind:?}"));
-                            fields.insert("remaining_bytes".to_owned(), remaining.to_string());
-                        },
-                    );
-                }
-                let _ = sender.blocking_send(Err(error));
+                let error_kind = error.kind();
+                log_stream_diagnostic_async(
+                    log_bridge.as_ref(),
+                    LogLevel::Error,
+                    "server.media_stream.read_failed",
+                    Some(error_kind),
+                    remaining,
+                )
+                .await;
+                let _ = sender.send(Err(error)).await;
                 break;
             }
         }
@@ -991,8 +1041,18 @@ fn effective_content_type(content_type: &'static str, policy: BinaryContentPolic
     }
 }
 
-/// Inserts `Content-Security-Policy: sandbox; default-src 'none'` when `policy` sandboxes
-/// active documents and `content_type` is an active document MIME type.
+/// Returns true when an untrusted active document MIME type should carry `Content-Disposition: attachment`
+/// defense-in-depth, keeping `image/svg+xml` inline so sandboxed `<img>` SVG previews continue working.
+fn is_attachment_active_document_mime(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().map_or("", str::trim);
+    if essence.eq_ignore_ascii_case("image/svg+xml") {
+        return false;
+    }
+    http::is_active_document_mime(content_type)
+}
+
+/// Inserts `Content-Security-Policy: sandbox; default-src 'none'` on active documents and
+/// `Content-Disposition: attachment` on untrusted non-SVG HTML/XHTML/XML documents.
 fn maybe_insert_active_document_csp(
     headers: &mut HeaderMap,
     content_type: &str,
@@ -1005,6 +1065,11 @@ fn maybe_insert_active_document_csp(
             CSP_HEADER,
             HeaderValue::from_static(ACTIVE_DOCUMENT_SANDBOX_CSP),
         );
+        if policy == BinaryContentPolicy::UntrustedFile
+            && is_attachment_active_document_mime(content_type)
+        {
+            headers.insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+        }
     }
 }
 
@@ -1327,7 +1392,9 @@ mod tests {
             })
             .expect("set warn log level");
 
-        let mut stream = FileChunkStream::spawn(opened, None, expected_len, Some(bridge.clone()));
+        let semaphore = Arc::new(Semaphore::new(4));
+        let mut stream =
+            FileChunkStream::spawn(opened, None, expected_len, Some(bridge.clone()), semaphore);
         let mut received_bytes: usize = 0;
         let mut observed_error: Option<ErrorKind> = None;
         while let Some(item) = poll_fn(|context| Pin::new(&mut stream).poll_next(context)).await {
@@ -1358,5 +1425,184 @@ mod tests {
             "expected server.media_stream.truncated_eof diagnostic log: {:?}",
             logs.lines
         );
+    }
+
+    #[test]
+    fn not_modified_responses_include_nosniff_and_untrusted_active_docs_add_attachment_except_svg()
+    {
+        let conditional_304 =
+            build_conditional_binary_response(ConditionalBinaryResponse::NotModified {
+                etag: "W/\"1-2\"".to_owned(),
+            });
+        assert_eq!(conditional_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            conditional_304
+                .headers()
+                .get(&NOSNIFF_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+
+        let bridge = CoreBridge::new(
+            stratomicon_core::RuntimeMode::LocalVault,
+            stratomicon_core::MutationSource::Api,
+        );
+        let stream_304 = build_streaming_vault_file_response(
+            PreparedVaultFileStream::NotModified {
+                etag: "W/\"1-2\"".to_owned(),
+                last_modified: Some("Thu, 01 Jan 1970 00:00:00 GMT".to_owned()),
+            },
+            &bridge,
+            Arc::new(Semaphore::new(2)),
+        );
+        assert_eq!(stream_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            stream_304
+                .headers()
+                .get(&NOSNIFF_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+
+        for attachment_mime in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "application/xhtml+xml",
+            "text/xml",
+            "application/xml",
+        ] {
+            let response = build_conditional_binary_response(ConditionalBinaryResponse::Full {
+                body: b"<html></html>".to_vec(),
+                content_type: attachment_mime,
+                etag: "\"doc\"".to_owned(),
+                supports_ranges: true,
+            });
+            assert_eq!(
+                response
+                    .headers()
+                    .get(&CSP_HEADER)
+                    .and_then(|value| value.to_str().ok()),
+                Some(ACTIVE_DOCUMENT_SANDBOX_CSP),
+                "expected sandbox CSP for `{attachment_mime}`"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(CONTENT_DISPOSITION)
+                    .and_then(|value| value.to_str().ok()),
+                Some("attachment"),
+                "untrusted `{attachment_mime}` must carry Content-Disposition: attachment"
+            );
+        }
+
+        let svg_response = build_conditional_binary_response(ConditionalBinaryResponse::Full {
+            body: b"<svg></svg>".to_vec(),
+            content_type: "image/svg+xml",
+            etag: "\"svg\"".to_owned(),
+            supports_ranges: true,
+        });
+        assert_eq!(
+            svg_response
+                .headers()
+                .get(&CSP_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(ACTIVE_DOCUMENT_SANDBOX_CSP)
+        );
+        assert!(
+            svg_response.headers().get(CONTENT_DISPOSITION).is_none(),
+            "image/svg+xml must stay inline with sandbox CSP so <img> SVG previews render"
+        );
+
+        let static_html = build_static_frontend_binary_response(ConditionalBinaryResponse::Full {
+            body: b"<!doctype html>".to_vec(),
+            content_type: "text/html; charset=utf-8",
+            etag: "\"idx\"".to_owned(),
+            supports_ranges: false,
+        });
+        assert!(static_html.headers().get(&CSP_HEADER).is_none());
+        assert!(static_html.headers().get(CONTENT_DISPOSITION).is_none());
+    }
+
+    #[test]
+    fn stalled_file_chunk_streams_do_not_pin_blocking_threads_and_release_semaphore_permits() {
+        use std::fs;
+        use std::future::poll_fn;
+        use std::process;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static BACKPRESSURE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let sequence = BACKPRESSURE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let file_path = std::env::temp_dir().join(format!(
+            "stratomicon-binary-backpressure-{}-{nanos}-{sequence}.bin",
+            process::id()
+        ));
+        let payload_len = STREAM_FILE_CHUNK_BYTES * 8;
+        fs::write(&file_path, vec![0x5A_u8; payload_len]).expect("write 512 KiB fixture");
+
+        // Configure a runtime with exactly ONE blocking thread so any stream pinning a blocking
+        // thread across channel backpressure would immediately deadlock spawn_blocking below.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("build single-blocking-thread runtime");
+
+        runtime.block_on(async {
+            let semaphore = Arc::new(Semaphore::new(4));
+            let expected_len = u64::try_from(payload_len).expect("u64 len");
+            let mut stalled_streams = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let opened = File::open(&file_path).expect("open fixture");
+                stalled_streams.push(FileChunkStream::spawn(
+                    opened,
+                    None,
+                    expected_len,
+                    None,
+                    Arc::clone(&semaphore),
+                ));
+            }
+
+            // Let all 4 async producers saturate their bounded mpsc channels and park on backpressure.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            // The single blocking thread must remain free while all 4 streams are stalled.
+            let blocking_check = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(|| 42_u32),
+            )
+            .await
+            .expect("stalled FileChunkStream consumers must not pin Tokio blocking threads")
+            .expect("blocking task must succeed");
+            assert_eq!(blocking_check, 42);
+
+            // Drain one stream completely to verify zero-copy byte integrity, drop the other three.
+            let mut first = stalled_streams.remove(0);
+            let mut total_received: usize = 0;
+            while let Some(item) = poll_fn(|context| Pin::new(&mut first).poll_next(context)).await
+            {
+                let chunk = item.expect("valid stream chunk");
+                total_received = total_received.saturating_add(chunk.len());
+            }
+            assert_eq!(total_received, payload_len);
+
+            drop(stalled_streams);
+            let permits_restored = tokio::time::timeout(Duration::from_secs(2), async {
+                while semaphore.available_permits() < 4 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                permits_restored.is_ok(),
+                "dropping stalled FileChunkStreams must release all active-stream semaphore permits"
+            );
+        });
+
+        let _ = fs::remove_file(&file_path);
     }
 }

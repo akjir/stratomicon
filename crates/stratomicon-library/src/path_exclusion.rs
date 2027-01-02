@@ -32,6 +32,7 @@ const PATH_EXCLUSIONS_HASH_DOMAIN: &[u8] = b"stratomicon.vault-exclusions.v1";
 pub struct PathExclusionSet {
     case_insensitive: bool,
     fingerprint: String,
+    has_glob_any: bool,
     patterns: Vec<String>,
     rules: Vec<CompiledExclusionRule>,
 }
@@ -78,9 +79,14 @@ impl PathExclusionSet {
         }
         let fingerprint = hasher.finalize_hex();
 
+        let has_glob_any = rules
+            .iter()
+            .any(|rule| matches!(rule, CompiledExclusionRule::GlobAny(_)));
+
         Self {
             case_insensitive,
             fingerprint,
+            has_glob_any,
             patterns: canonical_patterns,
             rules,
         }
@@ -133,10 +139,13 @@ impl PathExclusionSet {
         if self.matches_single_target(&folded, is_dir) {
             return true;
         }
+        if !self.has_glob_any {
+            return false;
+        }
         for (byte_index, byte) in folded.as_bytes().iter().enumerate() {
             if *byte == b'/' {
                 if let Some(ancestor) = folded.get(..byte_index) {
-                    if !ancestor.is_empty() && self.matches_single_target(ancestor, true) {
+                    if !ancestor.is_empty() && self.matches_glob_any_target(ancestor) {
                         return true;
                     }
                 }
@@ -149,6 +158,18 @@ impl PathExclusionSet {
     #[must_use]
     pub fn patterns(&self) -> &[String] {
         &self.patterns
+    }
+
+    /// Evaluates only [`CompiledExclusionRule::GlobAny`] rules against a folded ancestor directory.
+    fn matches_glob_any_target(&self, folded_ancestor: &str) -> bool {
+        for rule in &self.rules {
+            if let CompiledExclusionRule::GlobAny(pattern) = rule {
+                if glob_match_bytes(pattern.as_bytes(), folded_ancestor.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Evaluates every compiled rule against a single normalized, case-folded target path.
@@ -235,6 +256,9 @@ pub fn is_path_excluded_by_patterns(
         };
         if rule.matches(&folded, is_dir) {
             return true;
+        }
+        if !matches!(rule, CompiledExclusionRule::GlobAny(_)) {
+            continue;
         }
         for (byte_index, byte) in folded.as_bytes().iter().enumerate() {
             if *byte == b'/' {
@@ -675,5 +699,53 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn deep_nested_paths_match_with_and_without_glob_any_rules() {
+        let non_glob_any_rules = PathExclusionSet::new_with_case_sensitivity(
+            &[
+                "Agents/".to_owned(),
+                "AGENTS.md".to_owned(),
+                "**/secrets/".to_owned(),
+                "workspace/**/cache/".to_owned(),
+            ],
+            false,
+        );
+        assert!(
+            !non_glob_any_rules.has_glob_any,
+            "literal and trailing-slash glob rules must not enable ancestor GlobAny scans"
+        );
+
+        let deep_clean = "l0/l1/l2/l3/l4/l5/l6/l7/l8/l9/l10/l11/l12/l13/l14/note.nom";
+        assert!(!non_glob_any_rules.is_file_excluded(deep_clean));
+        assert!(non_glob_any_rules
+            .is_file_excluded("Agents/l1/l2/l3/l4/l5/l6/l7/l8/l9/l10/l11/l12/l13/l14/note.nom"));
+        assert!(non_glob_any_rules
+            .is_file_excluded("l0/l1/l2/l3/l4/l5/secrets/l6/l7/l8/l9/l10/l11/l12/l13/note.nom"));
+        assert!(
+            non_glob_any_rules.is_file_excluded("workspace/a/b/c/d/e/cache/f/g/h/i/j/k/l/note.nom")
+        );
+        assert!(!non_glob_any_rules
+            .is_file_excluded("l0/l1/l2/l3/l4/l5/secrets_public/l6/l7/l8/note.nom"));
+
+        let mixed_rules = PathExclusionSet::new_with_case_sensitivity(
+            &[
+                "Agents/".to_owned(),
+                "**/secrets/".to_owned(),
+                "**/private-??".to_owned(),
+            ],
+            false,
+        );
+        assert!(
+            mixed_rules.has_glob_any,
+            "GlobAny pattern must enable ancestor GlobAny checks"
+        );
+        assert!(
+            mixed_rules.is_file_excluded("l0/l1/l2/l3/private-07/l4/l5/l6/l7/l8/l9/l10/secret.nom")
+        );
+        assert!(mixed_rules.is_dir_excluded("l0/l1/l2/l3/private-07/l4/l5/l6/l7/l8"));
+        assert!(!mixed_rules.is_file_excluded("l0/l1/l2/l3/private-007/l4/l5/l6/l7/l8/public.nom"));
+        assert!(mixed_rules.is_file_excluded("l0/l1/l2/l3/secrets/l4/l5/l6/l7/key.nom"));
     }
 }

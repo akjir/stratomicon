@@ -18,7 +18,8 @@ use std::collections::BTreeSet;
 #[cfg(any(test, not(windows)))]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -58,7 +59,8 @@ enum DevWatcherSignal {
 /// Live desktop filesystem watcher reloading configured `--dev-plugin` checkouts on edit.
 pub(crate) struct DevPluginWatcher {
     driver_slot: Arc<Mutex<Option<RecommendedWatcher>>>,
-    sender: Option<Sender<DevWatcherSignal>>,
+    sender: Option<SyncSender<DevWatcherSignal>>,
+    shutdown: Arc<AtomicBool>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -83,13 +85,15 @@ impl DevPluginWatcher {
             return None;
         }
         let shared_roots: Arc<[PathBuf]> = Arc::from(canonical_roots);
-        let (sender, receiver) = mpsc::channel::<DevWatcherSignal>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::sync_channel::<DevWatcherSignal>(1);
         let callback_sender = sender.clone();
         let callback_roots = Arc::clone(&shared_roots);
 
         let Ok(mut driver) = notify::recommended_watcher(move |result: notify::Result<Event>| {
             if should_trigger_dev_reload(&callback_roots, result) {
-                let _ = callback_sender.send(DevWatcherSignal::Changed);
+                // Bounded 1-slot channel coalesces event storms without unbounded queue growth.
+                let _ = callback_sender.try_send(DevWatcherSignal::Changed);
             }
         }) else {
             return None;
@@ -108,6 +112,7 @@ impl DevPluginWatcher {
         }
 
         let driver_slot = Arc::new(Mutex::new(Some(driver)));
+        let worker_shutdown = Arc::clone(&shutdown);
         #[cfg(not(windows))]
         let worker_driver_slot = Arc::clone(&driver_slot);
         #[cfg(not(windows))]
@@ -120,12 +125,13 @@ impl DevPluginWatcher {
                     &bridge,
                     &receiver,
                     debounce,
+                    &worker_shutdown,
                     &worker_driver_slot,
                     &worker_roots,
                     &mut watched_dirs,
                 );
                 #[cfg(windows)]
-                run_dev_watcher_loop(&bridge, &receiver, debounce);
+                run_dev_watcher_loop(&bridge, &receiver, debounce, &worker_shutdown);
             })
         else {
             if let Ok(mut slot) = driver_slot.lock() {
@@ -137,12 +143,14 @@ impl DevPluginWatcher {
         Some(Self {
             driver_slot,
             sender: Some(sender),
+            shutdown,
             worker_handle: Some(worker_handle),
         })
     }
 
     /// Drops the OS filesystem watcher handle immediately, signals the worker thread, and joins it.
     pub(crate) fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         let dropped = self
             .driver_slot
             .lock()
@@ -150,7 +158,7 @@ impl DevPluginWatcher {
             .and_then(|mut slot| slot.take());
         drop(dropped);
         if let Some(sender) = self.sender.take() {
-            let _ = sender.send(DevWatcherSignal::Shutdown);
+            let _ = sender.try_send(DevWatcherSignal::Shutdown);
         }
         if let Some(handle) = self.worker_handle.take() {
             if handle.thread().id() != thread::current().id() {
@@ -333,15 +341,19 @@ fn run_dev_watcher_loop(
     bridge: &CoreBridge,
     receiver: &mpsc::Receiver<DevWatcherSignal>,
     debounce: Duration,
+    shutdown: &AtomicBool,
     driver_slot: &Arc<Mutex<Option<RecommendedWatcher>>>,
     roots: &[PathBuf],
     watched_dirs: &mut BTreeSet<PathBuf>,
 ) {
     while let Ok(signal) = receiver.recv() {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
         match signal {
             DevWatcherSignal::Shutdown => return,
             DevWatcherSignal::Changed => {
-                if !wait_for_trailing_debounce(receiver, debounce) {
+                if !wait_for_trailing_debounce(receiver, debounce, shutdown) {
                     return;
                 }
                 if let Ok(mut slot) = driver_slot.lock() {
@@ -362,12 +374,16 @@ fn run_dev_watcher_loop(
     bridge: &CoreBridge,
     receiver: &mpsc::Receiver<DevWatcherSignal>,
     debounce: Duration,
+    shutdown: &AtomicBool,
 ) {
     while let Ok(signal) = receiver.recv() {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
         match signal {
             DevWatcherSignal::Shutdown => return,
             DevWatcherSignal::Changed => {
-                if !wait_for_trailing_debounce(receiver, debounce) {
+                if !wait_for_trailing_debounce(receiver, debounce, shutdown) {
                     return;
                 }
                 perform_dev_plugin_reload(bridge);
@@ -397,12 +413,16 @@ fn should_trigger_dev_reload(roots: &[PathBuf], result: notify::Result<Event>) -
 fn wait_for_trailing_debounce(
     receiver: &mpsc::Receiver<DevWatcherSignal>,
     debounce: Duration,
+    shutdown: &AtomicBool,
 ) -> bool {
     let mut deadline = Instant::now() + debounce;
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
         let now = Instant::now();
         let Some(remaining) = deadline.checked_duration_since(now) else {
-            return true;
+            return !shutdown.load(Ordering::Acquire);
         };
         match receiver.recv_timeout(remaining) {
             Ok(DevWatcherSignal::Changed) => {
@@ -411,7 +431,7 @@ fn wait_for_trailing_debounce(
             Ok(DevWatcherSignal::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 return false;
             }
-            Err(RecvTimeoutError::Timeout) => return true,
+            Err(RecvTimeoutError::Timeout) => return !shutdown.load(Ordering::Acquire),
         }
     }
 }

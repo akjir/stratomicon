@@ -19,6 +19,8 @@ use dbus::blocking::Connection;
 use dbus::channel::MatchingReceiver;
 use dbus::message::MatchRule;
 use dbus::Path as DbusPath;
+use stratomicon_core::{LogLevel, LogSubsystem};
+use stratomicon_protocol::CoreBridge;
 
 use crate::error::IpcError;
 
@@ -218,16 +220,34 @@ pub(super) fn get_disk_space(raw_path: &str) -> Result<SystemDiskSpaceDto, IpcEr
     })
 }
 
-/// Lists attached Linux storage devices via `UDisks2` over D-Bus, falling back to `/proc/mounts` + `/sys/block`.
+/// Lists attached Linux storage devices via `UDisks2` over D-Bus, logging fallback diagnostics
+/// at `Debug` before falling back to `/proc/mounts` + `/sys/block`.
 ///
 /// # Errors
 ///
 /// Returns [`IpcError::SystemFsOperationFailed`] when both `UDisks2` and `/proc/mounts` fail.
-pub(super) fn list_devices() -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
-    if let Ok(devices) = list_devices_via_udisks2() {
-        return Ok(devices);
+pub(super) fn list_devices(
+    log_bridge: Option<&CoreBridge>,
+) -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
+    match list_devices_via_udisks2() {
+        Ok(devices) => Ok(devices),
+        Err(error) => {
+            if let Some(bridge) = log_bridge {
+                let error_code = error.code();
+                let _ = bridge.log_event_lazy(
+                    LogLevel::Debug,
+                    LogSubsystem::Transport,
+                    "system_fs.devices.udisks2_fallback",
+                    None,
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error_code.to_owned());
+                        fields.insert("fallback".to_owned(), "proc_mounts".to_owned());
+                    },
+                );
+            }
+            list_devices_via_proc_mounts_fallback()
+        }
     }
-    list_devices_via_proc_mounts_fallback()
 }
 
 /// Mounts an unmounted `UDisks2` block filesystem and returns its refreshed [`SystemDeviceEntryDto`].

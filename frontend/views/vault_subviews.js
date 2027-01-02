@@ -13,7 +13,9 @@ import {
     createCard,
     createField,
     createInput,
+    createToggle,
 } from "../stratomicon-ui/components.js";
+import { enhanceSwitchElement } from "./switch_helpers.js";
 
 const TRAILING_SEPARATOR_PATTERN = /[\\/]+$/;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:$/;
@@ -500,24 +502,30 @@ function bindSubViewSubmit(form, errorBanner, onSubmit, submitOptions = {}) {
 }
 
 /**
- * Builds a labeled checkbox toggle control for vault sub-view forms.
+ * Builds an accessible pill toggle switch control for vault sub-view forms.
  * @param {Document} documentObject DOM document factory.
- * @param {string} id Checkbox element ID.
- * @param {string} labelText Checkbox label text.
- * @returns {{ checkbox: HTMLInputElement, wrapper: HTMLLabelElement }}
+ * @param {string} id Switch element ID.
+ * @param {string} labelText Switch label text.
+ * @returns {{ checkbox: HTMLButtonElement & { checked: boolean }, wrapper: HTMLElement }}
  */
 function buildCheckboxToggle(documentObject, id, labelText) {
-    const wrapper = documentObject.createElement("label");
-    wrapper.className = "settings-checkbox-toggle";
-    const checkbox = documentObject.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.id = id;
-    checkbox.checked = false;
-    const textSpan = documentObject.createElement("span");
-    textSpan.textContent = labelText;
-    wrapper.appendChild(checkbox);
-    wrapper.appendChild(textSpan);
-    return { checkbox, wrapper };
+    const toggle = createToggle(documentObject, {
+        ariaLabel: labelText,
+        checked: false,
+        className: "vault-subview-toggle",
+        label: labelText,
+    });
+    toggle.button.id = id;
+    toggle.button.setAttribute("id", id);
+    enhanceSwitchElement(toggle.button, {
+        onSetChecked(nextChecked) {
+            toggle.setChecked(nextChecked);
+        },
+    });
+    return {
+        checkbox: /** @type {HTMLButtonElement & { checked: boolean }} */ (toggle.button),
+        wrapper: toggle.root,
+    };
 }
 
 /**

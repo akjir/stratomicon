@@ -13,7 +13,7 @@ use stratomicon_protocol::BeginChangeGroupRequestDto;
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson};
+use super::middleware::BoundedJson;
 
 /// Request wrapper for `POST /api/change-groups/begin`.
 #[derive(Deserialize)]
@@ -60,7 +60,6 @@ async fn handle_begin_change_group(
 ) -> Result<Response, ServerError> {
     let summary =
         run_blocking(move || Ok(state.core().begin_change_group(payload.request)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/change-groups/begin.");
     Ok(Json(summary).into_response())
 }
 
@@ -75,7 +74,6 @@ async fn handle_cancel_change_group(
             .cancel_change_group(&payload.change_group_id, payload.reason.as_deref())?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/change-groups/cancel.");
     Ok(Json(summary).into_response())
 }
 
@@ -87,7 +85,6 @@ async fn handle_finish_change_group(
     let summary =
         run_blocking(move || Ok(state.core().finish_change_group(&payload.change_group_id)?))
             .await?;
-    middleware::log_debug("transport", "Handled POST /api/change-groups/finish.");
     Ok(Json(summary).into_response())
 }
 
@@ -98,6 +95,5 @@ async fn handle_get_change_group(
 ) -> Result<Response, ServerError> {
     let summary =
         run_blocking(move || Ok(state.core().get_change_group(&payload.change_group_id)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/change-groups/get.");
     Ok(Json(summary).into_response())
 }

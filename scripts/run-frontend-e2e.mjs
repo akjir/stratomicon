@@ -1033,23 +1033,40 @@ async function main() {
             const backClosedPalette = window.__stratomiconHandleBack?.() === true;
             const paletteClosedAfterBack = Boolean(document.querySelector(".tile-fast-switcher-backdrop")?.hidden);
 
-            // Open Settings, verify removed density select is absent, check scope badges, switch motion to reduce.
+            // Open Settings, verify removed density select is absent, check scope badges across Appearance and Vault & storage, switch motion to reduce.
             document.getElementById("ribbon-settings-button")?.click();
             const settingsOpen = !document.getElementById("settings-modal").hidden;
             const inertWhileSettingsOpen = document.getElementById("app-shell").inert === true;
             const densitySelectPresent = document.getElementById("settings-ui-density-select") !== null;
             const appearancePane = document.getElementById("settings-pane-appearance");
+            const vaultStoragePane = document.getElementById("settings-pane-vault-storage");
+            const settingsNav = document.querySelector(".settings-nav");
+            const settingsNavOverflowY = settingsNav
+                ? getComputedStyle(settingsNav).overflowY
+                : null;
+            const rawSettingsCheckboxCount =
+                document.getElementById("settings-modal")?.querySelectorAll('input[type="checkbox"]')
+                    .length ?? -1;
+            const switchControlCount =
+                document.getElementById("settings-modal")?.querySelectorAll('[role="switch"]').length ??
+                0;
             const deviceBadgeEn =
                 appearancePane?.querySelector('[data-settings-scope-badge="device"]')?.textContent?.trim() ??
                 null;
             const vaultLocalBadgeEn =
-                appearancePane?.querySelector('[data-settings-scope-badge="vault_local"]')?.textContent?.trim() ??
+                vaultStoragePane?.querySelector('[data-settings-scope-badge="vault_local"]')?.textContent?.trim() ??
                 null;
             const motionSelect = document.getElementById("settings-reduced-motion-select");
             motionSelect.value = "reduce";
             motionSelect.dispatchEvent(new Event("change", { bubbles: true }));
             const densityAttr = document.documentElement.dataset.density ?? null;
             const motionAttr = document.documentElement.dataset.motion;
+            const actionsTab = document.getElementById("settings-tab-actions");
+            actionsTab?.click();
+            const actionsOverviewCount =
+                document.getElementById("settings-pane-actions")?.querySelectorAll(".actions-overview-row")
+                    .length ?? 0;
+            document.getElementById("settings-tab-appearance")?.click();
             const backClosedSettings = window.__stratomiconHandleBack?.() === true;
 
             // Open Vault Manager via quick switcher -> Manage vaults and switch language to German.
@@ -1065,7 +1082,7 @@ async function main() {
                 appearancePane?.querySelector('[data-settings-scope-badge="device"]')?.textContent?.trim() ??
                 null;
             const vaultLocalBadgeDe =
-                appearancePane?.querySelector('[data-settings-scope-badge="vault_local"]')?.textContent?.trim() ??
+                vaultStoragePane?.querySelector('[data-settings-scope-badge="vault_local"]')?.textContent?.trim() ??
                 null;
             langSelect.value = "en";
             langSelect.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1074,11 +1091,12 @@ async function main() {
                 appearancePane?.querySelector('[data-settings-scope-badge="device"]')?.textContent?.trim() ??
                 null;
             const vaultLocalBadgeRestoredEn =
-                appearancePane?.querySelector('[data-settings-scope-badge="vault_local"]')?.textContent?.trim() ??
+                vaultStoragePane?.querySelector('[data-settings-scope-badge="vault_local"]')?.textContent?.trim() ??
                 null;
             const backClosedVault = window.__stratomiconHandleBack?.() === true;
 
             return {
+                actionsOverviewCount,
                 backClosedPalette,
                 backClosedSettings,
                 backClosedVault,
@@ -1093,8 +1111,11 @@ async function main() {
                 langAfterEn,
                 motionAttr,
                 paletteClosedAfterBack,
+                rawSettingsCheckboxCount,
                 settingsNavDe,
+                settingsNavOverflowY,
                 settingsOpen,
+                switchControlCount,
                 switcherOpen,
                 vaultLocalBadgeDe,
                 vaultLocalBadgeEn,
@@ -1109,6 +1130,24 @@ async function main() {
         assert.equal(uiFlowCheck.inertWhileSettingsOpen, true, "app-shell must be inert behind Settings");
         assert.equal(uiFlowCheck.densitySelectPresent, false, "Settings must omit removed Interface density select");
         assert.equal(
+            uiFlowCheck.settingsNavOverflowY,
+            "auto",
+            "Settings navigation sidebar must enable vertical scrolling when entries overflow"
+        );
+        assert.equal(
+            uiFlowCheck.rawSettingsCheckboxCount,
+            0,
+            "Settings modal must use bubble switches with zero raw boolean checkboxes"
+        );
+        assert.ok(
+            uiFlowCheck.switchControlCount >= 4,
+            `Settings modal must render accessible role=switch bubble controls (got ${uiFlowCheck.switchControlCount})`
+        );
+        assert.ok(
+            uiFlowCheck.actionsOverviewCount >= 10,
+            `Central Actions Overview must list shell and plugin actions (got ${uiFlowCheck.actionsOverviewCount})`
+        );
+        assert.equal(
             uiFlowCheck.deviceBadgeEn,
             "This device",
             "Appearance pane must render English device scope badge"
@@ -1116,7 +1155,7 @@ async function main() {
         assert.equal(
             uiFlowCheck.vaultLocalBadgeEn,
             "This vault (local)",
-            "Appearance pane must render English vault_local scope badge"
+            "Vault & storage pane must render English vault_local scope badge"
         );
         assert.equal(uiFlowCheck.densityAttr, null, "documentElement must not set data-density");
         assert.equal(uiFlowCheck.motionAttr, "reduce", "Reduced motion must apply data-motion=reduce");
@@ -1158,11 +1197,12 @@ async function main() {
                 tabWidthSelect.value = "2";
                 tabWidthSelect.dispatchEvent(new Event("change", { bubbles: true }));
             }
-            const fileHandlingTab = document.getElementById("settings-tab-file-handling");
-            fileHandlingTab?.click();
+            const vaultStorageTab = document.getElementById("settings-tab-vault-storage");
+            vaultStorageTab?.click();
             const cacheSection = document.querySelector('[data-section="application-cache"]');
             const hasCacheSection = Boolean(cacheSection);
             const cacheButtonCount = cacheSection ? cacheSection.querySelectorAll("button").length : 0;
+            const hasRebuildIndexButton = Boolean(document.getElementById("settings-rebuild-index-button"));
             document.getElementById("settings-tab-appearance")?.click();
             const closedAfterEditor = window.__stratomiconHandleBack?.() === true;
             return {
@@ -1170,6 +1210,7 @@ async function main() {
                 closedAfterEditor,
                 hasCacheSection,
                 hasEditorTab,
+                hasRebuildIndexButton,
                 hasTabWidthSelect,
             };
         })()`);
@@ -1182,12 +1223,17 @@ async function main() {
         assert.equal(
             editorSettingsChange.hasCacheSection,
             true,
-            "File handling tab must render Application cache section"
+            "Vault & storage tab must render Application cache section"
         );
         assert.equal(
             editorSettingsChange.cacheButtonCount,
             2,
             "Application cache section must render Clear persistent cache and Clear session temp buttons"
+        );
+        assert.equal(
+            editorSettingsChange.hasRebuildIndexButton,
+            true,
+            "Vault & storage tab must render Rebuild SQLite index button"
         );
         assert.equal(
             editorSettingsChange.closedAfterEditor,
@@ -1280,6 +1326,7 @@ async function main() {
                 settingsButtonRect.right <= window.innerWidth + 1
             );
             document.getElementById("ribbon-settings-button")?.click();
+            document.getElementById("settings-tab-vault-storage")?.click();
             const settingsRect = document.querySelector(".settings-modal-dialog")?.getBoundingClientRect();
             const settingsFits = Boolean(settingsRect && settingsRect.right <= window.innerWidth + 1 && settingsRect.left >= -1);
             const settingsBody = document.querySelector(".settings-body");

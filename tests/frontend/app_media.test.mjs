@@ -47,6 +47,17 @@ import { createImageViewportController } from "../../plugins/core/app-media/ui/i
 import { renderMediaInspectorDrawer } from "../../plugins/core/app-media/ui/media_inspector_drawer.js";
 import { createMediaMetaBarController } from "../../plugins/core/app-media/ui/media_meta_bar.js";
 import {
+    MAX_COMPANION_SUBTITLE_TRACKS,
+    MAX_MEDIA_CANVAS_DIMENSION,
+    MAX_MEDIA_CANVAS_PIXELS,
+    canUseAnonymousCrossOriginForVideoUrl,
+    clampCanvasExportDimensions,
+    isSafeLocalMediaUrl,
+    isSafeRasterArtworkMime,
+    isWithinBase64ByteCap,
+    resolveSafeMediaBlobMime,
+} from "../../plugins/core/app-media/ui/media_security.js";
+import {
     buildCompanionSubtitleTracks,
     buildMediaBlockSnippet,
     buildTransformCss,
@@ -2400,10 +2411,10 @@ test("app-media viewer switches seamlessly between images and videos, pauses on 
         readOnly: false,
     });
     assert.equal(chromeMode, "default");
-    const checkboxes = blockEl.querySelectorAll('input[type="checkbox"]');
-    assert.equal(checkboxes.length, 2);
-    checkboxes[1].checked = true;
-    checkboxes[1].dispatchEvent({ type: "change" });
+    const switches = blockEl.querySelectorAll('button[role="switch"].skit-toggle');
+    assert.equal(switches.length, 2);
+    switches[1].checked = true;
+    switches[1].dispatchEvent({ type: "change" });
     assert.equal(
         blockAst.children.some((member) => member.name === "muted" && member.arguments[0].value === "true"),
         true
@@ -4282,10 +4293,10 @@ test("app-media viewer switches seamlessly across image, video, and audio, edits
         readOnly: false,
     });
     assert.equal(chromeMode, "default");
-    const checkboxes = audioBlockEl.querySelectorAll('input[type="checkbox"]');
-    assert.equal(checkboxes.length, 2);
-    checkboxes[1].checked = true;
-    checkboxes[1].dispatchEvent({ type: "change" });
+    const switches = audioBlockEl.querySelectorAll('button[role="switch"].skit-toggle');
+    assert.equal(switches.length, 2);
+    switches[1].checked = true;
+    switches[1].dispatchEvent({ type: "change" });
     assert.equal(
         audioAst.children.some((member) => member.name === "muted" && member.arguments[0].value === "true"),
         true
@@ -5462,7 +5473,7 @@ test("app-media timed loaders emit privacy-safe DEBUG codec telemetry, enrich pl
         onProbeReport: (state) => probeUpdates.push(state),
         scope: "workspace",
         transport: {
-            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         },
         videoElement: videoEl,
     });
@@ -5575,7 +5586,7 @@ test("app-media timed loaders emit privacy-safe DEBUG codec telemetry, enrich pl
         onError: (msg) => delayedErrors.push(msg),
         scope: "workspace",
         transport: {
-            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         },
         videoElement: delayedVideoEl,
     });
@@ -5619,7 +5630,7 @@ test("app-media timed loaders emit privacy-safe DEBUG codec telemetry, enrich pl
         onProbeReport: (state) => probeErrUpdates.push(state),
         scope: "workspace",
         transport: {
-            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         },
         videoElement: failingProbeEl,
     });
@@ -5743,7 +5754,7 @@ test("app-media detects unsupported audio codecs, missing WebKit audio tracks, a
         onProbeReport: (state) => probeStates.push(state),
         scope: "workspace",
         transport: {
-            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         },
         videoElement: videoEl,
     });
@@ -5803,7 +5814,7 @@ test("app-media detects unsupported audio codecs, missing WebKit audio tracks, a
         log,
         scope: "workspace",
         transport: {
-            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         },
         videoElement: mutedEl,
     });
@@ -6007,7 +6018,7 @@ test("app-media image loader emits DEBUG header info, enriches errors, supports 
         onProbeReport: (state) => imgProbeStates.push(state),
         scope: "workspace",
         transport: {
-            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         },
     });
     t.after(() => imgLoader.dispose());
@@ -6105,7 +6116,7 @@ test("app-media image loader emits DEBUG header info, enriches errors, supports 
         scope: "lazy",
         skipProbe: true,
         transport: {
-            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         },
     });
     t.after(() => lazyLoader.dispose());
@@ -6371,7 +6382,7 @@ test("app-media resting image and video .nom blocks remain strictly lazy with ze
                 videoTracks: [],
             };
         },
-        resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
     };
 
     const ImageBlockCtor = customRegistry.get("stratomicon-image-block");
@@ -7581,7 +7592,7 @@ test("app-media emits precise codec, container, and delayed-probe error diagnost
         onError: (message) => delayedUiErrors.push(message),
         scope: "workspace",
         transport: {
-            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         },
         videoElement: hevcVideoEl,
     });
@@ -7687,7 +7698,7 @@ test("app-media emits precise codec, container, and delayed-probe error diagnost
         onError: (message) => preProbedErrors.push(message),
         scope: "workspace",
         transport: {
-            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
         },
         videoElement: preProbedVideoEl,
     });
@@ -7784,4 +7795,518 @@ test("app-media emits precise codec, container, and delayed-probe error diagnost
     assert.equal(String(imgErrLog.message ?? "").includes("extension mismatch"), true);
     assert.equal(JSON.stringify(imgErrLog).includes("secret-token-999"), false);
     assert.equal(JSON.stringify(imgErrLog).includes("secret-holiday"), false);
+});
+
+test("media_security enforces local URL allowlist, pre-decode Base64 caps, MIME magic-byte verification, safe video CORS, and canvas bounds", () => {
+    const allowedUrls = [
+        "/api/files/raw/media/photo.png",
+        "blob:local-preview-1",
+        "stratomicon-plugin://localhost/vault/media/photo.png",
+        "stratomicon-plugin://localhost/system-file/token-abc",
+        "http://stratomicon-plugin.localhost/vault/media/photo.png",
+        "https://stratomicon-plugin.localhost/system-file/token-abc",
+        "http://127.0.0.1:45678/media/tok/vault/clip.mp4",
+        "http://[::1]:4173/api/files/raw/clip.mp4",
+        "http://localhost:4173/api/files/raw/track.mp3",
+    ];
+    for (const url of allowedUrls) {
+        assert.equal(isSafeLocalMediaUrl(url), true, `must allow local URL: ${url}`);
+    }
+
+    const rejectedUrls = [
+        "",
+        "javascript:alert(1)",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "file:///etc/passwd",
+        "https://evil.example/image.png",
+        "http://evil.example/video.mp4",
+        "https://127.0.0.1:4173/api/files/raw/clip.mp4",
+        "//evil.example/photo.png",
+        "/api/files\\evil.png",
+        "http://127.0.0.1/clip\n.mp4",
+        "http://user:pass@127.0.0.1/clip.mp4",
+        "stratomicon-plugin://localhost/sandbox",
+        "stratomicon-plugin://evil.example/vault/a.png",
+        "stratomicon-plugin://system-file/token-1",
+        "stratomicon://vault/a.png",
+    ];
+    for (const url of rejectedUrls) {
+        assert.equal(isSafeLocalMediaUrl(url), false, `must reject unsafe URL: ${url}`);
+    }
+
+    // Video CORS enables anonymous for same-origin and stratomicon-plugin://, never raw Linux loopback http://127.0.0.1.
+    assert.equal(canUseAnonymousCrossOriginForVideoUrl("/api/files/raw/clip.mp4"), true);
+    assert.equal(canUseAnonymousCrossOriginForVideoUrl("blob:video-1"), true);
+    assert.equal(canUseAnonymousCrossOriginForVideoUrl("stratomicon-plugin://localhost/vault/clip.mp4"), true);
+    assert.equal(canUseAnonymousCrossOriginForVideoUrl("http://stratomicon-plugin.localhost/vault/clip.mp4"), true);
+    assert.equal(canUseAnonymousCrossOriginForVideoUrl("http://127.0.0.1:45678/media/tok/vault/clip.mp4"), false);
+    assert.equal(canUseAnonymousCrossOriginForVideoUrl("http://localhost:4173/api/files/raw/clip.mp4"), false);
+
+    // Pre-decode Base64 byte cap.
+    assert.equal(isWithinBase64ByteCap("A".repeat(16), 12), true);
+    assert.equal(isWithinBase64ByteCap("A".repeat(25), 12), false);
+
+    // MIME allowlist + magic-byte verification blocks disguised HTML/SVG payloads.
+    const htmlBytes = new TextEncoder().encode("<!doctype html><html><script>alert(1)</script></html>");
+    const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    assert.equal(resolveSafeMediaBlobMime("image", "text/html", "evil.html", htmlBytes), "application/octet-stream");
+    assert.equal(resolveSafeMediaBlobMime("image", "application/xhtml+xml", "evil.xhtml", htmlBytes), "application/octet-stream");
+    assert.equal(resolveSafeMediaBlobMime("image", "image/svg+xml", "disguised.svg", htmlBytes), "application/octet-stream");
+    assert.equal(resolveSafeMediaBlobMime("image", "image/svg+xml", "not-svg.png", svgBytes), "application/octet-stream");
+    assert.equal(resolveSafeMediaBlobMime("image", "image/svg+xml", "icon.svg", svgBytes), "image/svg+xml");
+    assert.equal(resolveSafeMediaBlobMime("image", "text/html", "spoofed.png", PNG_HEADER_BYTES), "image/png");
+    assert.equal(resolveSafeMediaBlobMime("video", "text/html", "clip.mp4"), "video/mp4");
+    assert.equal(resolveSafeMediaBlobMime("audio", "image/svg+xml", "track.mp3"), "audio/mpeg");
+    assert.equal(isSafeRasterArtworkMime("image/png"), true);
+    assert.equal(isSafeRasterArtworkMime("image/svg+xml"), false);
+    assert.equal(isSafeRasterArtworkMime("text/html"), false);
+
+    // Canvas export dimension and pixel caps.
+    assert.equal(clampCanvasExportDimensions(0, 100), null);
+    assert.equal(clampCanvasExportDimensions(Number.NaN, 100), null);
+    const normal = clampCanvasExportDimensions(1920, 1080);
+    assert.deepEqual(normal, { clamped: false, height: 1080, width: 1920 });
+    const huge = clampCanvasExportDimensions(16000, 12000);
+    assert.ok(huge !== null);
+    assert.equal(huge.clamped, true);
+    assert.equal(huge.width <= MAX_MEDIA_CANVAS_DIMENSION, true);
+    assert.equal(huge.height <= MAX_MEDIA_CANVAS_DIMENSION, true);
+    assert.equal(huge.width * huge.height <= MAX_MEDIA_CANVAS_PIXELS, true);
+});
+
+test("app-media enforces image/video URL & Base64 cap security, subtitle caps, canvas clamping, rAF ResizeObserver, grant revocation, and trace logs", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const recordedLogs = [];
+    const logSpy = {
+        debug(event, fields) {
+            recordedLogs.push({ event, fields: fields ?? {}, level: "debug" });
+        },
+        error(event, fields) {
+            recordedLogs.push({ event, fields: fields ?? {}, level: "error" });
+        },
+        info(event, fields) {
+            recordedLogs.push({ event, fields: fields ?? {}, level: "info" });
+        },
+        trace(event, fields) {
+            recordedLogs.push({ event, fields: fields ?? {}, level: "trace" });
+        },
+        warn(event, fields) {
+            recordedLogs.push({ event, fields: fields ?? {}, level: "warn" });
+        },
+    };
+
+    // 1. Image loader blocks unsafe URLs, enforces pre-decode Base64 cap before atob, and emits media.image.load trace.
+    let atobCalls = 0;
+    const imgEl = doc.createElement("img");
+    const imgErrors = [];
+    let currentImageUrl = "https://evil.example/leak.png";
+    const oversizedBase64 = "A".repeat(45_000_000);
+    const imgLoader = createManagedImageLoader({
+        globalObject: /** @type {any} */ ({
+            Blob,
+            URL: { createObjectURL: () => "blob:should-not-create", revokeObjectURL() {} },
+            atob(input) {
+                atobCalls += 1;
+                return globalThis.atob(input);
+            },
+            document: doc,
+            performance: { now: () => 100 },
+        }),
+        imageElement: imgEl,
+        log: /** @type {any} */ (logSpy),
+        onError: (msg) => imgErrors.push(msg),
+        skipProbe: true,
+        transport: {
+            async readVaultFileBase64() {
+                return { bytesBase64: oversizedBase64, mimeType: "image/png" };
+            },
+            resolveVaultFileUrl: () => currentImageUrl,
+        },
+    });
+    t.after(() => imgLoader.dispose());
+
+    imgLoader.load("private/secret.png");
+    assert.equal(imgEl.src || "", "", "unsafe remote image URL must be blocked");
+    assert.equal(
+        recordedLogs.some((entry) => entry.event === "media.image_url_blocked"),
+        true
+    );
+
+    currentImageUrl = null;
+    imgLoader.load("private/huge-omitted-size.png");
+    await flushMicrotasks();
+    assert.equal(atobCalls, 0, "oversized image Base64 must be rejected BEFORE calling atob");
+    assert.equal(
+        recordedLogs.some((entry) => entry.event === "media.image_fallback_limit"),
+        true
+    );
+
+    currentImageUrl = "stratomicon-plugin://localhost/vault/private/secret.png";
+    imgLoader.load("private/secret.png");
+    imgEl.naturalWidth = 640;
+    imgEl.naturalHeight = 480;
+    imgEl.dispatchEvent({ type: "load" });
+    const imageTrace = recordedLogs.find((entry) => entry.event === "media.image.load" && entry.level === "trace");
+    assert.equal(imageTrace !== undefined, true, "must emit media.image.load trace");
+    assert.equal(typeof imageTrace.fields.duration_ms, "number");
+    assert.equal(JSON.stringify(imageTrace).includes("secret.png"), false, "trace must omit paths");
+
+    // 2. Video loader rejects remote https://, omits crossOrigin on Linux loopback http://127.0.0.1,
+    //    sets anonymous on stratomicon-plugin://, enforces pre-decode Base64 cap when sizeBytes=0, and emits media.video.load trace.
+    const videoEl = doc.createElement("video");
+    let videoAtobCalls = 0;
+    let videoDirectUrl = "https://evil.example/video.mp4";
+    const videoLoader = createManagedVideoLoader({
+        globalObject: /** @type {any} */ ({
+            Blob,
+            URL: { createObjectURL: () => "blob:v-1", revokeObjectURL() {} },
+            atob(input) {
+                videoAtobCalls += 1;
+                return globalThis.atob(input);
+            },
+            document: doc,
+            performance: { now: () => 250 },
+        }),
+        log: /** @type {any} */ (logSpy),
+        transport: {
+            async readVaultFileBase64() {
+                return { bytesBase64: oversizedBase64, mimeType: "video/mp4" };
+            },
+            resolveVaultFileUrl: () => videoDirectUrl,
+        },
+        videoElement: videoEl,
+    });
+    t.after(() => videoLoader.dispose());
+
+    videoLoader.load({ kind: "vault", relativePath: "clips/bad.mp4", sizeBytes: 0 });
+    assert.equal(videoEl.src || "", "", "remote https:// video URL must be rejected");
+
+    videoDirectUrl = null;
+    videoLoader.load({ kind: "vault", relativePath: "clips/huge-zero-size.mp4", sizeBytes: 0 });
+    await flushMicrotasks();
+    assert.equal(videoAtobCalls, 0, "oversized video Base64 with sizeBytes=0 must fail BEFORE atob");
+
+    videoDirectUrl = "http://127.0.0.1:45678/media/session-tok/vault/clips/demo.mp4";
+    videoLoader.load({ kind: "vault", relativePath: "clips/demo.mp4", sizeBytes: 2048 });
+    assert.equal(
+        videoEl.crossOrigin === null || videoEl.crossOrigin === undefined,
+        true,
+        "Linux loopback video stream must NOT set crossOrigin='anonymous'"
+    );
+
+    videoDirectUrl = "stratomicon-plugin://localhost/vault/clips/demo.mp4";
+    videoLoader.load({ kind: "vault", relativePath: "clips/demo.mp4", sizeBytes: 2048 });
+    assert.equal(videoEl.crossOrigin, "anonymous", "stratomicon-plugin:// video should enable anonymous CORS");
+    videoEl.videoWidth = 1280;
+    videoEl.videoHeight = 720;
+    videoEl.duration = 42;
+    videoEl.dispatchEvent({ type: "loadedmetadata" });
+    const videoTrace = recordedLogs.find((entry) => entry.event === "media.video.load" && entry.level === "trace");
+    assert.equal(videoTrace !== undefined, true, "must emit media.video.load trace");
+    assert.equal(typeof videoTrace.fields.duration_ms, "number");
+    assert.equal(JSON.stringify(videoTrace).includes("demo.mp4"), false);
+
+    // 3. Video viewport caps companion tracks at 16, blocks unsafe track URLs, clamps oversized canvas snapshots,
+    //    coalesces ResizeObserver via rAF, cancels on trimMemory/dispose, and emits media.video.snapshot trace.
+    const rafQueue = new Map();
+    let rafSeq = 0;
+    const cancelledRafIds = [];
+    let resizeTrigger = null;
+    class TrackingResizeObserver {
+        constructor(callback) {
+            resizeTrigger = callback;
+        }
+        disconnect() {}
+        observe() {}
+    }
+
+    const capturedCanvasSizes = [];
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const el = origCreateElement(tagName);
+        if (String(tagName).toLowerCase() === "canvas") {
+            el.getContext = () => ({
+                drawImage() {
+                    capturedCanvasSizes.push({ height: el.height, width: el.width });
+                },
+            });
+            el.toBlob = (cb) =>
+                cb({
+                    async arrayBuffer() {
+                        return PNG_HEADER_BYTES.buffer;
+                    },
+                });
+        }
+        return el;
+    };
+
+    const videoHost = doc.createElement("div");
+    const twentyTracks = Array.from({ length: 20 }, (_, idx) => ({
+        isDefault: idx === 0,
+        label: `Track ${idx}`,
+        relativePath: idx === 1 ? "clips/evil.vtt" : `clips/sub-${idx}.vtt`,
+        srclang: "en",
+    }));
+    const videoViewport = createVideoViewportController({
+        container: videoHost,
+        documentObject: doc,
+        file: { fileName: "ultra.mp4", relativePath: "clips/ultra.mp4", sizeBytes: 4096 },
+        files: /** @type {any} */ ({
+            async createBinaryVaultFile(relativePath) {
+                return { relativePath };
+            },
+        }),
+        globalObject: /** @type {any} */ ({
+            Blob,
+            ResizeObserver: TrackingResizeObserver,
+            URL,
+            btoa: globalThis.btoa,
+            cancelAnimationFrame(id) {
+                cancelledRafIds.push(id);
+                rafQueue.delete(id);
+            },
+            document: doc,
+            performance: { now: () => 500 },
+            requestAnimationFrame(fn) {
+                const id = ++rafSeq;
+                rafQueue.set(id, fn);
+                return id;
+            },
+        }),
+        log: /** @type {any} */ (logSpy),
+        shell: /** @type {any} */ ({ getVaultEpoch: () => 1, notify() {} }),
+        subtitleTracks: twentyTracks,
+        transport: {
+            resolveVaultFileUrl(path) {
+                if (path === "clips/evil.vtt") {
+                    return "https://evil.example/sub.vtt";
+                }
+                return `stratomicon-plugin://localhost/vault/${path}`;
+            },
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => videoViewport.dispose());
+
+    const mountedTracks = videoViewport.elements.video.querySelectorAll("track");
+    assert.equal(
+        mountedTracks.length,
+        MAX_COMPANION_SUBTITLE_TRACKS - 1,
+        "subtitle tracks must cap at 16 and exclude unsafe URLs"
+    );
+    assert.equal(
+        recordedLogs.some((entry) => entry.event === "media.video_subtitle_url_blocked"),
+        true
+    );
+
+    // Oversized video frame snapshot is clamped to canvas pixel/dimension caps and logs media.video.snapshot trace.
+    videoViewport.elements.video.videoWidth = 16000;
+    videoViewport.elements.video.videoHeight = 12000;
+    videoViewport.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "s",
+        preventDefault() {},
+        target: videoViewport.elements.shell,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(capturedCanvasSizes.length, 1);
+    assert.equal(capturedCanvasSizes[0].width <= MAX_MEDIA_CANVAS_DIMENSION, true);
+    assert.equal(capturedCanvasSizes[0].height <= MAX_MEDIA_CANVAS_DIMENSION, true);
+    assert.equal(
+        capturedCanvasSizes[0].width * capturedCanvasSizes[0].height <= MAX_MEDIA_CANVAS_PIXELS,
+        true
+    );
+    const snapshotTrace = recordedLogs.find(
+        (entry) => entry.event === "media.video.snapshot" && entry.level === "trace"
+    );
+    assert.equal(snapshotTrace !== undefined, true, "must emit media.video.snapshot trace");
+    assert.equal(snapshotTrace.fields.clamped, true);
+    assert.equal(typeof snapshotTrace.fields.duration_ms, "number");
+
+    // Multiple ResizeObserver notifications coalesce to 1 rAF and cancel cleanly on trimMemory().
+    const rafBeforeVideoResize = rafQueue.size;
+    resizeTrigger?.();
+    resizeTrigger?.();
+    resizeTrigger?.();
+    assert.equal(
+        rafQueue.size - rafBeforeVideoResize,
+        1,
+        "rapid ResizeObserver bursts must coalesce into 1 rAF"
+    );
+    videoViewport.trimMemory();
+    assert.equal(
+        rafQueue.size,
+        rafBeforeVideoResize,
+        "trimMemory() must cancel pending ResizeObserver rAF"
+    );
+    assert.equal(cancelledRafIds.length >= 1, true);
+
+    // 4. Image viewport clamps oversized copyCurrentImage canvas and cancels rAF ResizeObserver on trimMemory/dispose.
+    const imageHost = doc.createElement("div");
+    let imageResizeTrigger = null;
+    class ImageResizeObserver {
+        constructor(callback) {
+            imageResizeTrigger = callback;
+        }
+        disconnect() {}
+        observe() {}
+    }
+    const imageRafQueue = new Map();
+    const imageCancelledRaf = [];
+    let imageRafSeq = 0;
+    const imageViewport = createImageViewportController({
+        container: imageHost,
+        documentObject: doc,
+        file: { fileName: "huge.png", relativePath: "photos/huge.png", sizeBytes: 1024 },
+        globalObject: /** @type {any} */ ({
+            Blob,
+            ResizeObserver: ImageResizeObserver,
+            URL,
+            btoa: globalThis.btoa,
+            cancelAnimationFrame(id) {
+                imageCancelledRaf.push(id);
+                imageRafQueue.delete(id);
+            },
+            document: doc,
+            requestAnimationFrame(fn) {
+                const id = ++imageRafSeq;
+                imageRafQueue.set(id, fn);
+                return id;
+            },
+        }),
+        shell: /** @type {any} */ ({
+            clipboard: { async writeImage() { return true; } },
+            getVaultEpoch: () => 1,
+            notify() {},
+        }),
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => imageViewport.dispose());
+
+    imageViewport.elements.image.naturalWidth = 14000;
+    imageViewport.elements.image.naturalHeight = 14000;
+    imageViewport.elements.image.dispatchEvent({ type: "load" });
+    imageViewport.elements.copyImageButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const lastImageCanvas = capturedCanvasSizes[capturedCanvasSizes.length - 1];
+    assert.equal(lastImageCanvas.width <= MAX_MEDIA_CANVAS_DIMENSION, true);
+    assert.equal(lastImageCanvas.width * lastImageCanvas.height <= MAX_MEDIA_CANVAS_PIXELS, true);
+
+    const rafBeforeImageResize = imageRafQueue.size;
+    imageResizeTrigger?.();
+    imageResizeTrigger?.();
+    assert.equal(
+        imageRafQueue.size - rafBeforeImageResize,
+        1,
+        "image ResizeObserver must coalesce via rAF"
+    );
+    imageViewport.trimMemory();
+    assert.equal(
+        imageRafQueue.size,
+        rafBeforeImageResize,
+        "image trimMemory must cancel pending ResizeObserver rAF"
+    );
+    assert.equal(imageCancelledRaf.length >= 1, true);
+
+    // 5. media_viewer_workspace revokes invalid systemFile descriptors (missing displayPath) and cleans up overwritten windowId panes.
+    const revokedBadGrants = [];
+    const revokedFirstPaneGrants = [];
+    const workspace = createMediaViewerWorkspaceController({
+        context: /** @type {any} */ ({
+            files: null,
+            log: logSpy,
+            shell: { getVaultEpoch: () => 1, notify() {} },
+            signal: new AbortController().signal,
+            transport: {
+                async listVaultFiles() {
+                    return [];
+                },
+                resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+            },
+            ui: STRATOMICON_UI,
+        }),
+        documentObject: doc,
+        getPreferences: () => normalizeMediaPreferences({}),
+        globalObject: /** @type {any} */ ({ Blob, URL, document: doc }),
+        onStateChanged() {},
+    });
+    t.after(() => workspace.dispose());
+
+    const makeWinShell = () => ({
+        setHeaderBadge() {},
+        setSubtitle() {},
+        setTitle() {},
+    });
+
+    // Invalid launch systemFile (missing displayPath) must still have its live revoke() invoked.
+    workspace.mount({
+        container: doc.createElement("div"),
+        launchParams: {
+            systemFile: {
+                displayPath: "",
+                grantToken: "bad-grant-launch",
+                async revoke() {
+                    revokedBadGrants.push("launch");
+                },
+            },
+        },
+        restoredState: null,
+        windowId: "win-bad-grant",
+        windowShell: makeWinShell(),
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedBadGrants, ["launch"], "invalid launch systemFile must be revoked");
+
+    // Invalid openSystemFile payload must also revoke raw systemFile.
+    workspace.openSystemFile({
+        systemFile: {
+            displayPath: "",
+            grantToken: "bad-grant-open",
+            async revoke() {
+                revokedBadGrants.push("open");
+            },
+        },
+        windowId: "win-bad-grant",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedBadGrants, ["launch", "open"], "invalid openSystemFile must be revoked");
+
+    // Mounting duplicate windowId must dispose existing pane (revoking its grant cleanly) before overwriting.
+    workspace.mount({
+        container: doc.createElement("div"),
+        launchParams: {
+            systemFile: {
+                displayPath: "/tmp/first.png",
+                fileName: "first.png",
+                fileUrl: "stratomicon-plugin://localhost/system-file/grant-first",
+                grantToken: "grant-first",
+                mimeType: "image/png",
+                async revoke() {
+                    revokedFirstPaneGrants.push("grant-first");
+                },
+                sizeBytes: 100,
+            },
+        },
+        restoredState: null,
+        windowId: "win-dup",
+        windowShell: makeWinShell(),
+    });
+    workspace.mount({
+        container: doc.createElement("div"),
+        launchParams: { relativePath: "photos/second.png" },
+        restoredState: null,
+        windowId: "win-dup",
+        windowShell: makeWinShell(),
+    });
+    await flushMicrotasks();
+    assert.deepEqual(
+        revokedFirstPaneGrants,
+        ["grant-first"],
+        "overwriting an existing windowId must clean up the prior pane and revoke its grant"
+    );
 });

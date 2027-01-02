@@ -5,6 +5,7 @@
 
 use std::sync::atomic::AtomicBool;
 
+use stratomicon_protocol::CoreBridge;
 use tauri::AppHandle;
 
 use crate::error::IpcError;
@@ -101,7 +102,10 @@ pub(crate) fn delete_permanently(
 /// # Errors
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
-pub(crate) fn eject_device(_device_id: &str) -> Result<(), IpcError> {
+pub(crate) fn eject_device(
+    _device_id: &str,
+    _log_bridge: Option<&CoreBridge>,
+) -> Result<(), IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
 
@@ -133,7 +137,10 @@ pub(crate) fn extract_archive(
 /// # Errors
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
-pub(crate) fn get_disk_space(_raw_path: &str) -> Result<SystemDiskSpaceDto, IpcError> {
+pub(crate) fn get_disk_space(
+    _raw_path: &str,
+    _log_bridge: Option<&CoreBridge>,
+) -> Result<SystemDiskSpaceDto, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
 
@@ -142,7 +149,9 @@ pub(crate) fn get_disk_space(_raw_path: &str) -> Result<SystemDiskSpaceDto, IpcE
 /// # Errors
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
-pub(crate) fn list_devices() -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
+pub(crate) fn list_devices(
+    _log_bridge: Option<&CoreBridge>,
+) -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
 
@@ -344,6 +353,9 @@ pub(crate) fn trash_entries(_paths: &[String]) -> Result<Vec<String>, IpcError> 
 /// # Errors
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
-pub(crate) fn unmount_device(_device_id: &str) -> Result<(), IpcError> {
+pub(crate) fn unmount_device(
+    _device_id: &str,
+    _log_bridge: Option<&CoreBridge>,
+) -> Result<(), IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }

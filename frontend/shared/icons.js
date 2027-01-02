@@ -5,6 +5,7 @@
  * Safe-DOM SVG icon factory shared by the Stratomicon App Shell and UI plugins.
  */
 
+const ICON_TEMPLATE_CACHE = new WeakMap();
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
 export const ICON_DEFINITIONS = new Map([
@@ -766,24 +767,59 @@ export const ICON_DEFINITIONS = new Map([
 ]);
 
 /**
- * Builds an inline SVG icon element using safe DOM element APIs.
+ * Builds an inline SVG icon element using safe DOM element APIs, cloning from a per-document
+ * cached template when `cloneNode` is available.
  * @param {Document} documentObject DOM document factory.
  * @param {string} iconName Canonical icon identifier.
  * @param {string} [extraClass] Optional extra CSS class name.
  * @returns {SVGElement}
  */
 export function createShellIcon(documentObject, iconName, extraClass = "") {
+    const resolvedName = ICON_DEFINITIONS.has(iconName) ? iconName : "plug";
+    const className = extraClass ? `ui-icon ${extraClass}` : "ui-icon";
+
+    if (documentObject !== null && typeof documentObject === "object") {
+        let documentCache = ICON_TEMPLATE_CACHE.get(documentObject);
+        if (!documentCache) {
+            documentCache = new Map();
+            ICON_TEMPLATE_CACHE.set(documentObject, documentCache);
+        }
+        let template = documentCache.get(resolvedName);
+        if (!template) {
+            template = buildIconSvgElement(documentObject, resolvedName, "");
+            documentCache.set(resolvedName, template);
+        }
+        if (typeof template.cloneNode === "function") {
+            const cloned = /** @type {SVGElement} */ (template.cloneNode(true));
+            cloned.setAttribute("class", className);
+            return cloned;
+        }
+    }
+
+    return buildIconSvgElement(documentObject, resolvedName, className);
+}
+
+/**
+ * Constructs one inline SVG element for `resolvedName` without template cloning.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} resolvedName Validated icon key from `ICON_DEFINITIONS`.
+ * @param {string} className Target CSS class attribute string.
+ * @returns {SVGElement}
+ */
+function buildIconSvgElement(documentObject, resolvedName, className) {
     const createSvgNode =
         typeof documentObject.createElementNS === "function"
             ? (tag) => documentObject.createElementNS(SVG_NAMESPACE, tag)
             : (tag) => documentObject.createElement(tag);
 
     const svg = createSvgNode("svg");
-    svg.setAttribute("class", extraClass ? `ui-icon ${extraClass}` : "ui-icon");
+    if (className.length > 0) {
+        svg.setAttribute("class", className);
+    }
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
 
-    const shapes = ICON_DEFINITIONS.get(iconName) ?? ICON_DEFINITIONS.get("plug") ?? [];
+    const shapes = ICON_DEFINITIONS.get(resolvedName) ?? [];
     for (const [tag, attributes] of shapes) {
         const element = createSvgNode(tag);
         for (const [key, value] of Object.entries(attributes)) {

@@ -261,20 +261,29 @@ export function createShellContextMenuHost(options) {
                 ? commandRegistry.listAllActions()
                 : commandRegistry && typeof commandRegistry.getCommands === "function"
                   ? commandRegistry.getCommands().map((entry) => ({
+                        canExecuteGlobally: true,
                         category: entry.category,
                         contexts: ["global"],
                         danger: false,
                         description: entry.description ?? "",
+                        hasDynamicCondition: false,
                         icon: entry.icon ?? null,
                         id: entry.id,
                         isBuiltIn: entry.pluginId === null,
+                        isCore: false,
                         keywords: entry.keywords ?? [],
                         menuGroup: "default",
                         menuOrder: 100,
+                        origin: entry.pluginId === null ? "shell" : "external",
+                        placements: ["command_palette"],
                         pluginId: entry.pluginId ?? null,
+                        routing: null,
                         shortLabel: "",
                         shortcut: entry.shortcut ?? null,
+                        shortcuts: entry.shortcut ? [entry.shortcut] : [],
+                        sourceKind: "command",
                         title: entry.title,
+                        windowTypeId: null,
                     }))
                   : [];
         /** @type {Map<string, Readonly<ShellActionSnapshot>>} */

@@ -55,7 +55,8 @@ cargo run -p stratomicon-server -- --stdio --vault /tmp/stratomicon-dev-vault
 Build or package utilities:
 
 ```bash
-./scripts/install-linux.sh              # Install/update for current user (~/.local; --system for /usr/local)
+./scripts/build-linux.sh                # Build Linux desktop binary into dist/linux/
+./scripts/install-linux.sh              # Install/update from dist/linux/ (~/.local; --system for /usr/local; --no-build to reuse dist/linux/)
 ./scripts/build-android-apk.sh --debug  # Android APK
 ./scripts/build-plugin-wasm.sh          # Rebuild optional Core app-pdf WASM
 ./scripts/pack-plugin.sh plugins/core/app-pdf

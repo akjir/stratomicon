@@ -17,9 +17,15 @@ import {
     resolveCurvedArrowControlPoint,
 } from "./image_annotator_model.js";
 import { decodeBase64ToBytes } from "./media_model.js";
+import { clampCanvasExportDimensions } from "./media_security.js";
 
 const HIGHLIGHTER_ALPHA = 0.36;
+const MAX_REDACT_SAMPLE_DIMENSION = 2048;
+const MAX_REDACT_SAMPLE_PIXELS = MAX_REDACT_SAMPLE_DIMENSION * MAX_REDACT_SAMPLE_DIMENSION;
 const SELECTION_ACCENT = "#5e9ff8";
+
+/** @type {WeakMap<Document, HTMLCanvasElement>} */
+const REDACT_SCRATCH_CANVASES = new WeakMap();
 
 /**
  * Renders the source image, all vector annotations, and active crop into a full-resolution
@@ -39,14 +45,22 @@ export async function exportAnnotatedPngBytes(documentObject, sourceImage, docSt
     const crop = clampCropRect(docState.crop, naturalWidth, naturalHeight);
     const outWidth = crop ? crop.width : naturalWidth;
     const outHeight = crop ? crop.height : naturalHeight;
+    const exportBounds = clampCanvasExportDimensions(outWidth, outHeight);
+    if (exportBounds === null) {
+        return null;
+    }
 
     const canvas = documentObject.createElement("canvas");
     try {
-        canvas.width = outWidth;
-        canvas.height = outHeight;
+        canvas.width = exportBounds.width;
+        canvas.height = exportBounds.height;
         const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
         if (!ctx || typeof ctx.drawImage !== "function") {
             return null;
+        }
+        ctx.save();
+        if (exportBounds.clamped) {
+            ctx.scale(exportBounds.width / outWidth, exportBounds.height / outHeight);
         }
         if (crop) {
             ctx.drawImage(
@@ -78,11 +92,30 @@ export async function exportAnnotatedPngBytes(documentObject, sourceImage, docSt
                 sourceImage,
             });
         }
+        ctx.restore();
         return await extractCanvasPngBytes(canvas, options.globalObject ?? globalThis);
     } finally {
         canvas.width = 0;
         canvas.height = 0;
+        releaseAnnotatorScratchCanvas(documentObject);
     }
+}
+
+/**
+ * Releases and zeroes any reusable redaction scratch `<canvas>` associated with `documentObject`.
+ * @param {Document | null | undefined} documentObject Owning document.
+ */
+export function releaseAnnotatorScratchCanvas(documentObject) {
+    if (!documentObject) {
+        return;
+    }
+    const scratch = REDACT_SCRATCH_CANVASES.get(documentObject);
+    if (!scratch) {
+        return;
+    }
+    REDACT_SCRATCH_CANVASES.delete(documentObject);
+    scratch.width = 0;
+    scratch.height = 0;
 }
 
 /**
@@ -400,8 +433,8 @@ function drawRedactLayer(ctx, layer, env) {
         return;
     }
 
-    // Pixelated mosaic redaction: downsample region from sourceImage into a tiny offscreen canvas
-    // and upscale with imageSmoothingEnabled = false so underlying text is irreversibly obscured.
+    // Pixelated mosaic redaction: downsample region from sourceImage into a reusable bounded
+    // offscreen scratch canvas and upscale with imageSmoothingEnabled = false.
     const doc = env.documentObject;
     const sourceImage = env.sourceImage;
     if (
@@ -411,30 +444,62 @@ function drawRedactLayer(ctx, layer, env) {
         env.naturalHeight > 0 &&
         typeof doc.createElement === "function"
     ) {
-        const sampleW = Math.max(1, Math.ceil(w / blockSize));
-        const sampleH = Math.max(1, Math.ceil(h / blockSize));
-        const sampleCanvas = doc.createElement("canvas");
-        try {
-            sampleCanvas.width = sampleW;
-            sampleCanvas.height = sampleH;
-            const sampleCtx =
-                typeof sampleCanvas.getContext === "function"
-                    ? sampleCanvas.getContext("2d")
-                    : null;
-            if (sampleCtx && typeof sampleCtx.drawImage === "function") {
-                sampleCtx.drawImage(sourceImage, x, y, w, h, 0, 0, sampleW, sampleH);
-                const prevSmoothing = ctx.imageSmoothingEnabled;
-                ctx.imageSmoothingEnabled = false;
-                ctx.drawImage(sampleCanvas, 0, 0, sampleW, sampleH, x, y, w, h);
-                ctx.imageSmoothingEnabled = prevSmoothing;
-                ctx.restore();
-                return;
+        const sampleBounds = clampCanvasExportDimensions(
+            Math.max(1, Math.ceil(w / blockSize)),
+            Math.max(1, Math.ceil(h / blockSize)),
+            MAX_REDACT_SAMPLE_DIMENSION,
+            MAX_REDACT_SAMPLE_PIXELS
+        );
+        if (sampleBounds !== null) {
+            let sampleCanvas = REDACT_SCRATCH_CANVASES.get(doc) ?? null;
+            if (sampleCanvas === null) {
+                sampleCanvas = doc.createElement("canvas");
+                REDACT_SCRATCH_CANVASES.set(doc, sampleCanvas);
             }
-        } catch {
-            // Fall through to deterministic opaque mosaic grid when canvas sampling is mocked/blocked.
-        } finally {
-            sampleCanvas.width = 0;
-            sampleCanvas.height = 0;
+            try {
+                if (sampleCanvas.width !== sampleBounds.width) {
+                    sampleCanvas.width = sampleBounds.width;
+                }
+                if (sampleCanvas.height !== sampleBounds.height) {
+                    sampleCanvas.height = sampleBounds.height;
+                }
+                const sampleCtx =
+                    typeof sampleCanvas.getContext === "function"
+                        ? sampleCanvas.getContext("2d")
+                        : null;
+                if (sampleCtx && typeof sampleCtx.drawImage === "function") {
+                    sampleCtx.clearRect?.(0, 0, sampleBounds.width, sampleBounds.height);
+                    sampleCtx.drawImage(
+                        sourceImage,
+                        x,
+                        y,
+                        w,
+                        h,
+                        0,
+                        0,
+                        sampleBounds.width,
+                        sampleBounds.height
+                    );
+                    const prevSmoothing = ctx.imageSmoothingEnabled;
+                    ctx.imageSmoothingEnabled = false;
+                    ctx.drawImage(
+                        sampleCanvas,
+                        0,
+                        0,
+                        sampleBounds.width,
+                        sampleBounds.height,
+                        x,
+                        y,
+                        w,
+                        h
+                    );
+                    ctx.imageSmoothingEnabled = prevSmoothing;
+                    ctx.restore();
+                    return;
+                }
+            } catch {
+                // Fall through to deterministic opaque mosaic grid when canvas sampling is mocked/blocked.
+            }
         }
     }
 

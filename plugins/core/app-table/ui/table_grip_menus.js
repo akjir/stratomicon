@@ -49,9 +49,11 @@ const TABLE_ROW_CLIPBOARD_TYPE = "plugin:app-table/row";
  *   colIndex: number,
  *   getModel: () => TableModel,
  *   isDisposed: () => boolean,
+ *   log?: Readonly<PluginLogApi> | null,
  *   nom: Readonly<NomHandlerViewContext>,
  *   onCloseMenu: (shouldRestoreFocus?: boolean) => void,
  *   onCommitModel: (nextModel: TableModel, nextCell?: GripCellLocation | null, patchHint?: TableCommitPatchHint | null) => void,
+ *   onNotice?: ((message: string) => void) | null,
  * }} options Column grip menu bindings.
  * @returns {{ firstFocusableItem: HTMLButtonElement | null, menu: HTMLDivElement }}
  */
@@ -63,9 +65,11 @@ export function buildColumnGripMenu(documentObject, options) {
         colIndex,
         getModel,
         isDisposed,
+        log = null,
         nom,
         onCloseMenu,
         onCommitModel,
+        onNotice = null,
     } = options;
     const model = getModel();
     const menu = documentObject.createElement("div");
@@ -95,20 +99,31 @@ export function buildColumnGripMenu(documentObject, options) {
         }
         const lines =
             columnData.header !== null ? [columnData.header, ...columnData.cells] : [...columnData.cells];
-        const written = await clipboard.write({
-            dataByType: {
-                [TABLE_COLUMN_CLIPBOARD_TYPE]: columnData,
-                "text/plain": lines.join("\n"),
-            },
-            effect,
-            types: [TABLE_COLUMN_CLIPBOARD_TYPE, "text/plain"],
-        });
-        const latestModel = getModel();
-        if (written !== null && effect === "cut" && !isDisposed() && getColumnCount(latestModel) > 1) {
-            onCommitModel(deleteColumn(latestModel, colIndex), {
-                ...activeCell,
-                col: Math.min(colIndex, getColumnCount(latestModel) - 2),
+        try {
+            const written = await clipboard.write({
+                dataByType: {
+                    [TABLE_COLUMN_CLIPBOARD_TYPE]: columnData,
+                    "text/plain": lines.join("\n"),
+                },
+                effect,
+                types: [TABLE_COLUMN_CLIPBOARD_TYPE, "text/plain"],
             });
+            const latestModel = getModel();
+            if (written !== null && effect === "cut" && !isDisposed() && getColumnCount(latestModel) > 1) {
+                onCommitModel(deleteColumn(latestModel, colIndex), {
+                    ...activeCell,
+                    col: Math.min(colIndex, getColumnCount(latestModel) - 2),
+                });
+            }
+        } catch (error) {
+            emitGripClipboardWarning(log, effect === "cut" ? "cut_column" : "copy_column", error);
+            if (!isDisposed()) {
+                onNotice?.(
+                    effect === "cut"
+                        ? "Could not cut column to clipboard."
+                        : "Could not copy column to clipboard."
+                );
+            }
         }
     };
 
@@ -117,20 +132,27 @@ export function buildColumnGripMenu(documentObject, options) {
         if (typeof clipboard?.read !== "function" || getColumnCount(currentModel) >= MAX_TABLE_COLUMNS) {
             return;
         }
-        const payload = await clipboard.read();
-        if (isDisposed() || !payload) {
-            return;
-        }
-        const columnData = payload.dataByType?.[TABLE_COLUMN_CLIPBOARD_TYPE];
-        if (!columnData || typeof columnData !== "object") {
-            return;
-        }
-        onCommitModel(insertColumnWithData(getModel(), colIndex + 1, columnData), {
-            ...activeCell,
-            col: colIndex + 1,
-        });
-        if (payload.effect === "cut" && typeof clipboard.consumeCut === "function") {
-            clipboard.consumeCut(payload.id);
+        try {
+            const payload = await clipboard.read();
+            if (isDisposed() || !payload) {
+                return;
+            }
+            const columnData = payload.dataByType?.[TABLE_COLUMN_CLIPBOARD_TYPE];
+            if (!columnData || typeof columnData !== "object") {
+                return;
+            }
+            onCommitModel(insertColumnWithData(getModel(), colIndex + 1, columnData), {
+                ...activeCell,
+                col: colIndex + 1,
+            });
+            if (payload.effect === "cut" && typeof clipboard.consumeCut === "function") {
+                clipboard.consumeCut(payload.id);
+            }
+        } catch (error) {
+            emitGripClipboardWarning(log, "paste_column", error);
+            if (!isDisposed()) {
+                onNotice?.("Could not paste column from clipboard.");
+            }
         }
     };
 
@@ -258,8 +280,10 @@ export function buildColumnGripMenu(documentObject, options) {
  *   clipboard: Readonly<Partial<ShellClipboardApi>> | null,
  *   getModel: () => TableModel,
  *   isDisposed: () => boolean,
+ *   log?: Readonly<PluginLogApi> | null,
  *   onCloseMenu: (shouldRestoreFocus?: boolean) => void,
  *   onCommitModel: (nextModel: TableModel, nextCell?: GripCellLocation | null, patchHint?: TableCommitPatchHint | null) => void,
+ *   onNotice?: ((message: string) => void) | null,
  *   rowIndex: number,
  * }} options Row grip menu bindings.
  * @returns {{ firstFocusableItem: HTMLButtonElement | null, menu: HTMLDivElement }}
@@ -270,8 +294,10 @@ export function buildRowGripMenu(documentObject, options) {
         clipboard,
         getModel,
         isDisposed,
+        log = null,
         onCloseMenu,
         onCommitModel,
+        onNotice = null,
         rowIndex,
     } = options;
     const model = getModel();
@@ -296,30 +322,41 @@ export function buildRowGripMenu(documentObject, options) {
         if (rowData === null || typeof clipboard?.write !== "function") {
             return;
         }
-        const written = await clipboard.write({
-            dataByType: {
-                [TABLE_ROW_CLIPBOARD_TYPE]: rowData,
-                "text/plain": rowData.cells.join("\t"),
-            },
-            effect,
-            types: [TABLE_ROW_CLIPBOARD_TYPE, "text/plain"],
-        });
-        const latestModel = getModel();
-        if (
-            written !== null &&
-            effect === "cut" &&
-            !isDisposed() &&
-            (latestModel.hasHeader || latestModel.rows.length > 1)
-        ) {
-            onCommitModel(
-                deleteRow(latestModel, rowIndex),
-                {
-                    col: activeCell.col,
-                    row: Math.max(0, Math.min(rowIndex, latestModel.rows.length - 2)),
-                    section: "body",
+        try {
+            const written = await clipboard.write({
+                dataByType: {
+                    [TABLE_ROW_CLIPBOARD_TYPE]: rowData,
+                    "text/plain": rowData.cells.join("\t"),
                 },
-                { kind: "delete-row", rowIndex }
-            );
+                effect,
+                types: [TABLE_ROW_CLIPBOARD_TYPE, "text/plain"],
+            });
+            const latestModel = getModel();
+            if (
+                written !== null &&
+                effect === "cut" &&
+                !isDisposed() &&
+                (latestModel.hasHeader || latestModel.rows.length > 1)
+            ) {
+                onCommitModel(
+                    deleteRow(latestModel, rowIndex),
+                    {
+                        col: activeCell.col,
+                        row: Math.max(0, Math.min(rowIndex, latestModel.rows.length - 2)),
+                        section: "body",
+                    },
+                    { kind: "delete-row", rowIndex }
+                );
+            }
+        } catch (error) {
+            emitGripClipboardWarning(log, effect === "cut" ? "cut_row" : "copy_row", error);
+            if (!isDisposed()) {
+                onNotice?.(
+                    effect === "cut"
+                        ? "Could not cut row to clipboard."
+                        : "Could not copy row to clipboard."
+                );
+            }
         }
     };
 
@@ -327,25 +364,32 @@ export function buildRowGripMenu(documentObject, options) {
         if (typeof clipboard?.read !== "function" || getModel().rows.length >= MAX_TABLE_ROWS) {
             return;
         }
-        const payload = await clipboard.read();
-        if (isDisposed() || !payload) {
-            return;
-        }
-        const rowData = payload.dataByType?.[TABLE_ROW_CLIPBOARD_TYPE];
-        if (!rowData || typeof rowData !== "object") {
-            return;
-        }
-        onCommitModel(
-            insertRowWithData(getModel(), rowIndex + 1, rowData),
-            {
-                col: activeCell.col,
-                row: rowIndex + 1,
-                section: "body",
-            },
-            { kind: "insert-row", rowIndex: rowIndex + 1 }
-        );
-        if (payload.effect === "cut" && typeof clipboard.consumeCut === "function") {
-            clipboard.consumeCut(payload.id);
+        try {
+            const payload = await clipboard.read();
+            if (isDisposed() || !payload) {
+                return;
+            }
+            const rowData = payload.dataByType?.[TABLE_ROW_CLIPBOARD_TYPE];
+            if (!rowData || typeof rowData !== "object") {
+                return;
+            }
+            onCommitModel(
+                insertRowWithData(getModel(), rowIndex + 1, rowData),
+                {
+                    col: activeCell.col,
+                    row: rowIndex + 1,
+                    section: "body",
+                },
+                { kind: "insert-row", rowIndex: rowIndex + 1 }
+            );
+            if (payload.effect === "cut" && typeof clipboard.consumeCut === "function") {
+                clipboard.consumeCut(payload.id);
+            }
+        } catch (error) {
+            emitGripClipboardWarning(log, "paste_row", error);
+            if (!isDisposed()) {
+                onNotice?.("Could not paste row from clipboard.");
+            }
         }
     };
 
@@ -550,6 +594,54 @@ function attachMenuKeyboardNavigation(menu) {
         }
         /** @type {HTMLButtonElement} */ (enabledButtons[nextIndex]).focus?.();
     });
+}
+
+/**
+ * Emits a sanitized structured `warn` log when a table grip clipboard operation rejects.
+ * @param {Readonly<PluginLogApi> | null} log Scoped plugin log API.
+ * @param {string} action Clipboard operation identifier.
+ * @param {unknown} error Caught clipboard rejection.
+ */
+function emitGripClipboardWarning(log, action, error) {
+    if (typeof log?.warn !== "function") {
+        return;
+    }
+    const code = extractClipboardErrorCode(error);
+    try {
+        void Promise.resolve(
+            log.warn(
+                "table.clipboard_failed",
+                { action, code },
+                "Table clipboard operation failed."
+            )
+        ).catch(() => {});
+    } catch {
+        // Never allow logging failures to disrupt table editing.
+    }
+}
+
+/**
+ * Extracts a bounded, privacy-safe diagnostic error code from a clipboard rejection.
+ * @param {unknown} error Caught error value.
+ * @returns {string}
+ */
+function extractClipboardErrorCode(error) {
+    if (error && typeof error === "object") {
+        const record = /** @type {Record<string, unknown>} */ (error);
+        if (typeof record.code === "string") {
+            const cleaned = record.code.trim().replace(/[^A-Za-z0-9_.:-]/g, "_");
+            if (cleaned.length > 0) {
+                return cleaned.slice(0, 64);
+            }
+        }
+        if (typeof record.name === "string") {
+            const cleanedName = record.name.trim().replace(/[^A-Za-z0-9_.:-]/g, "_");
+            if (cleanedName.length > 0 && cleanedName !== "Error") {
+                return cleanedName.slice(0, 64);
+            }
+        }
+    }
+    return "clipboard_failed";
 }
 
 /**

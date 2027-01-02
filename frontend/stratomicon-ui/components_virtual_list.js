@@ -203,7 +203,7 @@ export function createVirtualList(documentObject, options) {
             if (fullRebuild) {
                 renderedRowNodes.clear();
             } else {
-                for (const [cachedIndex, cachedNode] of [...renderedRowNodes.entries()]) {
+                for (const [cachedIndex, cachedNode] of renderedRowNodes.entries()) {
                     if (cachedIndex < startIndex || cachedIndex > endIndex) {
                         renderedRowNodes.delete(cachedIndex);
                         if (cachedNode.parentNode === viewport) {
@@ -447,13 +447,6 @@ function reconcileViewportRows(documentObject, viewport, desiredNodes, fullRebui
         return;
     }
 
-    /** @type {Set<Node>} */
-    const desiredSet = new Set(desiredNodes);
-    for (const existing of [...viewport.childNodes]) {
-        if (!desiredSet.has(existing)) {
-            viewport.removeChild(existing);
-        }
-    }
     let index = 0;
     while (index < desiredNodes.length) {
         const currentAtIndex = viewport.childNodes[index] ?? null;
@@ -479,6 +472,13 @@ function reconcileViewportRows(documentObject, viewport, desiredNodes, fullRebui
             }
         }
         index = runEnd;
+    }
+    while (viewport.childNodes.length > desiredNodes.length) {
+        const trailingNode = viewport.childNodes[viewport.childNodes.length - 1];
+        if (!trailingNode) {
+            break;
+        }
+        viewport.removeChild(trailingNode);
     }
 }
 

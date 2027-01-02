@@ -17,6 +17,7 @@ import {
     MIN_SELECTION_EDGE_PX,
     applyAspectConstraint,
     clampViewportRect,
+    createManagedPngImageUrl,
     cycleAspectMode,
     decodeBase64ToBytes,
     encodeUint8ArrayToBase64,
@@ -249,9 +250,19 @@ export function openScreenshotSelectionOverlay(options) {
     const viewport = resolveViewportSize(documentObject, globalObject);
     const abortController = new AbortController();
     const signal = abortController.signal;
+    const requestAnimationFrameFn =
+        typeof globalObject?.requestAnimationFrame === "function"
+            ? globalObject.requestAnimationFrame.bind(globalObject)
+            : null;
+    const cancelAnimationFrameFn =
+        typeof globalObject?.cancelAnimationFrame === "function"
+            ? globalObject.cancelAnimationFrame.bind(globalObject)
+            : null;
 
     let disposed = false;
     let committing = false;
+    /** @type {number | null} */
+    let pendingVisualRafId = null;
     /** @type {import("./screenshot_model.js").ScreenshotAspectMode} */
     let aspectMode = "free";
     let editAfterCapture = false;
@@ -364,11 +375,19 @@ export function openScreenshotSelectionOverlay(options) {
         helpCard
     );
 
+    const cancelPendingVisualRaf = () => {
+        if (pendingVisualRafId !== null) {
+            cancelAnimationFrameFn?.(pendingVisualRafId);
+            pendingVisualRafId = null;
+        }
+    };
+
     const dispose = () => {
         if (disposed) {
             return;
         }
         disposed = true;
+        cancelPendingVisualRaf();
         abortController.abort();
         backgroundSource.revoke();
         frozenImage.removeAttribute("src");
@@ -471,10 +490,25 @@ export function openScreenshotSelectionOverlay(options) {
         helpCard.hidden = !shortcutsOpen;
     };
 
+    const scheduleOverlayVisualSync = () => {
+        if (requestAnimationFrameFn === null) {
+            syncOverlayVisuals();
+            return;
+        }
+        if (pendingVisualRafId !== null) {
+            return;
+        }
+        pendingVisualRafId = requestAnimationFrameFn(() => {
+            pendingVisualRafId = null;
+            syncOverlayVisuals();
+        });
+    };
+
     const commitRegion = async (regionRect) => {
         if (disposed || committing) {
             return;
         }
+        cancelPendingVisualRaf();
         committing = true;
         const clampedRegion = clampViewportRect(regionRect, viewport.width, viewport.height);
         const effectiveRegion =
@@ -617,7 +651,7 @@ export function openScreenshotSelectionOverlay(options) {
             } else {
                 hoveredTile = findHoveredTileRect(tileRects, pointerX, pointerY);
             }
-            syncOverlayVisuals();
+            scheduleOverlayVisualSync();
         },
         { signal }
     );
@@ -629,6 +663,7 @@ export function openScreenshotSelectionOverlay(options) {
             if (disposed || committing || dragOrigin === null) {
                 return;
             }
+            cancelPendingVisualRaf();
             const origin = dragOrigin;
             dragOrigin = null;
             if (
@@ -819,38 +854,6 @@ function createDiv(documentObject, className) {
     const element = documentObject.createElement("div");
     element.className = className;
     return element;
-}
-
-function createManagedPngImageUrl(pngBase64, globalObject) {
-    const BlobCtor = /** @type {typeof Blob | undefined} */ (globalObject?.Blob ?? globalThis.Blob);
-    const urlBridge = /** @type {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | undefined} */ (
-        globalObject?.URL ?? globalThis.URL
-    );
-    if (
-        typeof BlobCtor === "function" &&
-        typeof urlBridge?.createObjectURL === "function"
-    ) {
-        const bytes = decodeBase64ToBytes(pngBase64, globalObject);
-        if (bytes !== null && bytes.length > 0) {
-            const blobUrl = urlBridge.createObjectURL(
-                new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: "image/png" })
-            );
-            return {
-                revoke: () => {
-                    try {
-                        urlBridge.revokeObjectURL?.(blobUrl);
-                    } catch {
-                        // Ignore synthetic URL revocation failures.
-                    }
-                },
-                url: blobUrl,
-            };
-        }
-    }
-    return {
-        revoke: () => {},
-        url: `data:image/png;base64,${pngBase64}`,
-    };
 }
 
 async function extractCanvasPngBytes(canvas, globalObject) {

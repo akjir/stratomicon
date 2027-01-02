@@ -18,6 +18,17 @@ const MAX_SVG_PREFIX_SCAN_BYTES: usize = 8 * 1024;
 /// Canonical 8-byte PNG signature.
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+/// Outcome of scanning an XML prolog for a root `<svg` opening element.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SvgPrologOutcome {
+    /// Input is an SVG containing a forbidden `<!DOCTYPE` or `<!ENTITY` declaration.
+    ForbiddenXmlConstruct,
+    /// Input does not represent an SVG root document.
+    NotSvg,
+    /// Found a safe `<svg` opening tag at this UTF-8 byte offset within the trimmed prefix.
+    SvgStart(usize),
+}
+
 /// Attempts to recognize and probe a non-ISOBMFF raster or vector image container.
 ///
 /// Returns `true` when `bytes` matched a known image signature and populated `report`.
@@ -499,19 +510,46 @@ fn try_probe_svg(bytes: &[u8], report: &mut MediaProbeReport) -> bool {
     if prefix.contains(&0) {
         return false;
     }
-    let Ok(text) = std::str::from_utf8(prefix) else {
-        return false;
+    let text = match std::str::from_utf8(prefix) {
+        Ok(valid) => valid,
+        Err(error) if error.error_len().is_none() && prefix_len < bytes.len() => {
+            let Some(valid_prefix) = prefix.get(..error.valid_up_to()) else {
+                return false;
+            };
+            let Ok(valid) = std::str::from_utf8(valid_prefix) else {
+                return false;
+            };
+            valid
+        }
+        Err(_) => return false,
     };
     let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text).trim_start();
     if !trimmed.starts_with('<') {
         return false;
     }
 
-    let Some(svg_start) = find_svg_opening_tag(trimmed) else {
-        return false;
+    let svg_start = match find_svg_opening_tag(trimmed) {
+        SvgPrologOutcome::NotSvg => return false,
+        SvgPrologOutcome::ForbiddenXmlConstruct => {
+            report.set_container("svg");
+            report.detected_mime = Some("image/svg+xml".to_owned());
+            report.media_kind = MediaProbeKind::Image;
+            report.image = None;
+            report.push_issue("forbidden_xml_construct");
+            return true;
+        }
+        SvgPrologOutcome::SvgStart(start) => start,
     };
     let rest = &trimmed[svg_start..];
-    let tag_end = rest.find('>').unwrap_or(rest.len());
+    if contains_forbidden_xml_construct_ascii(rest.as_bytes()) {
+        report.set_container("svg");
+        report.detected_mime = Some("image/svg+xml".to_owned());
+        report.media_kind = MediaProbeKind::Image;
+        report.image = None;
+        report.push_issue("forbidden_xml_construct");
+        return true;
+    }
+    let tag_end = find_xml_tag_end(rest).unwrap_or(rest.len());
     let opening_tag = &rest[..tag_end];
 
     let (mut width, mut height) = parse_svg_viewbox(opening_tag).unwrap_or((None, None));
@@ -539,35 +577,146 @@ fn try_probe_svg(bytes: &[u8], report: &mut MediaProbeReport) -> bool {
     true
 }
 
-/// Locates the root `<svg` tag while skipping XML prolog declarations, comments, and `DOCTYPE`.
-fn find_svg_opening_tag(text: &str) -> Option<usize> {
+/// Returns true when `bytes` contains an ASCII case-insensitive `<!DOCTYPE` or `<!ENTITY` token.
+fn contains_forbidden_xml_construct_ascii(bytes: &[u8]) -> bool {
+    bytes
+        .windows(9)
+        .any(|window| window.eq_ignore_ascii_case(b"<!doctype"))
+        || bytes
+            .windows(8)
+            .any(|window| window.eq_ignore_ascii_case(b"<!entity"))
+}
+
+/// Locates the root `<svg` tag while skipping XML prolog declarations and comments, rejecting
+/// SVGs that declare `<!DOCTYPE` or `<!ENTITY`.
+fn find_svg_opening_tag(text: &str) -> SvgPrologOutcome {
     let mut cursor: usize = 0;
     let mut skipped_blocks: usize = 0;
+    let mut saw_forbidden_xml = false;
+    let mut doctype_targets_svg = false;
     while cursor < text.len() && skipped_blocks < 32 {
         skipped_blocks += 1;
-        let slice = &text[cursor..];
+        let Some(slice) = text.get(cursor..) else {
+            break;
+        };
         let trimmed = slice.trim_start();
         cursor = text.len() - trimmed.len();
-        if trimmed.starts_with("<?") {
-            let end = trimmed.find("?>")?;
-            cursor += end + 2;
-        } else if trimmed.starts_with("<!--") {
-            let end = trimmed.find("-->")?;
-            cursor += end + 3;
-        } else if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("<!doctype") {
-            let end = trimmed.find('>')?;
+        let trimmed_bytes = trimmed.as_bytes();
+        if trimmed_bytes.starts_with(b"<?") {
+            let Some(end) = trimmed.get(2..).and_then(|rest| rest.find("?>")) else {
+                break;
+            };
+            cursor += 2 + end + 2;
+        } else if trimmed_bytes.starts_with(b"<!--") {
+            let Some(end) = trimmed.get(4..).and_then(|rest| rest.find("-->")) else {
+                break;
+            };
+            cursor += 4 + end + 3;
+        } else if trimmed_bytes
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
+        {
+            saw_forbidden_xml = true;
+            let (close_offset, targets_svg) = skip_xml_doctype(trimmed);
+            doctype_targets_svg |= targets_svg;
+            let Some(end) = close_offset else {
+                return if doctype_targets_svg {
+                    SvgPrologOutcome::ForbiddenXmlConstruct
+                } else {
+                    SvgPrologOutcome::NotSvg
+                };
+            };
+            cursor += end;
+        } else if trimmed_bytes
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!entity"))
+        {
+            saw_forbidden_xml = true;
+            let Some(end) = find_xml_tag_end(trimmed) else {
+                break;
+            };
             cursor += end + 1;
-        } else if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("<svg") {
-            let next_char = trimmed.as_bytes().get(4).copied();
+        } else if trimmed_bytes
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<svg"))
+        {
+            let next_char = trimmed_bytes.get(4).copied();
             if matches!(next_char, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-                return Some(cursor);
+                return if saw_forbidden_xml {
+                    SvgPrologOutcome::ForbiddenXmlConstruct
+                } else {
+                    SvgPrologOutcome::SvgStart(cursor)
+                };
             }
-            return None;
+            return SvgPrologOutcome::NotSvg;
         } else {
-            return None;
+            return if doctype_targets_svg {
+                SvgPrologOutcome::ForbiddenXmlConstruct
+            } else {
+                SvgPrologOutcome::NotSvg
+            };
+        }
+    }
+    if doctype_targets_svg {
+        SvgPrologOutcome::ForbiddenXmlConstruct
+    } else {
+        SvgPrologOutcome::NotSvg
+    }
+}
+
+/// Finds the byte offset of the closing `>` of an XML tag while ignoring `>` inside quotes.
+fn find_xml_tag_end(slice: &str) -> Option<usize> {
+    let mut active_quote: Option<u8> = None;
+    for (index, &byte) in slice.as_bytes().iter().enumerate() {
+        if let Some(quote) = active_quote {
+            if byte == quote {
+                active_quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            active_quote = Some(byte);
+        } else if byte == b'>' {
+            return Some(index);
         }
     }
     None
+}
+
+/// Scans past a `<!DOCTYPE ...>` declaration (including any `[...]` internal subset), returning
+/// `(byte_len_including_close, targets_svg_root)`.
+fn skip_xml_doctype(trimmed: &str) -> (Option<usize>, bool) {
+    let bytes = trimmed.as_bytes();
+    let after_keyword = bytes.get(9..).unwrap_or_default();
+    let mut name_start = 0;
+    while name_start < after_keyword.len() && after_keyword[name_start].is_ascii_whitespace() {
+        name_start += 1;
+    }
+    let name_tail = after_keyword.get(name_start..).unwrap_or_default();
+    let targets_svg = name_tail.get(..3).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case(b"svg")
+            && matches!(
+                name_tail.get(3).copied(),
+                None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'[' | b'>')
+            )
+    });
+
+    let mut active_quote: Option<u8> = None;
+    let mut bracket_depth: usize = 0;
+    for (index, &byte) in bytes.iter().enumerate().skip(9) {
+        if let Some(quote) = active_quote {
+            if byte == quote {
+                active_quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            active_quote = Some(byte);
+        } else if byte == b'[' {
+            bracket_depth = bracket_depth.saturating_add(1);
+        } else if byte == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if byte == b'>' && bracket_depth == 0 {
+            return (Some(index + 1), targets_svg);
+        }
+    }
+    (None, targets_svg)
 }
 
 /// Extracts an integer pixel dimension from an attribute like `width="1200"` or `width="1200px"`.
@@ -672,4 +821,124 @@ fn skip_gif_sub_blocks(bytes: &[u8], mut cursor: usize, limit: usize) -> Option<
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::media_probe::probe_media_bytes;
+
+    use super::*;
+
+    #[test]
+    fn svg_probe_handles_multibyte_utf8_prefix_boundaries_without_panicking() {
+        let four_byte_boundary = b"<a\xE2\x82\xAC>";
+        let report_short = probe_media_bytes(
+            four_byte_boundary,
+            u64::try_from(four_byte_boundary.len()).expect("len fits u64"),
+            ".svg",
+            "image/svg+xml",
+        );
+        assert!(report_short
+            .issues
+            .iter()
+            .any(|issue| issue == "unrecognized_container"));
+
+        let nine_byte_boundary = b"<123456\xE2\x82\xAC";
+        let report_nine = probe_media_bytes(
+            nine_byte_boundary,
+            u64::try_from(nine_byte_boundary.len()).expect("len fits u64"),
+            ".svg",
+            "image/svg+xml",
+        );
+        assert!(report_nine
+            .issues
+            .iter()
+            .any(|issue| issue == "unrecognized_container"));
+    }
+
+    #[test]
+    fn svg_probe_handles_split_utf8_sequence_across_8kib_prefix_boundary() {
+        let header = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"480\"><!--";
+        let pad_len = MAX_SVG_PREFIX_SCAN_BYTES - header.len() - 2;
+        let mut svg = Vec::with_capacity(MAX_SVG_PREFIX_SCAN_BYTES + 32);
+        svg.extend_from_slice(header);
+        svg.resize(header.len() + pad_len, b'x');
+        // 3-byte UTF-8 sequence '€' starts at byte 8190 and spans across the 8192-byte prefix cut.
+        svg.extend_from_slice("€--></svg>".as_bytes());
+        assert_eq!(svg[MAX_SVG_PREFIX_SCAN_BYTES - 2], 0xE2);
+        assert_eq!(svg[MAX_SVG_PREFIX_SCAN_BYTES - 1], 0x82);
+        assert_eq!(svg[MAX_SVG_PREFIX_SCAN_BYTES], 0xAC);
+
+        let report = probe_media_bytes(
+            &svg,
+            u64::try_from(svg.len()).expect("len fits u64"),
+            ".svg",
+            "image/svg+xml",
+        );
+        assert_eq!(report.container, "svg");
+        let image = report.image.expect("svg image info");
+        assert_eq!(image.width, Some(640));
+        assert_eq!(image.height, Some(480));
+    }
+
+    #[test]
+    fn svg_probe_scans_opening_tag_with_quote_aware_closing_bracket() {
+        let svg = b"<svg data-expr=\"a > b\" title='x > y' width=\"320\" height=\"240\"></svg>";
+        let report = probe_media_bytes(
+            svg,
+            u64::try_from(svg.len()).expect("len fits u64"),
+            ".svg",
+            "image/svg+xml",
+        );
+        let image = report.image.expect("svg image info");
+        assert_eq!(image.width, Some(320));
+        assert_eq!(image.height, Some(240));
+    }
+
+    #[test]
+    fn svg_probe_rejects_doctype_and_entity_svgs_while_ignoring_html_doctype() {
+        let doctype_svg = b"<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\"><svg width=\"100\" height=\"100\"></svg>";
+        let report_doctype = probe_media_bytes(
+            doctype_svg,
+            u64::try_from(doctype_svg.len()).expect("len fits u64"),
+            ".svg",
+            "image/svg+xml",
+        );
+        assert_eq!(report_doctype.container, "svg");
+        assert!(report_doctype.image.is_none());
+        assert!(report_doctype
+            .issues
+            .iter()
+            .any(|issue| issue == "forbidden_xml_construct"));
+
+        let entity_svg = b"<!DOCTYPE svg [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]><svg width=\"100\" height=\"100\">&xxe;</svg>";
+        let report_entity = probe_media_bytes(
+            entity_svg,
+            u64::try_from(entity_svg.len()).expect("len fits u64"),
+            ".svg",
+            "image/svg+xml",
+        );
+        assert_eq!(report_entity.container, "svg");
+        assert!(report_entity.image.is_none());
+        assert!(report_entity
+            .issues
+            .iter()
+            .any(|issue| issue == "forbidden_xml_construct"));
+
+        let html = b"<!doctype html><html><body>404</body></html>";
+        let report_html = probe_media_bytes(
+            html,
+            u64::try_from(html.len()).expect("len fits u64"),
+            ".html",
+            "text/html",
+        );
+        assert!(report_html
+            .issues
+            .iter()
+            .any(|issue| issue == "unrecognized_container"));
+        assert!(!report_html
+            .issues
+            .iter()
+            .any(|issue| issue == "forbidden_xml_construct"));
+    }
 }

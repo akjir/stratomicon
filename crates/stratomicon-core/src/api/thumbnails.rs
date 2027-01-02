@@ -258,6 +258,9 @@ impl CoreApi {
             }
             None => None,
         };
+        if plugin_provider.is_none() && bare_mime == "image/svg+xml" {
+            return Err(CoreError::ThumbnailUnsupportedType);
+        }
 
         let vault_id = self.active_vault_thumbnail_partition_id()?;
         Ok(PreparedThumbnailJob {

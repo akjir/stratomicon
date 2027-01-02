@@ -58,11 +58,11 @@ pub const MAX_VAULT_FILES: usize = 250_000;
 
 /// Maximum number of `.nom` files parsed in one parallel indexing batch to bound peak heap usage.
 #[cfg(target_os = "android")]
-pub(super) const INDEX_BATCH_SIZE: usize = 64;
+pub(super) const INDEX_BATCH_SIZE: usize = 32;
 
 /// Maximum number of `.nom` files parsed in one parallel indexing batch to bound peak heap usage.
 #[cfg(not(target_os = "android"))]
-pub(super) const INDEX_BATCH_SIZE: usize = 256;
+pub(super) const INDEX_BATCH_SIZE: usize = 128;
 
 /// Maximum UTF-8 bytes concatenated into one entity's `entity_search_fts.body_text` column.
 pub(super) const MAX_FTS_BODY_BYTES: usize = 128 * 1024;
@@ -78,7 +78,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA journal_size_limit = 1048576;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
-PRAGMA cache_size = -4000;
+PRAGMA cache_size = -1500;
 PRAGMA mmap_size = 0;
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
@@ -91,7 +91,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA journal_size_limit = 2097152;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
-PRAGMA cache_size = -16000;
+PRAGMA cache_size = -2000;
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 ";
@@ -101,7 +101,7 @@ PRAGMA foreign_keys = ON;
 pub(super) const INDEX_READ_ONLY_PRAGMAS_SQL: &str = "
 PRAGMA query_only = ON;
 PRAGMA temp_store = MEMORY;
-PRAGMA cache_size = -2000;
+PRAGMA cache_size = -512;
 PRAGMA mmap_size = 0;
 PRAGMA busy_timeout = 5000;
 ";
@@ -111,8 +111,19 @@ PRAGMA busy_timeout = 5000;
 pub(super) const INDEX_READ_ONLY_PRAGMAS_SQL: &str = "
 PRAGMA query_only = ON;
 PRAGMA temp_store = MEMORY;
-PRAGMA cache_size = -4000;
+PRAGMA cache_size = -512;
 PRAGMA busy_timeout = 5000;
+";
+
+/// Ephemeral bulk-build pragmas applied exclusively to private unshared staging `SQLite` files
+/// during full rebuilds before switching back to `DELETE`/`NORMAL` and `fsync`ing prior to rename.
+pub(super) const INDEX_STAGING_BULK_PRAGMAS_SQL: &str = "
+PRAGMA journal_mode = OFF;
+PRAGMA synchronous = OFF;
+PRAGMA locking_mode = EXCLUSIVE;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -4000;
+PRAGMA foreign_keys = ON;
 ";
 
 /// DDL statements dropping obsolete disposable index tables during schema upgrades.
@@ -639,7 +650,7 @@ impl<'conn> InsertStatements<'conn> {
                     row.argument_index,
                     row.token_kind,
                     row.value_raw,
-                    row.value_plain,
+                    row.value_plain_str(),
                     row.value_num,
                     row.value_bool
                 ])
@@ -709,7 +720,7 @@ impl<'conn> InsertStatements<'conn> {
                 row.argument_index,
                 row.token_kind,
                 row.value_raw,
-                row.value_plain,
+                row.value_plain_str(),
                 row.value_num,
                 row.value_bool
             ])
@@ -728,8 +739,18 @@ pub(super) struct PreparedBlockFieldRow {
     pub(super) token_kind: &'static str,
     pub(super) value_bool: Option<i64>,
     pub(super) value_num: SqlValue,
-    pub(super) value_plain: String,
+    pub(super) value_plain: Option<String>,
     pub(super) value_raw: String,
+}
+
+impl PreparedBlockFieldRow {
+    /// Returns the indexed plain-text projection, borrowing `value_raw` when identical.
+    #[must_use]
+    pub(super) fn value_plain_str(&self) -> &str {
+        self.value_plain
+            .as_deref()
+            .unwrap_or(self.value_raw.as_str())
+    }
 }
 
 /// Pre-extracted row ready for `blocks` insertion without holding the source AST.
@@ -766,8 +787,18 @@ pub(super) struct PreparedEntityFieldRow {
     pub(super) token_kind: &'static str,
     pub(super) value_bool: Option<i64>,
     pub(super) value_num: SqlValue,
-    pub(super) value_plain: String,
+    pub(super) value_plain: Option<String>,
     pub(super) value_raw: String,
+}
+
+impl PreparedEntityFieldRow {
+    /// Returns the indexed plain-text projection, borrowing `value_raw` when identical.
+    #[must_use]
+    pub(super) fn value_plain_str(&self) -> &str {
+        self.value_plain
+            .as_deref()
+            .unwrap_or(self.value_raw.as_str())
+    }
 }
 
 /// Complete pre-extracted `SQLite` row payload computed in parallel per `.nom` file.
@@ -921,8 +952,8 @@ pub(super) fn discover_vault_entries_under(
             extra_sidecars = extra_sidecars.saturating_add(output.sidecars.len());
             outputs.push(output);
         }
-        nom_files.reserve(extra_nom);
-        raw_images.reserve(extra_images);
+        nom_files.reserve_exact(extra_nom);
+        raw_images.reserve_exact(extra_images);
         sidecars.reserve(extra_sidecars);
         for output in outputs {
             nom_files.extend(output.nom_files);

@@ -342,7 +342,9 @@ test("optional Core image plugin renders safe <img> with zoom, fit, 100%, checke
         viewer.ownerDocument = doc;
         doc.body.appendChild(viewer);
 
-        const pngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+        const svgBase64 = Buffer.from(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"></svg>'
+        ).toString("base64");
         let externalOpenedCount = 0;
         const abortController = new AbortController();
 
@@ -360,7 +362,7 @@ test("optional Core image plugin renders safe <img> with zoom, fit, 100%, checke
                     return null;
                 },
                 readVaultFileBase64: async () => ({
-                    bytesBase64: pngBase64,
+                    bytesBase64: svgBase64,
                     mimeType: "image/svg+xml",
                     relativePath: "assets/diagram.svg",
                     sizeBytes: 2048,

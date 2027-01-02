@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::types::Value as SqlValue;
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
@@ -27,6 +28,7 @@ use stratomicon_ruleset::{
 
 use crate::error::CoreError;
 use crate::fs_util::{read_regular_file_bounded_utf8, FileStatSignature};
+use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
 use crate::nom::{extract_plain_text_and_links_into, EntityLink, InlineLink, LinkKind};
 use crate::revision::Revision;
 use crate::runtime::RelativeNomPath;
@@ -38,6 +40,50 @@ use super::schema::{
     MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE,
     MAX_INDEXED_VALUE_BYTES,
 };
+
+/// Lock-free atomic skip counters accumulated across parallel `.nom` extraction workers.
+#[derive(Default)]
+pub(super) struct ExtractSkipCounts {
+    corrupt: AtomicUsize,
+    io_error: AtomicUsize,
+    oversized: AtomicUsize,
+}
+
+impl ExtractSkipCounts {
+    /// Emits a single coalesced `Warn` diagnostic when one or more `.nom` files were skipped.
+    pub(super) fn log_skipped_summary(&self, log_queue: Option<&DeferredLogQueue>) {
+        let corrupt = self.corrupt.load(Ordering::Relaxed);
+        let io_error = self.io_error.load(Ordering::Relaxed);
+        let oversized = self.oversized.load(Ordering::Relaxed);
+        let skipped_total = corrupt.saturating_add(io_error).saturating_add(oversized);
+        if skipped_total == 0 {
+            return;
+        }
+        if let Some(queue) = log_queue {
+            queue.record_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Index,
+                "index.extract.skipped_files",
+                Some("Skipped unreadable, oversized, or Layer-1-corrupt .nom files during index extraction."),
+                |fields| {
+                    fields.insert("corrupt".to_owned(), corrupt.to_string());
+                    fields.insert("io_error".to_owned(), io_error.to_string());
+                    fields.insert("oversized".to_owned(), oversized.to_string());
+                    fields.insert("skipped_total".to_owned(), skipped_total.to_string());
+                },
+            );
+        }
+    }
+
+    /// Returns the total count of skipped `.nom` files recorded so far.
+    #[cfg(test)]
+    fn total(&self) -> usize {
+        self.corrupt
+            .load(Ordering::Relaxed)
+            .saturating_add(self.io_error.load(Ordering::Relaxed))
+            .saturating_add(self.oversized.load(Ordering::Relaxed))
+    }
+}
 
 /// Borrowed schema context active on an entity, block, or sub-block during single-pass extraction.
 #[derive(Clone, Copy)]
@@ -235,18 +281,38 @@ pub(super) fn contained_nom_file_has_entity_id(
 }
 
 /// Reads, Layer-1-parses, and pre-extracts one `.nom` file for parallel indexing, skipping
-/// oversized, symlinked, or Layer-1-corrupt files without aborting vault scans.
+/// oversized, symlinked, or Layer-1-corrupt files without aborting vault scans and recording
+/// aggregated skip counts when supplied.
 pub(super) fn parse_and_prepare_nom_file_for_index(
     entry: &DiscoveredNomFile,
     registry: &CompiledRegistry,
+    skip_counts: Option<&ExtractSkipCounts>,
 ) -> Option<PreparedEntityRows> {
-    let raw_nom = read_regular_file_bounded_utf8(
+    let raw_nom = match read_regular_file_bounded_utf8(
         &entry.absolute_path,
         MAX_FILE_BYTES,
         |length, max_length| CoreError::NomFileTooLarge { length, max_length },
-    )
-    .ok()?;
-    let file = parse_nom_base_str(&raw_nom).ok()?;
+    ) {
+        Ok(content) => content,
+        Err(CoreError::NomFileTooLarge { .. }) => {
+            if let Some(counts) = skip_counts {
+                counts.oversized.fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        }
+        Err(_) => {
+            if let Some(counts) = skip_counts {
+                counts.io_error.fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        }
+    };
+    let Ok(file) = parse_nom_base_str(&raw_nom) else {
+        if let Some(counts) = skip_counts {
+            counts.corrupt.fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
+    };
     let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
     Some(prepare_entity_rows(
         &entry.relative_path,
@@ -543,7 +609,7 @@ fn extract_block_field_argument(
                     token_kind: "bare",
                     value_bool,
                     value_num,
-                    value_plain: capped.clone(),
+                    value_plain: None,
                     value_raw: capped,
                 });
             }
@@ -567,6 +633,9 @@ fn extract_block_field_argument(
             append_plain_fragment(sink.plain_buffer, &sink.scratch.plain);
             append_fts_fragment(sink.fts_buffer, &sink.scratch.plain);
             if record_row {
+                let capped_raw = truncate_utf8(text, MAX_INDEXED_VALUE_BYTES);
+                let capped_plain = truncate_utf8(&sink.scratch.plain, MAX_INDEXED_VALUE_BYTES);
+                let value_plain = (capped_plain != capped_raw).then(|| capped_plain.to_owned());
                 sink.block_fields.push(PreparedBlockFieldRow {
                     argument_index: argument_index_i64,
                     block_index: sink.block_index,
@@ -575,9 +644,8 @@ fn extract_block_field_argument(
                     token_kind: "quoted",
                     value_bool: None,
                     value_num: SqlValue::Null,
-                    value_plain: truncate_utf8(&sink.scratch.plain, MAX_INDEXED_VALUE_BYTES)
-                        .to_owned(),
-                    value_raw: truncate_utf8(text, MAX_INDEXED_VALUE_BYTES).to_owned(),
+                    value_plain,
+                    value_raw: capped_raw.to_owned(),
                 });
             }
         }
@@ -628,7 +696,7 @@ fn extract_direct_entity_field_argument(
                     token_kind: "bare",
                     value_bool,
                     value_num,
-                    value_plain: capped.clone(),
+                    value_plain: None,
                     value_raw: capped,
                 });
             }
@@ -645,6 +713,9 @@ fn extract_direct_entity_field_argument(
             extract_quoted_plain_and_links_into(text, None, field_name, sink.scratch, sink.links);
             append_fts_fragment(sink.fts_buffer, &sink.scratch.plain);
             if record_field_rows {
+                let capped_raw = truncate_utf8(text, MAX_INDEXED_VALUE_BYTES);
+                let capped_plain = truncate_utf8(&sink.scratch.plain, MAX_INDEXED_VALUE_BYTES);
+                let value_plain = (capped_plain != capped_raw).then(|| capped_plain.to_owned());
                 sink.entity_fields.push(PreparedEntityFieldRow {
                     argument_index: argument_index_i64,
                     field_index: field_index_i64,
@@ -652,9 +723,8 @@ fn extract_direct_entity_field_argument(
                     token_kind: "quoted",
                     value_bool: None,
                     value_num: SqlValue::Null,
-                    value_plain: truncate_utf8(&sink.scratch.plain, MAX_INDEXED_VALUE_BYTES)
-                        .to_owned(),
-                    value_raw: truncate_utf8(text, MAX_INDEXED_VALUE_BYTES).to_owned(),
+                    value_plain,
+                    value_raw: capped_raw.to_owned(),
                 });
             }
         }
@@ -1330,5 +1400,115 @@ acme::board 4bOaRd0001 2026-12-06T12:00:00Z {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn bare_word_and_plain_quoted_fields_elide_duplicate_value_plain_allocation() {
+        let source = concat!(
+            "NOM 1.0.0\n\n",
+            "document 4cMpCt0001 2026-12-27T12:00:00Z {\n",
+            "    status open\n",
+            "    summary \"Plain text\"\n",
+            "    rich \"**Bold** text\"\n",
+            "    text t1 2026-12-27T12:00:00Z {\n",
+            "        flag true\n",
+            "        body \"No markup\"\n",
+            "        formatted \"*Italic*\"\n",
+            "    }\n",
+            "}\n",
+        );
+        let parsed = parse_nom_base_str(source).expect("parse compact doc");
+        let path = RelativeNomPath::parse("notes/Compact.nom").expect("path");
+        let prepared = prepare_entity_rows(
+            &path,
+            &parsed,
+            &CompiledRegistry::empty(),
+            FileStatSignature::default(),
+            "sha256:compact",
+        );
+        assert_eq!(prepared.entity_fields[0].value_plain, None);
+        assert_eq!(prepared.entity_fields[0].value_plain_str(), "open");
+        assert_eq!(prepared.entity_fields[1].value_plain, None);
+        assert_eq!(prepared.entity_fields[1].value_plain_str(), "Plain text");
+        assert_eq!(
+            prepared.entity_fields[2].value_plain.as_deref(),
+            Some("Bold text")
+        );
+        assert_eq!(prepared.block_fields[0].value_plain, None);
+        assert_eq!(prepared.block_fields[0].value_plain_str(), "true");
+        assert_eq!(prepared.block_fields[1].value_plain, None);
+        assert_eq!(prepared.block_fields[1].value_plain_str(), "No markup");
+        assert_eq!(
+            prepared.block_fields[2].value_plain.as_deref(),
+            Some("Italic")
+        );
+    }
+
+    #[test]
+    fn extract_skip_counts_tracks_corrupt_and_missing_nom_files_and_logs_summary_warning() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use crate::logging::LogStore;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "stratomicon-extract-skip-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let corrupt_path = dir.join("Corrupt.nom");
+        fs::write(&corrupt_path, "NOT VALID NOM CONTENT").expect("write corrupt nom");
+        let missing_path = dir.join("Missing.nom");
+
+        let corrupt_entry = DiscoveredNomFile {
+            absolute_path: corrupt_path,
+            relative_path: RelativeNomPath::parse("Corrupt.nom").expect("parse corrupt path"),
+            stat: FileStatSignature::default(),
+        };
+        let missing_entry = DiscoveredNomFile {
+            absolute_path: missing_path,
+            relative_path: RelativeNomPath::parse("Missing.nom").expect("parse missing path"),
+            stat: FileStatSignature::default(),
+        };
+
+        let counts = ExtractSkipCounts::default();
+        let registry = CompiledRegistry::empty();
+        assert!(
+            parse_and_prepare_nom_file_for_index(&corrupt_entry, &registry, Some(&counts))
+                .is_none()
+        );
+        assert!(
+            parse_and_prepare_nom_file_for_index(&missing_entry, &registry, Some(&counts))
+                .is_none()
+        );
+        assert_eq!(counts.total(), 2);
+
+        let mut log_store = LogStore::new();
+        log_store.configure_from_settings(true, LogLevel::Warn, true);
+        let queue = DeferredLogQueue::new(log_store.filter_gate());
+        counts.log_skipped_summary(Some(&queue));
+        assert!(queue.drain_into(&mut log_store));
+
+        let snapshot = log_store.snapshot();
+        let warning = snapshot
+            .lines
+            .iter()
+            .find(|line| line.event.as_deref() == Some("index.extract.skipped_files"))
+            .expect("coalesced skip summary warning must be emitted");
+        assert_eq!(warning.fields.get("corrupt").map(String::as_str), Some("1"));
+        assert_eq!(
+            warning.fields.get("io_error").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            warning.fields.get("skipped_total").map(String::as_str),
+            Some("2")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

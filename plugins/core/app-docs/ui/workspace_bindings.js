@@ -265,17 +265,49 @@ export function bindViewportListeners(runtime, controllers, pane) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
-function bindAutoSizeResizeSync(runtime, pane) {
+export function bindAutoSizeResizeSync(runtime, pane) {
     const { globalObject } = runtime;
     const blocksContainer = pane.viewport?.displayBlocks ?? null;
     if (blocksContainer === null) {
         return;
     }
+    const requestAnimationFrameFn =
+        typeof globalObject?.requestAnimationFrame === "function"
+            ? globalObject.requestAnimationFrame.bind(globalObject)
+            : null;
+    const cancelAnimationFrameFn =
+        typeof globalObject?.cancelAnimationFrame === "function"
+            ? globalObject.cancelAnimationFrame.bind(globalObject)
+            : null;
+    /** @type {number | null} */
+    let pendingRafId = null;
+
+    const cancelPendingRaf = () => {
+        if (pendingRafId !== null) {
+            cancelAnimationFrameFn?.(pendingRafId);
+            pendingRafId = null;
+        }
+    };
+
     const syncTextareas = () => {
         if (runtime.disposed || pane.viewport === null) {
             return;
         }
         syncAutoSizeTextareas(blocksContainer);
+    };
+
+    const scheduleSyncTextareas = () => {
+        if (requestAnimationFrameFn === null) {
+            syncTextareas();
+            return;
+        }
+        if (pendingRafId !== null) {
+            return;
+        }
+        pendingRafId = requestAnimationFrameFn(() => {
+            pendingRafId = null;
+            syncTextareas();
+        });
     };
 
     const ResizeObserverConstructor =
@@ -292,14 +324,18 @@ function bindAutoSizeResizeSync(runtime, pane) {
                 return;
             }
             lastObservedWidth = nextWidth;
-            syncTextareas();
+            scheduleSyncTextareas();
         });
         observer.observe(blocksContainer);
-        pane.disposers.push(() => observer.disconnect());
+        pane.disposers.push(() => {
+            cancelPendingRaf();
+            observer.disconnect();
+        });
         return;
     }
 
-    addListener(globalObject, "resize", syncTextareas, pane.disposers);
+    addListener(globalObject, "resize", scheduleSyncTextareas, pane.disposers);
+    pane.disposers.push(cancelPendingRaf);
 }
 
 /**

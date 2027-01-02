@@ -247,7 +247,7 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
 ///
 /// Returns [`IpcError::ScreenshotCaptureFailed`] when dimensions or stride are invalid or `bgra`
 /// is shorter than `height * stride`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub fn unpremultiply_bgra_to_rgba(
     width: u32,
     height: u32,
@@ -280,32 +280,59 @@ pub fn unpremultiply_bgra_to_rgba(
         let (src_pixels, _) = src_row.as_chunks::<4>();
         let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
         for (src_px, dst_px) in src_pixels.iter().zip(dst_pixels.iter_mut()) {
-            let blue = src_px[0];
-            let green = src_px[1];
-            let red = src_px[2];
-            let alpha = src_px[3];
-            match alpha {
-                0 => {
-                    dst_px.copy_from_slice(&[0, 0, 0, 0]);
-                }
-                255 => {
-                    dst_px[0] = red;
-                    dst_px[1] = green;
-                    dst_px[2] = blue;
-                    dst_px[3] = 255;
-                }
-                _ => {
-                    let alpha_u32 = u32::from(alpha);
-                    let half = alpha_u32 / 2;
-                    dst_px[0] = unpremultiply_channel(red, alpha_u32, half);
-                    dst_px[1] = unpremultiply_channel(green, alpha_u32, half);
-                    dst_px[2] = unpremultiply_channel(blue, alpha_u32, half);
-                    dst_px[3] = alpha;
-                }
-            }
+            *dst_px = convert_premultiplied_bgra_pixel(*src_px);
         }
     }
     Ok(rgba)
+}
+
+/// Converts a Cairo `Format::ARgb32` buffer (little-endian premultiplied `B, G, R, A`) into
+/// tightly packed straight `R, G, B, A` pixels in place, eliminating the second full-frame buffer.
+///
+/// Since `row_bytes <= stride`, compacting each row downward (`row * row_bytes <= row * stride`)
+/// never overwrites unread source rows.
+///
+/// # Errors
+///
+/// Returns [`IpcError::ScreenshotCaptureFailed`] when dimensions or stride are invalid or
+/// `buffer` is shorter than `height * stride`.
+#[cfg(any(target_os = "linux", test))]
+pub fn unpremultiply_bgra_to_rgba_in_place(
+    width: u32,
+    height: u32,
+    stride: usize,
+    buffer: &mut Vec<u8>,
+) -> Result<(), IpcError> {
+    validate_image_dimensions(width, height, IpcError::ScreenshotCaptureFailed)?;
+    let row_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|value| value.checked_mul(4))
+        .ok_or(IpcError::ScreenshotCaptureFailed)?;
+    if stride < row_bytes {
+        return Err(IpcError::ScreenshotCaptureFailed);
+    }
+    let height_usize = usize::try_from(height).map_err(|_| IpcError::ScreenshotCaptureFailed)?;
+    let required_src = stride
+        .checked_mul(height_usize)
+        .ok_or(IpcError::ScreenshotCaptureFailed)?;
+    if buffer.len() < required_src {
+        return Err(IpcError::ScreenshotCaptureFailed);
+    }
+    let total_rgba = expected_rgba_byte_len(width, height, IpcError::ScreenshotCaptureFailed)?;
+
+    for row in 0..height_usize {
+        let src_start = row * stride;
+        let dst_start = row * row_bytes;
+        if dst_start != src_start {
+            buffer.copy_within(src_start..src_start + row_bytes, dst_start);
+        }
+        let (pixels, _) = buffer[dst_start..dst_start + row_bytes].as_chunks_mut::<4>();
+        for pixel in pixels {
+            *pixel = convert_premultiplied_bgra_pixel(*pixel);
+        }
+    }
+    buffer.truncate(total_rgba);
+    Ok(())
 }
 
 /// Validates and decodes an RFC 4648 Base64-encoded PNG image into bounded straight RGBA8888 bytes.
@@ -399,16 +426,21 @@ fn capture_linux_webview_screenshot(
         })
         .map_err(|_| IpcError::ScreenshotCaptureFailed)?;
 
-    let frame = receiver
+    let mut frame = receiver
         .recv_timeout(SCREENSHOT_CAPTURE_TIMEOUT)
         .map_err(|_| IpcError::ScreenshotCaptureFailed)??;
-    let rgba = unpremultiply_bgra_to_rgba(frame.width, frame.height, frame.stride, &frame.bytes)?;
-    let png_bytes = encode_rgba_to_png(frame.width, frame.height, &rgba)?;
+    let width = frame.width;
+    let height = frame.height;
+    unpremultiply_bgra_to_rgba_in_place(width, height, frame.stride, &mut frame.bytes)?;
+    let png_bytes = encode_rgba_to_png(width, height, &frame.bytes)?;
+    drop(frame);
+    let png_base64 = encode_base64(&png_bytes);
+    drop(png_bytes);
     Ok(WindowScreenshotDto {
-        height: frame.height,
-        png_base64: encode_base64(&png_bytes),
+        height,
+        png_base64,
         scale_factor,
-        width: frame.width,
+        width,
     })
 }
 
@@ -524,10 +556,12 @@ fn decode_validated_png_desktop(png_bytes: &[u8]) -> Result<DecodedRgbaImage, Ip
     let frame_info = reader
         .next_frame(&mut raw)
         .map_err(|_| IpcError::InvalidClipboardImage)?;
-    let frame_bytes = raw
-        .get(..frame_info.buffer_size())
-        .ok_or(IpcError::InvalidClipboardImage)?;
-    let rgba = expand_png_frame_to_rgba(frame_info.color_type, width, height, frame_bytes)?;
+    let frame_len = frame_info.buffer_size();
+    if frame_len > raw.len() {
+        return Err(IpcError::InvalidClipboardImage);
+    }
+    raw.truncate(frame_len);
+    let rgba = expand_png_frame_to_rgba(frame_info.color_type, width, height, raw)?;
     let width_usize = usize::try_from(width).map_err(|_| IpcError::InvalidClipboardImage)?;
     let height_usize = usize::try_from(height).map_err(|_| IpcError::InvalidClipboardImage)?;
     Ok(DecodedRgbaImage {
@@ -537,13 +571,14 @@ fn decode_validated_png_desktop(png_bytes: &[u8]) -> Result<DecodedRgbaImage, Ip
     })
 }
 
-/// Expands decoded 8-bit PNG pixels (`Rgba`, `Rgb`, `GrayscaleAlpha`, `Grayscale`) to RGBA8888.
+/// Expands decoded 8-bit PNG pixels (`Rgba`, `Rgb`, `GrayscaleAlpha`, `Grayscale`) to RGBA8888,
+/// returning `ColorType::Rgba` buffers directly by value without a second full-frame allocation.
 #[cfg(not(target_os = "android"))]
 fn expand_png_frame_to_rgba(
     color_type: ColorType,
     width: u32,
     height: u32,
-    bytes: &[u8],
+    bytes: Vec<u8>,
 ) -> Result<Vec<u8>, IpcError> {
     let pixel_count = usize::try_from(u64::from(width) * u64::from(height))
         .map_err(|_| IpcError::InvalidClipboardImage)?;
@@ -553,7 +588,7 @@ fn expand_png_frame_to_rgba(
             if bytes.len() != expected_rgba {
                 return Err(IpcError::InvalidClipboardImage);
             }
-            Ok(bytes.to_vec())
+            Ok(bytes)
         }
         ColorType::Rgb => {
             let expected_rgb = pixel_count
@@ -588,7 +623,7 @@ fn expand_png_frame_to_rgba(
                 return Err(IpcError::InvalidClipboardImage);
             }
             let mut rgba = Vec::with_capacity(expected_rgba);
-            for &gray in bytes {
+            for &gray in &bytes {
                 rgba.extend_from_slice(&[gray, gray, gray, 255]);
             }
             Ok(rgba)
@@ -645,6 +680,27 @@ fn extract_cairo_surface_frame(surface: &cairo::Surface) -> Result<RawLinuxCairo
         stride,
         width,
     })
+}
+
+/// Converts one premultiplied little-endian BGRA pixel into straight RGBA8888.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn convert_premultiplied_bgra_pixel(pixel: [u8; 4]) -> [u8; 4] {
+    let [blue, green, red, alpha] = pixel;
+    match alpha {
+        0 => [0, 0, 0, 0],
+        255 => [red, green, blue, 255],
+        _ => {
+            let alpha_u32 = u32::from(alpha);
+            let half = alpha_u32 / 2;
+            [
+                unpremultiply_channel(red, alpha_u32, half),
+                unpremultiply_channel(green, alpha_u32, half),
+                unpremultiply_channel(blue, alpha_u32, half),
+                alpha,
+            ]
+        }
+    }
 }
 
 /// Converts one premultiplied 8-bit color channel back to straight alpha using rounded integer math.
@@ -779,5 +835,63 @@ mod tests {
         assert_eq!(decoded.width, 2);
         assert_eq!(decoded.height, 1);
         assert_eq!(decoded.rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn unpremultiply_bgra_to_rgba_in_place_matches_allocating_conversion_across_strides() {
+        // Multi-row 3x2 image with tight stride (12) and padded strides (16 and 20).
+        let row0 = [
+            0_u8, 0, 255, 255, // opaque red
+            10, 20, 30, 0, // fully transparent
+            0, 64, 0, 128, // 50% green
+        ];
+        let row1 = [
+            128_u8, 0, 0, 128, // 50% blue
+            32, 64, 96, 192, // mixed semi-transparent
+            12, 34, 56, 255, // opaque arbitrary
+        ];
+        for stride in [12_usize, 16, 20] {
+            let pad = stride - 12;
+            let mut input = Vec::with_capacity(stride * 2);
+            input.extend_from_slice(&row0);
+            input.extend(std::iter::repeat_n(0xEE_u8, pad));
+            input.extend_from_slice(&row1);
+            input.extend(std::iter::repeat_n(0xDD_u8, pad));
+
+            let expected =
+                unpremultiply_bgra_to_rgba(3, 2, stride, &input).expect("allocating conversion");
+            let mut in_place = input.clone();
+            unpremultiply_bgra_to_rgba_in_place(3, 2, stride, &mut in_place)
+                .expect("in-place conversion");
+            assert_eq!(
+                in_place, expected,
+                "in-place BGRA->RGBA must be bit-exact for stride={stride}"
+            );
+        }
+
+        let mut short_stride = vec![0_u8; 8];
+        assert!(matches!(
+            unpremultiply_bgra_to_rgba_in_place(2, 1, 4, &mut short_stride),
+            Err(IpcError::ScreenshotCaptureFailed)
+        ));
+        let mut short_buf = vec![0_u8; 8];
+        assert!(matches!(
+            unpremultiply_bgra_to_rgba_in_place(2, 2, 8, &mut short_buf),
+            Err(IpcError::ScreenshotCaptureFailed)
+        ));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn expand_png_frame_to_rgba_moves_rgba_buffer_without_copying() {
+        let input = vec![10_u8, 20, 30, 255, 40, 50, 60, 128];
+        let input_ptr = input.as_ptr();
+        let output =
+            expand_png_frame_to_rgba(ColorType::Rgba, 2, 1, input).expect("move RGBA frame");
+        assert_eq!(
+            output.as_ptr(),
+            input_ptr,
+            "ColorType::Rgba must return owned Vec<u8> directly without reallocating"
+        );
     }
 }

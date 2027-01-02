@@ -20,11 +20,14 @@ import {
     computeRemoveComplement,
     encodeBytesToBase64,
     extractFileName,
+    extractSafePdfErrorCode,
     formatByteSize,
     formatPageRangeSummary,
+    measurePdfDurationMs,
     normalizeRotationDegrees,
     parsePageRanges,
     parseSplitSpec,
+    readPdfPerfNow,
 } from "./pdf_model.js";
 import { readVaultPdfBytes } from "./pdf_source_loader.js";
 
@@ -321,14 +324,17 @@ export function createPdfToolkitController(options) {
         operationGeneration += 1;
         const capturedGeneration = operationGeneration;
         const capturedEpoch = options.getVaultEpoch?.() ?? null;
+        const startedAtMs = readPdfPerfNow(globalObject);
         setStatus(
             jobs.length === 1 ? "Preparing PDF transform..." : `Preparing ${jobs.length} output files...`,
             "info"
         );
         renderPanel();
 
+        /** @type {Uint8Array<ArrayBuffer> | null} */
+        let sourceBytes = null;
         try {
-            const sourceBytes = await readVaultPdfBytes(options.transport, sourcePath, globalObject);
+            sourceBytes = await readVaultPdfBytes(options.transport, sourcePath, globalObject);
             if (isStale(capturedGeneration, capturedEpoch, sourceKey)) {
                 return;
             }
@@ -364,9 +370,26 @@ export function createPdfToolkitController(options) {
                 if (isStale(capturedGeneration, capturedEpoch, sourceKey)) {
                     return;
                 }
-                const assembledBytes = assemblePdfFromPlan(sourceBytes, plan);
-                const bytesBase64 = encodeBytesToBase64(assembledBytes, globalObject);
-                await writeBinaryVaultPdf(options.files, options.transport, targetPath, bytesBase64);
+                /** @type {Uint8Array | null} */
+                let assembledBytes = assemblePdfFromPlan(
+                    /** @type {Uint8Array<ArrayBuffer>} */ (sourceBytes),
+                    plan
+                );
+                const outputByteLength = assembledBytes.byteLength;
+                /** @type {string | null} */
+                let bytesBase64 = encodeBytesToBase64(assembledBytes, globalObject);
+                assembledBytes = null;
+                if (jobIndex === jobs.length - 1) {
+                    sourceBytes = null;
+                }
+                const writePromise = writeBinaryVaultPdf(
+                    options.files,
+                    options.transport,
+                    targetPath,
+                    bytesBase64
+                );
+                bytesBase64 = null;
+                await writePromise;
                 if (isStale(capturedGeneration, capturedEpoch, sourceKey)) {
                     return;
                 }
@@ -374,7 +397,7 @@ export function createPdfToolkitController(options) {
                 const createdRecord = {
                     pageCount: Number(plan.pageCount ?? job.pages.length),
                     relativePath: targetPath,
-                    sizeBytes: assembledBytes.byteLength,
+                    sizeBytes: outputByteLength,
                 };
                 newlyCreated.push(createdRecord);
                 createdFiles = [createdRecord, ...createdFiles].slice(0, MAX_SPLIT_OUTPUT_FILES);
@@ -382,6 +405,20 @@ export function createPdfToolkitController(options) {
             }
 
             const totalPageCount = newlyCreated.reduce((sum, item) => sum + item.pageCount, 0);
+            const totalBytes = newlyCreated.reduce((sum, item) => sum + item.sizeBytes, 0);
+            emitPdfToolkitLog(
+                options.log,
+                "trace",
+                "pdf.transform",
+                {
+                    duration_ms: measurePdfDurationMs(startedAtMs, globalObject),
+                    fileCount: newlyCreated.length,
+                    operation,
+                    pageCount: totalPageCount,
+                    totalBytes,
+                },
+                null
+            );
             emitPdfToolkitLog(
                 options.log,
                 "info",
@@ -401,11 +438,21 @@ export function createPdfToolkitController(options) {
         } catch (error) {
             if (!isStale(capturedGeneration, capturedEpoch, sourceKey)) {
                 const detail = formatToolkitError(error);
-                void options.log?.warn?.("pdf.transform_failed", { reason: detail });
+                emitPdfToolkitLog(
+                    options.log,
+                    "warn",
+                    "pdf.transform_failed",
+                    {
+                        code: extractSafePdfErrorCode(error, "transform_failed"),
+                        operation,
+                    },
+                    "PDF transform failed."
+                );
                 setStatus(detail, "danger");
                 options.notify?.(detail, "error");
             }
         } finally {
+            sourceBytes = null;
             if (!disposed && capturedGeneration === operationGeneration) {
                 busy = false;
                 renderPanel();
@@ -1337,6 +1384,14 @@ function buildToolkitTabs(documentObject, ui, options) {
     };
 }
 
+/**
+ * Emits a structured PDF toolkit diagnostic log safely without interrupting transforms.
+ * @param {Readonly<PluginLogApi> | null | undefined} log Scoped plugin log API.
+ * @param {"error" | "info" | "trace" | "warn"} level Severity level.
+ * @param {string} event Event name.
+ * @param {Record<string, unknown>} fields Sanitized scalar metadata.
+ * @param {string | null} message Optional summary.
+ */
 function emitPdfToolkitLog(log, level, event, fields, message) {
     const emitter = log?.[level];
     if (typeof emitter !== "function") {

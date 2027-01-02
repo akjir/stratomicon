@@ -27,7 +27,8 @@ use notify::{Event, EventKind, RecommendedWatcher};
 use notify::{RecursiveMode, Watcher};
 use stratomicon_core::{
     CoreError, CoreEvent, CoreEventEnvelope, EventSubscriptionId, ExternalVaultChangeBatch,
-    LogLevel, LogSubsystem, MutationSource, SettingsBucket, VaultFileChangeKind, VaultWatchTarget,
+    LogLevel, LogSubsystem, MutationSource, PerfTraceSpan, SettingsBucket, VaultFileChangeKind,
+    VaultWatchTarget,
 };
 use stratomicon_protocol::{CoreBridge, CoreBridgeError};
 
@@ -444,10 +445,10 @@ impl DesktopVaultWatcher {
         }
     }
 
-    /// Records a self-originated non-`FileWatcher` domain event into the bounded echo inbox.
+    /// Records a self-originated non-`FileWatcher` domain event into the bounded echo inbox
+    /// using stack storage so `Mutex<CoreApi>` callbacks avoid heap allocations.
     fn record_non_watcher_echo(&self, event: &CoreEvent, vault_epoch: u64, now: Instant) {
-        let mut records: Vec<SelfEchoRecord> = Vec::new();
-        match event {
+        let records: [Option<SelfEchoRecord>; 2] = match event {
             CoreEvent::EntityCreated {
                 relative_path,
                 revision,
@@ -457,24 +458,26 @@ impl DesktopVaultWatcher {
                 relative_path,
                 revision,
                 ..
-            } => {
-                records.push(SelfEchoRecord::file(
+            } => [
+                Some(SelfEchoRecord::file(
                     vault_epoch,
                     relative_path,
                     false,
                     revision.clone(),
                     now,
-                ));
-            }
-            CoreEvent::EntityDeleted { relative_path, .. } => {
-                records.push(SelfEchoRecord::file(
+                )),
+                None,
+            ],
+            CoreEvent::EntityDeleted { relative_path, .. } => [
+                Some(SelfEchoRecord::file(
                     vault_epoch,
                     relative_path,
                     true,
                     None,
                     now,
-                ));
-            }
+                )),
+                None,
+            ],
             CoreEvent::EntityMoved {
                 old_relative_path,
                 new_relative_path,
@@ -483,103 +486,103 @@ impl DesktopVaultWatcher {
             | CoreEvent::VaultFileMoved {
                 old_relative_path,
                 new_relative_path,
-            } => {
-                records.push(SelfEchoRecord::file(
+            } => [
+                Some(SelfEchoRecord::file(
                     vault_epoch,
                     old_relative_path,
                     true,
                     None,
                     now,
-                ));
-                records.push(SelfEchoRecord::file(
+                )),
+                Some(SelfEchoRecord::file(
                     vault_epoch,
                     new_relative_path,
                     false,
                     None,
                     now,
-                ));
-            }
+                )),
+            ],
             CoreEvent::VaultFileChanged {
                 change_kind,
                 relative_path,
                 revision,
-            } => {
-                records.push(SelfEchoRecord::file(
+            } => [
+                Some(SelfEchoRecord::file(
                     vault_epoch,
                     relative_path,
                     *change_kind == VaultFileChangeKind::Deleted,
                     revision.clone(),
                     now,
-                ));
-            }
+                )),
+                None,
+            ],
             CoreEvent::VaultFileTagsUpdated {
                 relative_path,
                 sidecar_path,
                 ..
             } => {
-                records.push(SelfEchoRecord::file(
-                    vault_epoch,
-                    relative_path,
-                    false,
-                    None,
-                    now,
-                ));
-                if let Some(sidecar) = sidecar_path {
-                    records.push(SelfEchoRecord::file(vault_epoch, sidecar, false, None, now));
+                let sidecar_record = if let Some(sidecar) = sidecar_path {
+                    SelfEchoRecord::file(vault_epoch, sidecar, false, None, now)
                 } else {
                     // Suppress watcher self-echo when clearing the last tag removes `<image>.<ext>.xmp`.
                     let candidate_sidecar = format!("{relative_path}.xmp");
-                    records.push(SelfEchoRecord::file(
+                    SelfEchoRecord::file(vault_epoch, &candidate_sidecar, false, None, now)
+                };
+                [
+                    Some(SelfEchoRecord::file(
                         vault_epoch,
-                        &candidate_sidecar,
+                        relative_path,
                         false,
                         None,
                         now,
-                    ));
-                }
+                    )),
+                    Some(sidecar_record),
+                ]
             }
-            CoreEvent::FolderCreated { relative_path } => {
-                records.push(SelfEchoRecord::folder(
+            CoreEvent::FolderCreated { relative_path } => [
+                Some(SelfEchoRecord::folder(
                     vault_epoch,
                     relative_path,
                     false,
                     now,
-                ));
-            }
-            CoreEvent::FolderDeleted { relative_path } => {
-                records.push(SelfEchoRecord::folder(
+                )),
+                None,
+            ],
+            CoreEvent::FolderDeleted { relative_path } => [
+                Some(SelfEchoRecord::folder(
                     vault_epoch,
                     relative_path,
                     true,
                     now,
-                ));
-            }
+                )),
+                None,
+            ],
             CoreEvent::FolderRenamed {
                 old_relative_path,
                 new_relative_path,
-            } => {
-                records.push(SelfEchoRecord::folder_subtree(
+            } => [
+                Some(SelfEchoRecord::folder_subtree(
                     vault_epoch,
                     old_relative_path,
                     true,
                     now,
-                ));
-                records.push(SelfEchoRecord::folder_subtree(
+                )),
+                Some(SelfEchoRecord::folder_subtree(
                     vault_epoch,
                     new_relative_path,
                     false,
                     now,
-                ));
-            }
+                )),
+            ],
             _ => return,
-        }
+        };
 
-        let has_folder_echo = records.iter().any(|record| record.is_folder);
+        let has_folder_echo = records.iter().flatten().any(|record| record.is_folder);
         if let Ok(mut guard) = self.inbox.lock() {
             if guard.shutdown {
                 return;
             }
-            for record in records {
+            for record in records.into_iter().flatten() {
                 if guard.echo_records.len() >= MAX_ECHO_RECORDS {
                     let _ = guard.echo_records.pop_front();
                 }
@@ -754,12 +757,30 @@ impl DesktopVaultWatcher {
                 if re_enabled_same_vault {
                     if worker.sync_in_progress {
                         worker.pending.rescan_vault = true;
-                    } else {
-                        let _ = self.bridge.reconcile_external_vault_rescan_for_epoch(
+                    } else if let Err(error) =
+                        self.bridge.reconcile_external_vault_rescan_for_epoch(
                             target.vault_epoch,
                             MutationSource::FileWatcher,
                             false,
-                        );
+                        )
+                    {
+                        match error {
+                            CoreBridgeError::Core(CoreError::SyncInProgress) => {
+                                worker.sync_in_progress = true;
+                                worker.pending.rescan_vault = true;
+                            }
+                            CoreBridgeError::Core(
+                                CoreError::VaultNotOpen | CoreError::StaleVaultEpoch,
+                            ) => {}
+                            other => {
+                                worker.needs_focus_catchup = true;
+                                self.log_watcher_error(
+                                    LogLevel::Warn,
+                                    "vault_watcher.rescan_failed",
+                                    &other,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1323,8 +1344,13 @@ impl DesktopVaultWatcher {
                 worker.pending.vault_shared_changed = true;
             }
             Err(CoreBridgeError::Core(CoreError::VaultNotOpen | CoreError::StaleVaultEpoch)) => {}
-            Err(_) => {
+            Err(error) => {
                 worker.needs_focus_catchup = true;
+                self.log_watcher_error(
+                    LogLevel::Warn,
+                    "vault_watcher.vault_shared_reload_failed",
+                    &error,
+                );
             }
         }
     }
@@ -1355,17 +1381,29 @@ impl DesktopVaultWatcher {
                     worker.known_folders =
                         collect_known_folders_off_lock(&target.canonical_root, &target.exclusions);
                 }
+                Ok(_)
+                | Err(CoreBridgeError::Core(
+                    CoreError::VaultNotOpen | CoreError::StaleVaultEpoch,
+                )) => {}
                 Err(CoreBridgeError::Core(CoreError::SyncInProgress)) => {
                     worker.sync_in_progress = true;
                     worker.needs_focus_catchup = true;
                 }
-                _ => {}
+                Err(error) => {
+                    worker.needs_focus_catchup = true;
+                    self.log_watcher_error(
+                        LogLevel::Warn,
+                        "vault_watcher.focus_rescan_failed",
+                        &error,
+                    );
+                }
             }
         }
     }
 
     /// Flushes the debounced batch into [`CoreBridge`], handling self-echo filtering, transient
-    /// temp-file elision, `SyncInProgress` deferral, and single transient I/O retries.
+    /// temp-file elision, `SyncInProgress` deferral, `Trace` latency telemetry, and single
+    /// transient I/O retries.
     fn flush_pending_changes(&self, worker: &mut WorkerState, now: Instant) {
         worker.flush_deadline = None;
         let Some(target) = worker.active_target.clone() else {
@@ -1396,12 +1434,19 @@ impl DesktopVaultWatcher {
             return;
         }
 
-        match self.bridge.reconcile_external_changes_for_epoch(
+        let trace_span = PerfTraceSpan::start_if(self.bridge.should_log_core(LogLevel::Trace));
+        let created_count = batch.created_folders.len();
+        let deleted_count = batch.deleted_folders.len();
+        let file_count = batch.file_paths.len();
+        let requested_rescan = batch.rescan_vault;
+
+        let (outcome_label, retry_count) = match self.bridge.reconcile_external_changes_for_epoch(
             target.vault_epoch,
             &batch,
             MutationSource::FileWatcher,
         ) {
             Ok(Some(report)) => {
+                let retries = report.retry_paths.len();
                 if report.rescan_performed {
                     worker.known_folders =
                         collect_known_folders_off_lock(&target.canonical_root, &target.exclusions);
@@ -1414,17 +1459,43 @@ impl DesktopVaultWatcher {
                         flush_now + TRANSIENT_IO_RETRY_DELAY,
                     );
                 }
+                ("ok", retries)
             }
             Ok(None) | Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch)) => {
                 worker.pending.clear();
+                ("stale_epoch", 0)
             }
             Err(CoreBridgeError::Core(CoreError::SyncInProgress)) => {
                 worker.sync_in_progress = true;
                 worker.restore_deferred_batch(batch);
+                ("deferred_sync", 0)
             }
-            Err(_) => {
+            Err(error) => {
                 worker.needs_focus_catchup = true;
+                self.log_watcher_error(LogLevel::Warn, "vault_watcher.flush_failed", &error);
+                ("error", 0)
             }
+        };
+
+        if trace_span.is_active() {
+            trace_span.finish_with(|duration_us, duration_ms| {
+                let _ = self.bridge.log_event_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Index,
+                    "vault_watcher.flush",
+                    None,
+                    |fields| {
+                        fields.insert("created_folders".to_owned(), created_count.to_string());
+                        fields.insert("deleted_folders".to_owned(), deleted_count.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("file_paths".to_owned(), file_count.to_string());
+                        fields.insert("outcome".to_owned(), outcome_label.to_owned());
+                        fields.insert("rescan_vault".to_owned(), requested_rescan.to_string());
+                        fields.insert("retry_paths".to_owned(), retry_count.to_string());
+                    },
+                );
+            });
         }
     }
 
@@ -1488,16 +1559,32 @@ impl DesktopVaultWatcher {
             file_paths: retry_paths,
             rescan_vault: false,
         };
-        if let Err(CoreBridgeError::Core(CoreError::SyncInProgress)) =
-            self.bridge.reconcile_external_changes_for_epoch(
-                target.vault_epoch,
-                &batch,
-                MutationSource::FileWatcher,
-            )
-        {
-            worker.sync_in_progress = true;
-            worker.restore_deferred_batch(batch);
+        match self.bridge.reconcile_external_changes_for_epoch(
+            target.vault_epoch,
+            &batch,
+            MutationSource::FileWatcher,
+        ) {
+            Ok(_)
+            | Err(CoreBridgeError::Core(CoreError::VaultNotOpen | CoreError::StaleVaultEpoch)) => {}
+            Err(CoreBridgeError::Core(CoreError::SyncInProgress)) => {
+                worker.sync_in_progress = true;
+                worker.restore_deferred_batch(batch);
+            }
+            Err(error) => {
+                worker.needs_focus_catchup = true;
+                self.log_watcher_error(LogLevel::Warn, "vault_watcher.retry_failed", &error);
+            }
         }
+    }
+
+    /// Records a sanitized reconciliation failure diagnostic under [`LogSubsystem::Index`].
+    fn log_watcher_error(&self, level: LogLevel, event: &'static str, error: &CoreBridgeError) {
+        let error_code = error.code();
+        let _ = self
+            .bridge
+            .log_event_lazy(level, LogSubsystem::Index, event, None, |fields| {
+                fields.insert("error_code".to_owned(), error_code.to_owned());
+            });
     }
 
     /// Records a structured diagnostic log entry under [`LogSubsystem::Index`].
@@ -1965,6 +2052,84 @@ mod tests {
         assert!(
             watcher_events.is_empty(),
             "flush_pending_changes firing mid-mutation must wait for Stage 5 echoes and emit zero FileWatcher events: {watcher_events:?}"
+        );
+
+        watcher.shutdown();
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn flush_pending_changes_records_vault_watcher_flush_trace_when_trace_enabled() {
+        use serde_json::Value as JsonValue;
+        use stratomicon_core::LOCAL_SETTINGS_FILE_NAME;
+        use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
+
+        let workspace = unique_desktop_temp_dir("flush-trace");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
+        let vault_root = workspace.join("vault");
+        fs::create_dir_all(&vault_root).expect("create vault root");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let _ = bridge
+            .configure_settings_path(&settings_path)
+            .expect("configure settings");
+        let _ = bridge
+            .open_vault(vault_root.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+        let logging_scope = SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "logging".to_owned(),
+        };
+        let _ = bridge
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "enabled".to_owned(),
+                scope: logging_scope.clone(),
+                value: JsonValue::Bool(true),
+            })
+            .expect("enable logging");
+        let _ = bridge
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "level".to_owned(),
+                scope: logging_scope,
+                value: JsonValue::String("trace".to_owned()),
+            })
+            .expect("set trace level");
+
+        let external_file = vault_root.join("external.txt");
+        fs::write(&external_file, "outside change").expect("write external file");
+        let target = bridge
+            .vault_watch_target()
+            .expect("watch target")
+            .expect("open vault target");
+
+        let watcher = DesktopVaultWatcher::new_with_debounce(&bridge, Duration::from_millis(25));
+        watcher.shutdown();
+        watcher.is_watching_flag.store(true, Ordering::Release);
+
+        let mut worker = WorkerState::new();
+        worker.active_target = Some(target);
+        worker.pending.record_file_event(
+            "external.txt".to_owned(),
+            EventKind::Create(CreateKind::File),
+        );
+        watcher.flush_pending_changes(&mut worker, Instant::now());
+
+        let logs = bridge.get_logs().expect("read logs");
+        assert!(
+            logs.lines.iter().any(|line| {
+                line.event.as_deref() == Some("vault_watcher.flush")
+                    && line.level == Some("trace")
+                    && line.fields.get("file_paths").map(String::as_str) == Some("1")
+                    && line.fields.get("outcome").map(String::as_str) == Some("ok")
+                    && line.fields.contains_key("duration_ms")
+                    && line.fields.contains_key("duration_us")
+            }),
+            "expected vault_watcher.flush trace telemetry entry: {:?}",
+            logs.lines
         );
 
         watcher.shutdown();

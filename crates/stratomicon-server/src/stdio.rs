@@ -6,7 +6,7 @@
 use std::io::ErrorKind;
 
 use serde_json::Value as JsonValue;
-use stratomicon_core::{LogLevel, LogSubsystem};
+use stratomicon_core::{LogLevel, LogSubsystem, PerfTraceSpan};
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::error::{ServerError, JSONRPC_INVALID_REQUEST};
@@ -107,7 +107,9 @@ where
             if line_buffer.iter().all(u8::is_ascii_whitespace) {
                 return Ok(LoopStep::Continue);
             }
-            let outcome = match mcp::prepare_mcp_raw_message(line_buffer) {
+            let trace_span = PerfTraceSpan::start_if(state.core().should_log_core(LogLevel::Trace));
+            let request_bytes = line_buffer.len();
+            let (dispatch_kind, outcome) = match mcp::prepare_mcp_raw_message(line_buffer) {
                 McpDispatchPlan::Immediate(immediate) => {
                     if let McpWireOutcome::Response { ref payload, .. } = immediate {
                         if let Some(rpc_code) = payload
@@ -118,17 +120,23 @@ where
                             log_stdio_mcp_rejection(state, "invalid_request", rpc_code);
                         }
                     }
-                    immediate
+                    ("immediate", immediate)
                 }
                 McpDispatchPlan::Live(live_request) => {
                     let cloned_state = state.clone();
-                    run_blocking(move || {
+                    let live_outcome = run_blocking(move || {
                         Ok(mcp::execute_live_mcp_request(&cloned_state, live_request))
                     })
-                    .await?
+                    .await?;
+                    ("live", live_outcome)
                 }
             };
-            match outcome {
+            let outcome_kind = match &outcome {
+                McpWireOutcome::NoResponse => "notification",
+                McpWireOutcome::Response { .. } => dispatch_kind,
+                McpWireOutcome::StaticResult { .. } => "static",
+            };
+            let step_result = match outcome {
                 McpWireOutcome::NoResponse => Ok(LoopStep::Continue),
                 McpWireOutcome::Response { payload, .. } => write_json_line(writer, &payload).await,
                 McpWireOutcome::StaticResult { id, result } => {
@@ -136,7 +144,23 @@ where
                     encoded.push(b'\n');
                     write_encoded_line(writer, &encoded).await
                 }
-            }
+            };
+            trace_span.finish_with(|duration_us, duration_ms| {
+                state.log_event_lazy_async(
+                    LogLevel::Trace,
+                    LogSubsystem::Mcp,
+                    "mcp.request",
+                    None,
+                    move |fields| {
+                        fields.insert("bytes".to_owned(), request_bytes.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("outcome".to_owned(), outcome_kind.to_owned());
+                        fields.insert("transport".to_owned(), "stdio".to_owned());
+                    },
+                );
+            });
+            step_result
         }
     }
 }
@@ -481,6 +505,68 @@ mod tests {
         assert_eq!(
             parsed["result"]["resultType"],
             serde_json::json!("complete")
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_loop_emits_mcp_request_trace_telemetry_when_trace_logging_is_enabled() {
+        use std::time::Duration;
+
+        use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let logging_scope = SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "logging".to_owned(),
+        };
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "enabled".to_owned(),
+                scope: logging_scope.clone(),
+                value: JsonValue::Bool(true),
+            })
+            .expect("enable logging");
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "level".to_owned(),
+                scope: logging_scope,
+                value: JsonValue::String("trace".to_owned()),
+            })
+            .expect("enable trace logging");
+
+        let mut request_line = br#"{"jsonrpc":"2.0","id":9,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_vec();
+        request_line.push(b'\n');
+        let mut output = Vec::new();
+        run_stdio_loop(&state, BufReader::new(request_line.as_slice()), &mut output)
+            .await
+            .expect("stdio discover succeeds");
+
+        let recorded = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let logs = state.core().get_logs().expect("read logs");
+                if logs.lines.iter().any(|entry| {
+                    entry.event.as_deref() == Some("mcp.request")
+                        && entry.level == Some("trace")
+                        && entry.fields.get("transport").map(String::as_str) == Some("stdio")
+                        && entry.fields.get("outcome").map(String::as_str) == Some("static")
+                        && entry.fields.contains_key("duration_ms")
+                        && entry.fields.contains_key("duration_us")
+                }) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            recorded.is_ok(),
+            "stdio MCP loop must record mcp.request trace telemetry when Trace is enabled"
         );
     }
 }

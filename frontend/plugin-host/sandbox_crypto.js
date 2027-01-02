@@ -30,6 +30,7 @@ const SANDBOX_LAYOUT_STYLES = Object.freeze([
     'html[data-surface="nom_block"], html[data-surface="nom_block"] body, html[data-surface="nom_block"] #plugin-root,',
     'html[data-surface="nom_entity"], html[data-surface="nom_entity"] body, html[data-surface="nom_entity"] #plugin-root,',
     'html[data-surface="settings"], html[data-surface="settings"] body, html[data-surface="settings"] #plugin-root { height: auto; }',
+    'html[data-surface="settings"], html[data-surface="settings"][data-height-clamped="true"] { overflow-y: auto; }',
     ".muted-note { color: var(--text-muted); margin: 0; font-size: 12px; }",
     ".tile-sandbox-window-body { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: row; overflow: hidden; }",
     ".tile-sandbox-center { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }",

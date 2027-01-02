@@ -23,6 +23,7 @@ use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::{EntityDetail, IndexStats};
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::services::telemetry::EventLogSink;
 use crate::storage::file_tags::{
     copy_companion_sidecar_if_present, delete_companion_sidecar_if_present,
     inspect_vault_image_tags_on_disk, move_companion_sidecar_if_present, persist_vault_image_tags,
@@ -50,6 +51,7 @@ struct CopiedFileOutput {
     created_entity: Option<CopiedEntityMeta>,
     entry: VaultFileEntry,
     revision: String,
+    sidecar_failure: Option<SidecarIoFailure>,
     source_path: String,
 }
 
@@ -67,11 +69,36 @@ impl WithIndexStatus for CreatedBinaryOutput {
     fn set_index_status(&mut self, _status: IndexHealthStatus) {}
 }
 
+/// Completed Stage 4 output for deleting a vault file while propagating optional sidecar warnings.
+struct DeletedVaultFileOutput {
+    sidecar_failure: Option<SidecarIoFailure>,
+    stats: IndexStats,
+}
+
+impl WithIndexStatus for DeletedVaultFileOutput {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.stats.index_status = status;
+    }
+}
+
+/// Completed Stage 4 output for moving a vault file while propagating optional sidecar warnings.
+struct MovedFileOutput {
+    moved: MovedVaultFile,
+    sidecar_failure: Option<SidecarIoFailure>,
+}
+
+impl WithIndexStatus for MovedFileOutput {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.moved.index_status = status;
+    }
+}
+
 /// Persisted Stage 3 payload for copying a vault file.
 enum PersistedCopyFile {
     Binary {
         entry: VaultFileEntry,
         revision: String,
+        sidecar_failure: Option<SidecarIoFailure>,
         source_path: String,
     },
     NomRaw {
@@ -94,8 +121,17 @@ enum PersistedCopyFile {
 /// Persisted Stage 3 payload for moving an unindexed `.nom` or non-`.nom` vault file.
 struct PersistedFileMove {
     moved: MovedVaultFile,
+    sidecar_failure: Option<SidecarIoFailure>,
     stat: Option<FileStatSignature>,
     target_absolute: Option<PathBuf>,
+}
+
+/// Sanitized companion `.xmp` sidecar failure recorded during Stage 3 and logged in Stage 5.
+struct SidecarIoFailure {
+    error_code: &'static str,
+    message: String,
+    operation: &'static str,
+    path: String,
 }
 
 /// Validated Stage 1 payload for copying a `.nom` or non-`.nom` vault file.
@@ -323,8 +359,15 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 } => {
                     let target_absolute = files.prepare_create_target_for_write(target.as_str())?;
                     files.write_copied_bytes_atomically_new(&target_absolute, &bytes)?;
-                    let _ =
-                        copy_companion_sidecar_if_present(files, source.as_str(), target.as_str());
+                    let sidecar_failure =
+                        copy_companion_sidecar_if_present(files, source.as_str(), target.as_str())
+                            .err()
+                            .map(|error| SidecarIoFailure {
+                                error_code: error.code(),
+                                message: error.public_message().to_owned(),
+                                operation: "copy",
+                                path: target.as_str().to_owned(),
+                            });
                     let revision = Revision::from_bytes(&bytes).into_string();
                     let entry =
                         FileStore::build_file_entry(&target_absolute, target.as_str(), None, None)
@@ -340,6 +383,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     Ok(PersistedStage::committed(PersistedCopyFile::Binary {
                         entry,
                         revision,
+                        sidecar_failure,
                         source_path: source.as_str().to_owned(),
                     }))
                 }
@@ -366,6 +410,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         }),
                         entry,
                         revision,
+                        sidecar_failure: None,
                         source_path,
                     };
                     match index.upsert_entity(
@@ -388,11 +433,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     created_entity: None,
                     entry,
                     revision,
+                    sidecar_failure: None,
                     source_path,
                 }),
                 PersistedCopyFile::Binary {
                     entry,
                     revision,
+                    sidecar_failure,
                     source_path,
                 } => {
                     let output = CopiedFileOutput {
@@ -400,6 +447,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         created_entity: None,
                         entry,
                         revision,
+                        sidecar_failure,
                         source_path,
                     };
                     if !index.is_degraded() {
@@ -428,6 +476,9 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |sink, output| {
+                if let Some(failure) = &output.sidecar_failure {
+                    log_sidecar_io_failure(sink, failure);
+                }
                 sink.record_log_lazy(
                     LogLevel::Info,
                     &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -750,7 +801,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             DirtyLedgerScope::None
         };
         let check = RevisionCheck::OptionalExact(expected_revision.cloned());
-        self.run_five_stage_pipeline(
+        let output = self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
             &check,
             |files, _index, _rulesets| {
@@ -814,16 +865,26 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             },
             |files, target| {
                 files.delete_contained_file_checked(&target, expected_revision)?;
-                let _ = delete_companion_sidecar_if_present(files, target.as_str());
-                Ok(PersistedStage::committed(()))
+                let sidecar_failure = delete_companion_sidecar_if_present(files, target.as_str())
+                    .err()
+                    .map(|error| SidecarIoFailure {
+                        error_code: error.code(),
+                        message: error.public_message().to_owned(),
+                        operation: "delete",
+                        path: target.as_str().to_owned(),
+                    });
+                Ok(PersistedStage::committed(sidecar_failure))
             },
-            |files, index, _rulesets, ()| {
+            |files, index, _rulesets, sidecar_failure| {
                 if !is_nom && !index.is_degraded() {
                     if is_taggable_media_path(&target_path) {
                         if let Err(error) = index.delete_vault_file_tags(&target_path) {
                             return Stage4Outcome::CommittedWithIndexError {
                                 error,
-                                output: IndexStats::default(),
+                                output: DeletedVaultFileOutput {
+                                    sidecar_failure,
+                                    stats: IndexStats::default(),
+                                },
                             };
                         }
                     } else if is_xmp_sidecar_path(&target_path) {
@@ -832,26 +893,41 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         {
                             return Stage4Outcome::CommittedWithIndexError {
                                 error,
-                                output: IndexStats::default(),
+                                output: DeletedVaultFileOutput {
+                                    sidecar_failure,
+                                    stats: IndexStats::default(),
+                                },
                             };
                         }
                     }
                 }
                 if !is_nom && index.is_degraded() {
-                    return Stage4Outcome::Synced(IndexStats {
-                        index_status: index.health_status(),
-                        ..IndexStats::default()
+                    return Stage4Outcome::Synced(DeletedVaultFileOutput {
+                        sidecar_failure,
+                        stats: IndexStats {
+                            index_status: index.health_status(),
+                            ..IndexStats::default()
+                        },
                     });
                 }
                 match index.get_stats() {
-                    Ok(stats) => Stage4Outcome::Synced(stats),
+                    Ok(stats) => Stage4Outcome::Synced(DeletedVaultFileOutput {
+                        sidecar_failure,
+                        stats,
+                    }),
                     Err(error) => Stage4Outcome::CommittedWithIndexError {
                         error,
-                        output: IndexStats::default(),
+                        output: DeletedVaultFileOutput {
+                            sidecar_failure,
+                            stats: IndexStats::default(),
+                        },
                     },
                 }
             },
-            |sink, _stats| {
+            |sink, deleted| {
+                if let Some(failure) = &deleted.sidecar_failure {
+                    log_sidecar_io_failure(sink, failure);
+                }
                 sink.record_log_lazy(
                     LogLevel::Info,
                     &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -867,7 +943,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     revision: None,
                 });
             },
-        )
+        )?;
+        Ok(output.stats)
     }
 
     /// Moves or renames any `.nom` or non-`.nom` vault file through the five-stage pipeline.
@@ -939,7 +1016,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
 
         let is_nom = source_is_nom;
         let check = RevisionCheck::OptionalExact(expected_revision.cloned());
-        self.run_five_stage_pipeline(
+        let output = self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
             &check,
             |files, _index, _rulesets| {
@@ -1043,6 +1120,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         old_relative_path: source.as_str().to_owned(),
                         size_bytes,
                     },
+                    sidecar_failure: None,
                     stat: None,
                     target_absolute: None,
                 })),
@@ -1063,8 +1141,15 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         &target_absolute,
                         expected_revision,
                     )?;
-                    let _ =
-                        move_companion_sidecar_if_present(files, source.as_str(), target.as_str());
+                    let sidecar_failure =
+                        move_companion_sidecar_if_present(files, source.as_str(), target.as_str())
+                            .err()
+                            .map(|error| SidecarIoFailure {
+                                error_code: error.code(),
+                                message: error.public_message().to_owned(),
+                                operation: "move",
+                                path: target.as_str().to_owned(),
+                            });
                     let size_bytes = FileStore::file_size_bytes_at(&target_absolute)?;
                     Ok(PersistedStage::committed(PersistedFileMove {
                         moved: MovedVaultFile {
@@ -1077,6 +1162,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             old_relative_path: source.as_str().to_owned(),
                             size_bytes,
                         },
+                        sidecar_failure,
                         stat: Some(stat),
                         target_absolute: Some(target_absolute),
                     }))
@@ -1085,6 +1171,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             |files, index, rulesets, persisted| {
                 let PersistedFileMove {
                     mut moved,
+                    sidecar_failure,
                     stat,
                     target_absolute,
                 } = persisted;
@@ -1096,7 +1183,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             {
                                 return Stage4Outcome::CommittedWithIndexError {
                                     error,
-                                    output: moved,
+                                    output: MovedFileOutput {
+                                        moved,
+                                        sidecar_failure,
+                                    },
                                 };
                             }
                         } else if is_xmp_sidecar_path(&moved.old_relative_path) {
@@ -1107,7 +1197,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             ) {
                                 return Stage4Outcome::CommittedWithIndexError {
                                     error,
-                                    output: moved,
+                                    output: MovedFileOutput {
+                                        moved,
+                                        sidecar_failure,
+                                    },
                                 };
                             }
                         }
@@ -1118,7 +1211,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                                 if let Err(error) = index.upsert_vault_file_tags(&prepared) {
                                     return Stage4Outcome::CommittedWithIndexError {
                                         error,
-                                        output: moved,
+                                        output: MovedFileOutput {
+                                            moved,
+                                            sidecar_failure,
+                                        },
                                     };
                                 }
                             }
@@ -1130,24 +1226,39 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             ) {
                                 return Stage4Outcome::CommittedWithIndexError {
                                     error,
-                                    output: moved,
+                                    output: MovedFileOutput {
+                                        moved,
+                                        sidecar_failure,
+                                    },
                                 };
                             }
                         }
                     }
-                    return Stage4Outcome::Synced(moved);
+                    return Stage4Outcome::Synced(MovedFileOutput {
+                        moved,
+                        sidecar_failure,
+                    });
                 }
                 if moved.old_relative_path == moved.new_relative_path {
-                    return Stage4Outcome::Synced(moved);
+                    return Stage4Outcome::Synced(MovedFileOutput {
+                        moved,
+                        sidecar_failure,
+                    });
                 }
                 if index.is_degraded() {
                     return Stage4Outcome::CommittedWithIndexError {
                         error: CoreError::IndexDegraded,
-                        output: moved,
+                        output: MovedFileOutput {
+                            moved,
+                            sidecar_failure,
+                        },
                     };
                 }
                 let (Some(target_path), Some(stat_signature)) = (target_absolute, stat) else {
-                    return Stage4Outcome::Synced(moved);
+                    return Stage4Outcome::Synced(MovedFileOutput {
+                        moved,
+                        sidecar_failure,
+                    });
                 };
                 match reconcile_moved_unindexed_nom(
                     files,
@@ -1161,16 +1272,29 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     Ok(Some(detail)) => {
                         moved.entity_id = Some(detail.file.entity.id.clone());
                         moved.entity = Some(Box::new(detail));
-                        Stage4Outcome::Synced(moved)
+                        Stage4Outcome::Synced(MovedFileOutput {
+                            moved,
+                            sidecar_failure,
+                        })
                     }
-                    Ok(None) => Stage4Outcome::Synced(moved),
+                    Ok(None) => Stage4Outcome::Synced(MovedFileOutput {
+                        moved,
+                        sidecar_failure,
+                    }),
                     Err(error) => Stage4Outcome::CommittedWithIndexError {
                         error,
-                        output: moved,
+                        output: MovedFileOutput {
+                            moved,
+                            sidecar_failure,
+                        },
                     },
                 }
             },
-            |sink, moved| {
+            |sink, output| {
+                if let Some(failure) = &output.sidecar_failure {
+                    log_sidecar_io_failure(sink, failure);
+                }
+                let moved = &output.moved;
                 if moved.old_relative_path == moved.new_relative_path {
                     return;
                 }
@@ -1210,7 +1334,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     old_relative_path: moved.old_relative_path.clone(),
                 });
             },
-        )
+        )?;
+        Ok(output.moved)
     }
 
     /// Replaces hierarchical XMP tags on a single vault image through the five-stage mutation
@@ -1289,6 +1414,21 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
 
 impl WithIndexStatus for VaultFileTagDetail {
     fn set_index_status(&mut self, _status: IndexHealthStatus) {}
+}
+
+/// Logs a warning when best-effort companion `.xmp` sidecar synchronization fails after commit.
+fn log_sidecar_io_failure(sink: &mut EventLogSink<'_>, failure: &SidecarIoFailure) {
+    sink.record_log_lazy(
+        LogLevel::Warn,
+        &LogSource::CoreSubsystem(LogSubsystem::Core),
+        "file_tags.sidecar_io_failed",
+        Some(failure.message.as_str()),
+        |fields| {
+            fields.insert("error_code".to_owned(), failure.error_code.to_owned());
+            fields.insert("operation".to_owned(), failure.operation.to_owned());
+            fields.insert("path".to_owned(), failure.path.clone());
+        },
+    );
 }
 
 /// Re-indexes any vault images paired with `sidecar_path` when the sidecar is deleted or moved,

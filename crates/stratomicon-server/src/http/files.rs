@@ -18,9 +18,7 @@ use crate::security;
 use crate::state::{run_blocking, ServerState};
 
 use super::binary;
-use super::middleware::{
-    self, BoundedBinaryJson, BoundedJson, BoundedOptionalJson, RelativePathBody,
-};
+use super::middleware::{BoundedBinaryJson, BoundedJson, BoundedOptionalJson, RelativePathBody};
 
 /// Request wrapper for `POST /api/files/copy`.
 #[derive(Deserialize)]
@@ -351,7 +349,6 @@ async fn handle_batch_update_vault_file_tags(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/tags/batch-update.");
     Ok(Json(result).into_response())
 }
 
@@ -362,7 +359,6 @@ async fn handle_get_vault_file_tags(
 ) -> Result<Response, ServerError> {
     let detail =
         run_blocking(move || Ok(state.core().get_vault_file_tags(&payload.relative_path)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/files/tags/get.");
     Ok(Json(detail).into_response())
 }
 
@@ -373,7 +369,6 @@ async fn handle_list_vault_file_tags(
 ) -> Result<Response, ServerError> {
     let filter = payload.filter.unwrap_or_default();
     let listing = run_blocking(move || Ok(state.core().list_vault_file_tags(&filter)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/files/tags/list.");
     Ok(Json(listing).into_response())
 }
 
@@ -388,7 +383,6 @@ async fn handle_set_vault_file_tags(
             .set_vault_file_tags(&payload.relative_path, &payload.tags)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/tags/set.");
     Ok(Json(detail).into_response())
 }
 
@@ -406,10 +400,6 @@ async fn handle_plugin_batch_update_vault_file_tags(
         )?)
     })
     .await?;
-    middleware::log_debug(
-        "transport",
-        "Handled POST /api/plugins/files/tags/batch-update.",
-    );
     Ok(Json(result).into_response())
 }
 
@@ -424,7 +414,6 @@ async fn handle_plugin_get_vault_file_tags(
             .plugin_get_vault_file_tags(&payload.plugin_id, &payload.relative_path)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/files/tags/get.");
     Ok(Json(detail).into_response())
 }
 
@@ -440,7 +429,6 @@ async fn handle_plugin_list_vault_file_tags(
             .plugin_list_vault_file_tags(&payload.plugin_id, &filter)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/files/tags/list.");
     Ok(Json(listing).into_response())
 }
 
@@ -457,7 +445,6 @@ async fn handle_plugin_set_vault_file_tags(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/files/tags/set.");
     Ok(Json(detail).into_response())
 }
 
@@ -472,7 +459,6 @@ async fn handle_copy_vault_file(
             .copy_vault_file(&payload.source_relative_path, &payload.target_relative_path)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/copy.");
     Ok(Json(copied).into_response())
 }
 
@@ -487,7 +473,6 @@ async fn handle_create_binary_vault_file(
             .create_binary_vault_file(&payload.relative_path, &payload.bytes_base64)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/create-binary.");
     Ok(Json(created).into_response())
 }
 
@@ -502,7 +487,6 @@ async fn handle_create_raw_text(
             .create_raw_text_file(&payload.relative_path, &payload.content)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/create-raw-text.");
     Ok(Json(created).into_response())
 }
 
@@ -517,7 +501,6 @@ async fn handle_delete_vault_file(
             .delete_vault_file(&payload.relative_path, payload.expected_revision.as_deref())?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/delete.");
     Ok(Json(index_stats).into_response())
 }
 
@@ -533,7 +516,6 @@ async fn handle_get_sync_rules(
         None => Ok(state.core().get_sync_rules_for(&payload.relative_path)?),
     })
     .await?;
-    middleware::log_debug("sync", "Handled POST /api/plugins/sync-rules.");
     Ok(Json(rules).into_response())
 }
 
@@ -542,7 +524,6 @@ async fn handle_list_file_handlers(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let handlers = run_blocking(move || Ok(state.core().list_file_handlers()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/file-handlers.");
     Ok(Json(handlers).into_response())
 }
 
@@ -551,7 +532,6 @@ async fn handle_list_link_handlers(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let handlers = run_blocking(move || Ok(state.core().list_link_handlers()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/link-handlers.");
     Ok(Json(handlers).into_response())
 }
 
@@ -560,7 +540,6 @@ async fn handle_list_vault_files(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let files = run_blocking(move || Ok(state.core().list_vault_files()?)).await?;
-    middleware::log_debug("transport", "Handled GET /api/files.");
     Ok(Json(files).into_response())
 }
 
@@ -571,7 +550,6 @@ async fn handle_list_vault_files_page(
 ) -> Result<Response, ServerError> {
     let filter = payload.filter.unwrap_or_default();
     let page = run_blocking(move || Ok(state.core().list_vault_files_page(filter)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/files/page.");
     Ok(Json(page).into_response())
 }
 
@@ -588,7 +566,6 @@ async fn handle_move_vault_file(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/move.");
     Ok(Json(moved).into_response())
 }
 
@@ -617,7 +594,6 @@ async fn handle_open_vault_file(
             .open_vault_file(&payload.relative_path, payload.mime_type.as_deref())?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/open.");
     Ok(Json(opened).into_response())
 }
 
@@ -634,7 +610,6 @@ async fn handle_plugin_copy_vault_file(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/files/copy.");
     Ok(Json(copied).into_response())
 }
 
@@ -651,10 +626,6 @@ async fn handle_plugin_create_binary_vault_file(
         )?)
     })
     .await?;
-    middleware::log_debug(
-        "transport",
-        "Handled POST /api/plugins/files/create-binary.",
-    );
     Ok(Json(created).into_response())
 }
 
@@ -671,10 +642,6 @@ async fn handle_plugin_create_raw_text(
         )?)
     })
     .await?;
-    middleware::log_debug(
-        "transport",
-        "Handled POST /api/plugins/files/create-raw-text.",
-    );
     Ok(Json(created).into_response())
 }
 
@@ -691,7 +658,6 @@ async fn handle_plugin_delete_vault_file(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/files/delete.");
     Ok(Json(index_stats).into_response())
 }
 
@@ -709,7 +675,6 @@ async fn handle_plugin_move_vault_file(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/files/move.");
     Ok(Json(moved).into_response())
 }
 
@@ -724,7 +689,6 @@ async fn handle_plugin_probe_vault_media(
             .plugin_probe_vault_media(&payload.plugin_id, &payload.relative_path)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/files/probe-media.");
     Ok(Json(report).into_response())
 }
 
@@ -739,7 +703,6 @@ async fn handle_plugin_read_vault_file_base64(
             .plugin_read_vault_file_base64(&payload.plugin_id, &payload.relative_path)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/plugins/files/read-base64.");
     Ok(Json(encoded).into_response())
 }
 
@@ -757,10 +720,6 @@ async fn handle_plugin_save_raw_text(
         )?)
     })
     .await?;
-    middleware::log_debug(
-        "transport",
-        "Handled POST /api/plugins/files/save-raw-text.",
-    );
     Ok(Json(saved).into_response())
 }
 
@@ -771,7 +730,6 @@ async fn handle_probe_vault_media(
 ) -> Result<Response, ServerError> {
     let report =
         run_blocking(move || Ok(state.core().probe_vault_media(&payload.relative_path)?)).await?;
-    middleware::log_debug("transport", "Handled POST /api/files/probe-media.");
     Ok(Json(report).into_response())
 }
 
@@ -794,6 +752,7 @@ async fn handle_raw_vault_file(
     let range_header = binary::extract_single_range_header(&headers).map(str::to_owned);
     let is_head = method == Method::HEAD;
     let log_core = state.core().clone();
+    let stream_semaphore = state.media_stream_semaphore();
     let prepared = run_blocking(move || {
         let handle = state.core().resolve_vault_file_handle(&relative_path)?;
         let content_type = handle.content_type();
@@ -809,9 +768,10 @@ async fn handle_raw_vault_file(
         )
     })
     .await?;
-    middleware::log_debug("transport", "Handled GET /api/files/raw.");
     Ok(binary::build_streaming_vault_file_response(
-        prepared, &log_core,
+        prepared,
+        &log_core,
+        stream_semaphore,
     ))
 }
 
@@ -826,7 +786,6 @@ async fn handle_read_vault_file_base64(
             .read_vault_file_base64(&payload.relative_path)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/read-base64.");
     Ok(Json(encoded).into_response())
 }
 
@@ -857,7 +816,6 @@ async fn handle_save_raw_text(
         )?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/files/save-raw-text.");
     Ok(Json(saved).into_response())
 }
 
@@ -872,7 +830,6 @@ async fn handle_set_file_handler(
             .set_file_handler(&payload.extension, &payload.handler)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/file-handlers/set.");
     Ok(Json(handlers).into_response())
 }
 
@@ -887,6 +844,5 @@ async fn handle_set_link_handler(
             .set_link_handler(&payload.target, &payload.handler)?)
     })
     .await?;
-    middleware::log_debug("transport", "Handled POST /api/link-handlers/set.");
     Ok(Json(handlers).into_response())
 }

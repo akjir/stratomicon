@@ -25,7 +25,7 @@ use crate::fs_util::{
     open_regular_file_nofollow, read_regular_file_bounded_bytes, retry_windows_transient_io,
     strip_path_prefix_with_case,
 };
-use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
+use crate::logging::{format_duration_ms, DeferredLogQueue, LogLevel, LogSubsystem};
 use crate::storage::files::is_strictly_contained_non_hidden_path;
 
 use super::cache::{
@@ -49,6 +49,12 @@ const SOURCE_HEADER_SNIFF_BYTES: usize = 64 * 1024;
 
 /// Maximum sanitized characters retained in WASM or OS provider error diagnostics.
 const MAX_PROVIDER_DETAIL_BYTES: usize = 160;
+
+/// Maximum natural source raster edge length in pixels admitted to thumbnail decoders (`16,384 px`).
+const MAX_THUMBNAIL_SOURCE_EDGE_PX: u32 = 16_384;
+
+/// Maximum natural source raster pixel count (`width * height`) admitted to thumbnail decoders (`100 MP`).
+const MAX_THUMBNAIL_SOURCE_PIXELS: u64 = 100_000_000;
 
 /// Strict fail-closed backend returned when no OS thumbnail bridge is available or registered.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -217,6 +223,7 @@ impl ThumbnailRuntime {
             &context.cache_key,
             self.log_queue.as_ref(),
         ) {
+            self.log_thumbnail_job_trace(job, started, true, "ready");
             return Ok(ThumbnailHeadResolution::Ready(build_head_metadata(
                 HeadMetadataBuildParams {
                     animated: context.source_meta.animated,
@@ -237,10 +244,13 @@ impl ThumbnailRuntime {
                 SingleflightOutcome::Unsupported {
                     animated,
                     mime_type,
-                } => Ok(ThumbnailHeadResolution::Unsupported {
-                    animated,
-                    mime_type,
-                }),
+                } => {
+                    self.log_thumbnail_job_trace(job, started, false, "unsupported");
+                    Ok(ThumbnailHeadResolution::Unsupported {
+                        animated,
+                        mime_type,
+                    })
+                }
                 SingleflightOutcome::Failed(failure) => Err(failure.into_core_error()),
                 SingleflightOutcome::Cached => {
                     if let Some(cached) = cache::read_cached_png_header(
@@ -250,6 +260,7 @@ impl ThumbnailRuntime {
                         &context.cache_key,
                         self.log_queue.as_ref(),
                     ) {
+                        self.log_thumbnail_job_trace(job, started, true, "ready");
                         return Ok(ThumbnailHeadResolution::Ready(build_head_metadata(
                             HeadMetadataBuildParams {
                                 animated: context.source_meta.animated,
@@ -291,6 +302,7 @@ impl ThumbnailRuntime {
             &context.cache_key,
             self.log_queue.as_ref(),
         ) {
+            self.log_thumbnail_job_trace(job, started, true, "ready");
             return Ok(ThumbnailResolution::Ready(build_artifact(
                 ArtifactBuildParams {
                     animated: context.source_meta.animated,
@@ -311,10 +323,13 @@ impl ThumbnailRuntime {
                 SingleflightOutcome::Unsupported {
                     animated,
                     mime_type,
-                } => Ok(ThumbnailResolution::Unsupported {
-                    animated,
-                    mime_type,
-                }),
+                } => {
+                    self.log_thumbnail_job_trace(job, started, false, "unsupported");
+                    Ok(ThumbnailResolution::Unsupported {
+                        animated,
+                        mime_type,
+                    })
+                }
                 SingleflightOutcome::Failed(failure) => Err(failure.into_core_error()),
                 SingleflightOutcome::Cached => {
                     if let Some(cached) = cache::read_cached_png(
@@ -324,6 +339,7 @@ impl ThumbnailRuntime {
                         &context.cache_key,
                         self.log_queue.as_ref(),
                     ) {
+                        self.log_thumbnail_job_trace(job, started, true, "ready");
                         return Ok(ThumbnailResolution::Ready(build_artifact(
                             ArtifactBuildParams {
                                 animated: context.source_meta.animated,
@@ -426,10 +442,22 @@ impl ThumbnailRuntime {
         let generated = if let Some((_, prepared_wasm)) = &job.plugin_provider {
             run_wasm_thumbnail_provider(prepared_wasm, job, &provider_tag, &source_meta)?
         } else {
+            if !is_safe_for_os_thumbnail_dispatch(
+                &job.mime_type,
+                source_meta.container_family,
+                self.log_queue.as_ref(),
+            ) {
+                self.log_thumbnail_job_trace(job, started, false, "blocked");
+                return Ok(ThumbnailResolution::Unsupported {
+                    animated: source_meta.animated,
+                    mime_type: job.mime_type.clone(),
+                });
+            }
             run_os_thumbnail_backend(os_backend.as_ref(), job, &source_meta, &cache_root)?
         };
 
         let Some(rendered) = generated else {
+            self.log_thumbnail_job_trace(job, started, false, "unsupported");
             return Ok(ThumbnailResolution::Unsupported {
                 animated: source_meta.animated,
                 mime_type: job.mime_type.clone(),
@@ -473,6 +501,7 @@ impl ThumbnailRuntime {
             );
         }
 
+        self.log_thumbnail_job_trace(job, started, false, "ready");
         Ok(ThumbnailResolution::Ready(build_artifact(
             ArtifactBuildParams {
                 animated: source_meta.animated,
@@ -486,6 +515,42 @@ impl ThumbnailRuntime {
                 width: sanitized.width,
             },
         )))
+    }
+
+    /// Emits a zero-alloc gated `TRACE thumbnail.job` timing span when `Trace` logging is active.
+    fn log_thumbnail_job_trace(
+        &self,
+        job: &PreparedThumbnailJob,
+        started: Instant,
+        cache_hit: bool,
+        outcome: &'static str,
+    ) {
+        let Some(queue) = self.log_queue.as_ref() else {
+            return;
+        };
+        if !queue.allows_core(LogLevel::Trace) {
+            return;
+        }
+        let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let formatted_ms = format_duration_ms(duration_us);
+        let domain_label = match job.domain {
+            ThumbnailDomain::System => "system",
+            ThumbnailDomain::Vault { .. } => "vault",
+        };
+        let _ = queue.record_lazy(
+            LogLevel::Trace,
+            LogSubsystem::Core,
+            "thumbnail.job",
+            None,
+            |fields| {
+                fields.insert("bucket".to_owned(), job.bucket.as_str().to_owned());
+                fields.insert("cache_hit".to_owned(), cache_hit.to_string());
+                fields.insert("domain".to_owned(), domain_label.to_owned());
+                fields.insert("duration_ms".to_owned(), formatted_ms);
+                fields.insert("duration_us".to_owned(), duration_us.to_string());
+                fields.insert("outcome".to_owned(), outcome.to_owned());
+            },
+        );
     }
 
     /// Emits a zero-alloc gated `WARN thumbnail.failed` record when off-lock execution fails.
@@ -537,6 +602,18 @@ impl ThumbnailRuntime {
                 length: usize::try_from(source_meta.size_bytes).unwrap_or(usize::MAX),
                 max_length: usize::try_from(max_source_bytes).unwrap_or(usize::MAX),
             });
+        }
+        if let (Some(width), Some(height)) = (source_meta.width, source_meta.height) {
+            let pixels = u64::from(width).saturating_mul(u64::from(height));
+            if width > MAX_THUMBNAIL_SOURCE_EDGE_PX
+                || height > MAX_THUMBNAIL_SOURCE_EDGE_PX
+                || pixels > MAX_THUMBNAIL_SOURCE_PIXELS
+            {
+                return Err(CoreError::ThumbnailTooLarge {
+                    length: usize::try_from(pixels).unwrap_or(usize::MAX),
+                    max_length: usize::try_from(MAX_THUMBNAIL_SOURCE_PIXELS).unwrap_or(usize::MAX),
+                });
+            }
         }
         let os_backend = self.os_backend();
         let (provider_tag, provider_version) = match &job.plugin_provider {
@@ -610,9 +687,33 @@ struct PreparedJobExecutionContext {
     source_meta: SourceFileHeaderMeta,
 }
 
+/// Leading magic-byte container family detected from the source header sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SniffedContainerFamily {
+    AudioFlac,
+    AudioMpeg,
+    AudioOrVideoOgg,
+    AudioWave,
+    HostileOrNonMedia,
+    ImageBmp,
+    ImageGif,
+    ImageIsoBmff,
+    ImageJpeg,
+    ImagePng,
+    ImageTiff,
+    ImageWebp,
+    Pdf,
+    SvgXml,
+    Unknown,
+    VideoAvi,
+    VideoEbml,
+    VideoOrAudioIsoBmff,
+}
+
 /// Verified source file metadata and leading raster header inspection results.
 struct SourceFileHeaderMeta {
     animated: bool,
+    container_family: SniffedContainerFamily,
     height: Option<u32>,
     mtime_ns: u128,
     mtime_secs: u64,
@@ -688,14 +789,182 @@ fn inspect_source_regular_file(
     file.take(read_limit).read_to_end(&mut header_sample)?;
 
     let header_info = inspect_image_header(&header_sample);
+    let container_family = sniff_container_family(&header_sample);
     Ok(SourceFileHeaderMeta {
         animated: header_info.is_some_and(|info| info.animated),
+        container_family,
         height: header_info.map(|info| info.height),
         mtime_ns,
         mtime_secs,
         size_bytes,
         width: header_info.map(|info| info.width),
     })
+}
+
+/// Classifies the leading magic bytes of `sample` into a coarse container family for pre-dispatch
+/// MIME spoofing and hostile-file checks before invoking unsandboxed OS thumbnailers.
+fn sniff_container_family(sample: &[u8]) -> SniffedContainerFamily {
+    if sample.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return SniffedContainerFamily::ImagePng;
+    }
+    if sample.len() >= 3 && sample[0] == 0xFF && sample[1] == 0xD8 && sample[2] == 0xFF {
+        return SniffedContainerFamily::ImageJpeg;
+    }
+    if sample.starts_with(b"GIF87a") || sample.starts_with(b"GIF89a") {
+        return SniffedContainerFamily::ImageGif;
+    }
+    if sample.len() >= 12 && &sample[0..4] == b"RIFF" {
+        return match &sample[8..12] {
+            b"WEBP" => SniffedContainerFamily::ImageWebp,
+            b"AVI " => SniffedContainerFamily::VideoAvi,
+            b"WAVE" => SniffedContainerFamily::AudioWave,
+            _ => SniffedContainerFamily::Unknown,
+        };
+    }
+    if sample.len() >= 14 && sample.starts_with(b"BM") {
+        return SniffedContainerFamily::ImageBmp;
+    }
+    if sample.starts_with(b"II*\0") || sample.starts_with(b"MM\0*") {
+        return SniffedContainerFamily::ImageTiff;
+    }
+    if sample.starts_with(b"%PDF-") {
+        return SniffedContainerFamily::Pdf;
+    }
+    if sample.len() >= 12 && &sample[4..8] == b"ftyp" {
+        let brand = &sample[8..12];
+        if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heif" | b"avif" | b"avis"
+        ) {
+            return SniffedContainerFamily::ImageIsoBmff;
+        }
+        return SniffedContainerFamily::VideoOrAudioIsoBmff;
+    }
+    if sample.starts_with(b"\x1A\x45\xDF\xA3") {
+        return SniffedContainerFamily::VideoEbml;
+    }
+    if sample.starts_with(b"OggS") {
+        return SniffedContainerFamily::AudioOrVideoOgg;
+    }
+    if sample.starts_with(b"fLaC") {
+        return SniffedContainerFamily::AudioFlac;
+    }
+    if sample.starts_with(b"ID3")
+        || (sample.len() >= 2 && sample[0] == 0xFF && (sample[1] & 0xE0) == 0xE0)
+    {
+        return SniffedContainerFamily::AudioMpeg;
+    }
+    if sample.starts_with(b"\x7FELF") || sample.starts_with(b"MZ") || sample.starts_with(b"#!") {
+        return SniffedContainerFamily::HostileOrNonMedia;
+    }
+    let without_bom = sample.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(sample);
+    let trimmed = without_bom
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &without_bom[idx..]);
+    let prefix_len = trimmed.len().min(512);
+    if let Ok(head_text) = std::str::from_utf8(&trimmed[..prefix_len]) {
+        let lower = head_text.to_ascii_lowercase();
+        if lower.starts_with("<svg")
+            || ((lower.starts_with("<?xml") || lower.starts_with("<!doctype svg"))
+                && lower.contains("<svg"))
+        {
+            return SniffedContainerFamily::SvgXml;
+        }
+        if lower.starts_with("<!doctype html")
+            || lower.starts_with("<html")
+            || lower.starts_with("<script")
+        {
+            return SniffedContainerFamily::HostileOrNonMedia;
+        }
+    }
+    SniffedContainerFamily::Unknown
+}
+
+/// Verifies that `mime_type` and `detected` magic-byte family are safe to hand to an unsandboxed
+/// OS thumbnailer, blocking `image/svg+xml`, sniffed SVG/HTML/executables, and magic-byte mismatches.
+fn is_safe_for_os_thumbnail_dispatch(
+    mime_type: &str,
+    detected: SniffedContainerFamily,
+    log_queue: Option<&DeferredLogQueue>,
+) -> bool {
+    let normalized = mime_type.trim().to_ascii_lowercase();
+    if normalized == "image/svg+xml" || detected == SniffedContainerFamily::SvgXml {
+        if let Some(queue) = log_queue {
+            let _ = queue.record_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Core,
+                "thumbnail.svg_blocked_os",
+                Some("Blocked SVG source from unsandboxed OS thumbnailer dispatch."),
+                |fields| {
+                    fields.insert("mime_type".to_owned(), normalized.clone());
+                },
+            );
+        }
+        return false;
+    }
+    if detected == SniffedContainerFamily::HostileOrNonMedia {
+        if let Some(queue) = log_queue {
+            let _ = queue.record_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Core,
+                "thumbnail.mime_mismatch",
+                Some("Blocked non-media or executable payload from OS thumbnailer dispatch."),
+                |fields| {
+                    fields.insert("mime_type".to_owned(), normalized.clone());
+                },
+            );
+        }
+        return false;
+    }
+
+    let matches_declared = match normalized.as_str() {
+        "image/png" => detected == SniffedContainerFamily::ImagePng,
+        "image/jpeg" => detected == SniffedContainerFamily::ImageJpeg,
+        "image/gif" => detected == SniffedContainerFamily::ImageGif,
+        "image/webp" => detected == SniffedContainerFamily::ImageWebp,
+        "image/bmp" => detected == SniffedContainerFamily::ImageBmp,
+        "image/tiff" => detected == SniffedContainerFamily::ImageTiff,
+        "image/heic" | "image/heif" | "image/avif" => matches!(
+            detected,
+            SniffedContainerFamily::ImageIsoBmff | SniffedContainerFamily::VideoOrAudioIsoBmff
+        ),
+        "application/pdf" => detected == SniffedContainerFamily::Pdf,
+        "video/mp4" | "video/quicktime" | "video/x-m4v" => {
+            detected == SniffedContainerFamily::VideoOrAudioIsoBmff
+        }
+        "video/webm" | "video/x-matroska" | "video/matroska" | "audio/webm" => {
+            detected == SniffedContainerFamily::VideoEbml
+        }
+        "video/x-msvideo" | "video/vnd.avi" => detected == SniffedContainerFamily::VideoAvi,
+        "audio/flac" => detected == SniffedContainerFamily::AudioFlac,
+        "audio/wav" | "audio/x-wav" | "audio/vnd.wave" => {
+            detected == SniffedContainerFamily::AudioWave
+        }
+        "audio/ogg" | "audio/opus" | "video/ogg" => {
+            detected == SniffedContainerFamily::AudioOrVideoOgg
+        }
+        "audio/mpeg" => detected == SniffedContainerFamily::AudioMpeg,
+        _ => true,
+    };
+
+    if !matches_declared {
+        if let Some(queue) = log_queue {
+            let _ = queue.record_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Core,
+                "thumbnail.mime_mismatch",
+                Some(
+                    "Blocked thumbnail source whose magic bytes did not match declared MIME type.",
+                ),
+                |fields| {
+                    fields.insert("mime_type".to_owned(), normalized);
+                },
+            );
+        }
+        return false;
+    }
+    true
 }
 
 /// Records the leader's outcome onto its singleflight guard so waiting followers reuse cached results.
@@ -1112,10 +1381,16 @@ mod tests {
         let sparse_image = workspace.join("huge.png");
         let over_50_mib = 55 * 1024 * 1024_u64;
 
-        File::create(&sparse_video)
-            .expect("create sparse mp4")
-            .set_len(over_50_mib)
-            .expect("set sparse mp4 length");
+        {
+            use std::io::Write as _;
+            let mut video_file = File::create(&sparse_video).expect("create sparse mp4");
+            video_file
+                .write_all(b"\x00\x00\x00\x10ftypisom\x00\x00\x02\x00")
+                .expect("write mp4 ftyp header");
+            video_file
+                .set_len(over_50_mib)
+                .expect("set sparse mp4 length");
+        }
         File::create(&sparse_image)
             .expect("create sparse png")
             .set_len(over_50_mib)
@@ -1161,6 +1436,94 @@ mod tests {
         assert!(
             matches!(image_error, CoreError::ThumbnailTooLarge { .. }),
             "expected ThumbnailTooLarge for >50 MiB raster image, got {image_error:?}"
+        );
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn pixel_bomb_svg_and_mime_mismatch_are_blocked_before_os_backend() {
+        let workspace = unique_worker_dir("sec-guards");
+        let cache_dir = workspace.join("cache");
+        let backend = Arc::new(FailingCountingBackend {
+            calls: AtomicUsize::new(0),
+            delay: Duration::from_millis(1),
+        });
+        let runtime = ThumbnailRuntime::new();
+        runtime.set_cache_root(cache_dir);
+        runtime.set_os_backend(Arc::clone(&backend) as Arc<dyn OsThumbnailBackend>);
+
+        // 1. Decompression bomb PNG header claiming 20,000 x 10,000 (200 MP > 100 MP, edge > 16,384).
+        let bomb_path = workspace.join("bomb.png");
+        let mut bomb_png = Vec::from(*b"\x89PNG\r\n\x1a\n");
+        bomb_png.extend_from_slice(&13_u32.to_be_bytes());
+        bomb_png.extend_from_slice(b"IHDR");
+        bomb_png.extend_from_slice(&20_000_u32.to_be_bytes());
+        bomb_png.extend_from_slice(&10_000_u32.to_be_bytes());
+        bomb_png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        fs::write(&bomb_path, &bomb_png).expect("write bomb png");
+
+        let bomb_err = runtime
+            .execute_job(&PreparedThumbnailJob {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: bomb_path,
+                canonical_root: None,
+                canonical_target: "bomb.png".to_owned(),
+                config: ThumbnailConfig::default(),
+                domain: ThumbnailDomain::System,
+                file_name: "bomb.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                plugin_provider: None,
+                vault_epoch: 1,
+            })
+            .expect_err("pixel bomb must fail with ThumbnailTooLarge");
+        assert!(matches!(bomb_err, CoreError::ThumbnailTooLarge { .. }));
+
+        // 2. SVG blocked from unsandboxed OS thumbnailer.
+        let svg_path = workspace.join("vector.svg");
+        fs::write(
+            &svg_path,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"></svg>",
+        )
+        .expect("write svg");
+        let svg_res = runtime
+            .execute_job(&PreparedThumbnailJob {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: svg_path,
+                canonical_root: None,
+                canonical_target: "vector.svg".to_owned(),
+                config: ThumbnailConfig::default(),
+                domain: ThumbnailDomain::System,
+                file_name: "vector.svg".to_owned(),
+                mime_type: "image/svg+xml".to_owned(),
+                plugin_provider: None,
+                vault_epoch: 1,
+            })
+            .expect("svg returns Unsupported cleanly");
+        assert!(matches!(svg_res, ThumbnailResolution::Unsupported { .. }));
+
+        // 3. MIME spoofing (SVG masquerading as .png) must return Unsupported without calling OS backend.
+        let spoof_path = workspace.join("spoof.png");
+        fs::write(&spoof_path, b"<?xml version=\"1.0\"?><svg/>").expect("write spoof");
+        let spoof_res = runtime
+            .execute_job(&PreparedThumbnailJob {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: spoof_path,
+                canonical_root: None,
+                canonical_target: "spoof.png".to_owned(),
+                config: ThumbnailConfig::default(),
+                domain: ThumbnailDomain::System,
+                file_name: "spoof.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                plugin_provider: None,
+                vault_epoch: 1,
+            })
+            .expect("mime mismatch returns Unsupported cleanly");
+        assert!(matches!(spoof_res, ThumbnailResolution::Unsupported { .. }));
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            0,
+            "OS thumbnailer backend must never be invoked for pixel bombs, SVG, or MIME mismatches"
         );
 
         let _ = fs::remove_dir_all(workspace);

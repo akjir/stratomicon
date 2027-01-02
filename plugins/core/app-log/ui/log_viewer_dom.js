@@ -15,6 +15,18 @@ const CAPTURE_LEVEL_OPTIONS = Object.freeze([
     ["info", "Capture: Info"],
 ]);
 
+const QUICK_FILTER_SPECS = Object.freeze([
+    Object.freeze({ id: "all", label: "All", title: "Show all captured log levels" }),
+    Object.freeze({ id: "warn", label: "Warn+", title: "Show warnings, errors, and crashes" }),
+    Object.freeze({ id: "error", label: "Error+", title: "Show errors and crashes only" }),
+    Object.freeze({ id: "perf", label: "Perf", title: "Show entries with duration timing" }),
+    Object.freeze({
+        id: "slow",
+        label: "Slow >=50ms",
+        title: "Show entries with duration >= 50ms (min_ms:50)",
+    }),
+]);
+
 const TIME_WINDOW_OPTIONS = Object.freeze([
     ["all", "All time"],
     ["1m", "Last 1 min"],
@@ -49,20 +61,32 @@ const VIEWER_LEVEL_RANK = new Map([
  *   clearButton: HTMLButtonElement,
  *   consoleBody: HTMLDivElement,
  *   consolePanel: HTMLDivElement,
+ *   copyButton: HTMLButtonElement,
+ *   copyButtonLabel: HTMLSpanElement,
  *   exportButton: HTMLButtonElement,
  *   fileSelect: HTMLSelectElement,
  *   followPillButton: HTMLButtonElement,
  *   logsModeButton: HTMLButtonElement,
  *   markerButton: HTMLButtonElement,
+ *   metadataPerfStats: HTMLSpanElement,
  *   metadataStrip: HTMLDivElement,
  *   metadataSummary: HTMLSpanElement,
  *   nextErrorButton: HTMLButtonElement,
  *   prevErrorButton: HTMLButtonElement,
+ *   quickFilterButtons: Map<"all" | "error" | "perf" | "slow" | "warn", HTMLButtonElement>,
+ *   quickFilterGroup: HTMLDivElement,
  *   refreshButton: HTMLButtonElement,
  *   root: HTMLElement,
  *   scrollBottomButton: HTMLButtonElement,
+ *   selectionBar: HTMLDivElement,
+ *   selectionClearButton: HTMLButtonElement,
+ *   selectionCopyJsonlButton: HTMLButtonElement,
+ *   selectionCopyTextButton: HTMLButtonElement,
+ *   selectionCountLabel: HTMLSpanElement,
+ *   selectionSelectAllButton: HTMLButtonElement,
  *   statsCounter: HTMLSpanElement,
  *   viewModeTabs: { dispose: () => void, setActiveId: (id: string) => void },
+ *   wrapButton: HTMLButtonElement,
  * }} LogViewerSurfaceElements
  */
 
@@ -140,20 +164,32 @@ export function buildLogViewerSurfaceDom(documentObject, shell, options = {}) {
         clearButton: toolbarParts.clearButton,
         consoleBody: consoleParts.consoleBody,
         consolePanel: consoleParts.consolePanel,
+        copyButton: toolbarParts.copyButton,
+        copyButtonLabel: toolbarParts.copyButtonLabel,
         exportButton: toolbarParts.exportButton,
         fileSelect: toolbarParts.fileSelect,
         followPillButton: toolbarParts.followPillButton,
         logsModeButton: toolbarParts.logsModeButton,
         markerButton: toolbarParts.markerButton,
+        metadataPerfStats: metadataParts.metadataPerfStats,
         metadataStrip: metadataParts.metadataStrip,
         metadataSummary: metadataParts.metadataSummary,
         nextErrorButton: toolbarParts.nextErrorButton,
         prevErrorButton: toolbarParts.prevErrorButton,
+        quickFilterButtons: toolbarParts.quickFilterButtons,
+        quickFilterGroup: toolbarParts.quickFilterGroup,
         refreshButton: toolbarParts.refreshButton,
         root,
         scrollBottomButton: toolbarParts.scrollBottomButton,
+        selectionBar: consoleParts.selectionBar,
+        selectionClearButton: consoleParts.selectionClearButton,
+        selectionCopyJsonlButton: consoleParts.selectionCopyJsonlButton,
+        selectionCopyTextButton: consoleParts.selectionCopyTextButton,
+        selectionCountLabel: consoleParts.selectionCountLabel,
+        selectionSelectAllButton: consoleParts.selectionSelectAllButton,
         statsCounter: metadataParts.statsCounter,
         viewModeTabs: toolbarParts.viewModeTabs,
+        wrapButton: toolbarParts.wrapButton,
     };
 }
 
@@ -495,15 +531,70 @@ function buildConsolePanel(documentObject) {
     const consolePanel = documentObject.createElement("div");
     consolePanel.className = "log-console-panel";
 
+    const selectionBar = documentObject.createElement("div");
+    selectionBar.className = "log-selection-bar";
+    selectionBar.id = "log-viewer-selection-bar";
+    selectionBar.hidden = true;
+
+    const selectionCountLabel = documentObject.createElement("span");
+    selectionCountLabel.className = "log-selection-count";
+    selectionCountLabel.id = "log-selection-count";
+    selectionCountLabel.textContent = "0 lines selected";
+
+    const selectionActions = documentObject.createElement("div");
+    selectionActions.className = "log-selection-actions";
+
+    const selectionCopyTextButton = documentObject.createElement("button");
+    selectionCopyTextButton.type = "button";
+    selectionCopyTextButton.id = "log-selection-copy-text-button";
+    selectionCopyTextButton.className = "btn btn-xs";
+    selectionCopyTextButton.textContent = "Copy text";
+
+    const selectionCopyJsonlButton = documentObject.createElement("button");
+    selectionCopyJsonlButton.type = "button";
+    selectionCopyJsonlButton.id = "log-selection-copy-jsonl-button";
+    selectionCopyJsonlButton.className = "btn btn-xs";
+    selectionCopyJsonlButton.textContent = "Copy JSONL";
+
+    const selectionSelectAllButton = documentObject.createElement("button");
+    selectionSelectAllButton.type = "button";
+    selectionSelectAllButton.id = "log-selection-select-all-button";
+    selectionSelectAllButton.className = "btn btn-xs";
+    selectionSelectAllButton.textContent = "Select all visible";
+
+    const selectionClearButton = documentObject.createElement("button");
+    selectionClearButton.type = "button";
+    selectionClearButton.id = "log-selection-clear-button";
+    selectionClearButton.className = "btn btn-xs";
+    selectionClearButton.textContent = "Clear";
+
+    selectionActions.append(
+        selectionCopyTextButton,
+        selectionCopyJsonlButton,
+        selectionSelectAllButton,
+        selectionClearButton
+    );
+    selectionBar.append(selectionCountLabel, selectionActions);
+
     const consoleBody = documentObject.createElement("div");
     consoleBody.className = "log-console-body";
     consoleBody.id = "log-viewer-console";
-    consoleBody.setAttribute("role", "log");
-    consoleBody.setAttribute("aria-live", "polite");
+    consoleBody.setAttribute("role", "listbox");
+    consoleBody.setAttribute("aria-multiselectable", "true");
+    consoleBody.setAttribute("aria-label", "Diagnostic log entries");
     consoleBody.tabIndex = 0;
-    consolePanel.appendChild(consoleBody);
+    consolePanel.append(selectionBar, consoleBody);
 
-    return { consoleBody, consolePanel };
+    return {
+        consoleBody,
+        consolePanel,
+        selectionBar,
+        selectionClearButton,
+        selectionCopyJsonlButton,
+        selectionCopyTextButton,
+        selectionCountLabel,
+        selectionSelectAllButton,
+    };
 }
 
 function buildLogViewerToolbar(documentObject, shell, options) {
@@ -561,17 +652,59 @@ function buildLogViewerToolbar(documentObject, shell, options) {
         title: "Jump to next error or crash",
     });
 
+    const quickFilterGroup = documentObject.createElement("div");
+    quickFilterGroup.className = "log-quick-filters";
+    quickFilterGroup.setAttribute("role", "group");
+    quickFilterGroup.setAttribute("aria-label", "Quick filters");
+    /** @type {Map<"all" | "error" | "perf" | "slow" | "warn", HTMLButtonElement>} */
+    const quickFilterButtons = new Map();
+    for (const spec of QUICK_FILTER_SPECS) {
+        const filterButton = documentObject.createElement("button");
+        filterButton.type = "button";
+        filterButton.id = `log-quick-filter-${spec.id}`;
+        filterButton.className = "btn btn-xs log-quick-filter-btn";
+        filterButton.setAttribute("aria-pressed", spec.id === "all" ? "true" : "false");
+        filterButton.title = spec.title;
+        filterButton.textContent = spec.label;
+        quickFilterButtons.set(
+            /** @type {"all" | "error" | "perf" | "slow" | "warn"} */ (spec.id),
+            filterButton
+        );
+        quickFilterGroup.appendChild(filterButton);
+    }
+
     streamGroup.append(
         viewModeSwitch.root,
         followPillButton,
         captureLevelSelect,
         fileSelect,
+        quickFilterGroup,
         prevErrorButton,
         nextErrorButton
     );
 
     const actions = documentObject.createElement("div");
     actions.className = "log-viewer-actions";
+
+    const wrapButton = documentObject.createElement("button");
+    wrapButton.className = "btn btn-xs log-wrap-toggle";
+    wrapButton.id = "log-viewer-wrap-button";
+    wrapButton.type = "button";
+    wrapButton.setAttribute("aria-pressed", "false");
+    wrapButton.title = "Toggle line wrapping";
+    wrapButton.textContent = "Wrap";
+
+    const copyButton = documentObject.createElement("button");
+    copyButton.className = "btn btn-xs";
+    copyButton.id = "log-viewer-copy-button";
+    copyButton.type = "button";
+    copyButton.title = "Copy selected or visible log lines";
+    if (typeof shell.createIcon === "function") {
+        copyButton.appendChild(shell.createIcon("copy", "ui-icon-xs"));
+    }
+    const copyButtonLabel = documentObject.createElement("span");
+    copyButtonLabel.textContent = "Copy visible (0)";
+    copyButton.appendChild(copyButtonLabel);
 
     const markerButton = createToolbarButton(documentObject, shell, {
         className: "btn btn-xs",
@@ -602,7 +735,15 @@ function buildLogViewerToolbar(documentObject, shell, options) {
         id: "log-viewer-clear-button",
         label: "Clear log",
     });
-    actions.append(markerButton, refreshButton, exportButton, scrollBottomButton, clearButton);
+    actions.append(
+        wrapButton,
+        copyButton,
+        markerButton,
+        refreshButton,
+        exportButton,
+        scrollBottomButton,
+        clearButton
+    );
 
     const toolbar =
         typeof ui?.components?.createToolbar === "function"
@@ -618,6 +759,8 @@ function buildLogViewerToolbar(documentObject, shell, options) {
         bridgeModeButton: viewModeSwitch.bridgeModeButton,
         captureLevelSelect,
         clearButton,
+        copyButton,
+        copyButtonLabel,
         exportButton,
         fileSelect,
         followPillButton,
@@ -625,10 +768,13 @@ function buildLogViewerToolbar(documentObject, shell, options) {
         markerButton,
         nextErrorButton,
         prevErrorButton,
+        quickFilterButtons,
+        quickFilterGroup,
         refreshButton,
         scrollBottomButton,
         toolbar,
         viewModeTabs: viewModeSwitch.tabsHandle,
+        wrapButton,
     };
 }
 
@@ -739,11 +885,21 @@ function buildMetadataStrip(documentObject) {
     metadataSummary.id = "log-viewer-metadata-summary";
     metadataSummary.textContent = "Diagnostic logging";
 
+    const metadataCounters = documentObject.createElement("div");
+    metadataCounters.className = "log-metadata-counters";
+
+    const metadataPerfStats = documentObject.createElement("span");
+    metadataPerfStats.className = "log-metadata-perf";
+    metadataPerfStats.id = "log-viewer-perf-stats";
+    metadataPerfStats.hidden = true;
+
     const statsCounter = documentObject.createElement("span");
     statsCounter.className = "log-metadata-stats";
     statsCounter.id = "log-viewer-stats";
     statsCounter.textContent = "Entries: 0 · Warnings: 0 · Errors: 0";
-    metadataStrip.append(metadataSummary, statsCounter);
 
-    return { metadataStrip, metadataSummary, statsCounter };
+    metadataCounters.append(metadataPerfStats, statsCounter);
+    metadataStrip.append(metadataSummary, metadataCounters);
+
+    return { metadataPerfStats, metadataStrip, metadataSummary, statsCounter };
 }

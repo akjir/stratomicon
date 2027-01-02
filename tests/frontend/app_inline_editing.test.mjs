@@ -699,9 +699,10 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
 
         // Blurring after background auto-save closes cleanly without redundant duplicate write
         activeTextarea.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
+        clock.advance(0);
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 1);
-        assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
+        assert.equal(displayBlocks.querySelector(".block-card-editing") === null, true);
 
         // 2. Escape after debounced auto-save reverts both UI and persisted entity back to pre-edit state
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });

@@ -115,9 +115,29 @@ export function createBlockDragController(options) {
     const documentObject = options.documentObject;
     const globalObject = options.globalObject ?? globalThis;
     const scrollContainer = options.scrollContainer ?? null;
+    const requestAnimationFrameFn =
+        typeof globalObject?.requestAnimationFrame === "function"
+            ? globalObject.requestAnimationFrame.bind(globalObject)
+            : null;
+    const cancelAnimationFrameFn =
+        typeof globalObject?.cancelAnimationFrame === "function"
+            ? globalObject.cancelAnimationFrame.bind(globalObject)
+            : null;
 
     /** @type {BlockDragSession | null} */
     let activeSession = null;
+    /** @type {number | null} */
+    let pendingMoveRafId = null;
+    /** @type {number | null} */
+    let pendingMovePointerY = null;
+
+    const cancelPendingMoveRaf = () => {
+        if (pendingMoveRafId !== null) {
+            cancelAnimationFrameFn?.(pendingMoveRafId);
+            pendingMoveRafId = null;
+        }
+        pendingMovePointerY = null;
+    };
 
     const detachSessionListeners = () => {
         documentObject.removeEventListener("pointermove", handlePointerMove);
@@ -130,6 +150,7 @@ export function createBlockDragController(options) {
     };
 
     const cancel = () => {
+        cancelPendingMoveRaf();
         detachSessionListeners();
         if (activeSession === null) {
             return;
@@ -223,7 +244,21 @@ export function createBlockDragController(options) {
             documentObject.body?.classList?.add("is-dragging-block");
         }
 
-        updateDragTarget(pointerY);
+        if (requestAnimationFrameFn === null) {
+            updateDragTarget(pointerY);
+            return;
+        }
+        pendingMovePointerY = pointerY;
+        if (pendingMoveRafId === null) {
+            pendingMoveRafId = requestAnimationFrameFn(() => {
+                pendingMoveRafId = null;
+                const nextY = pendingMovePointerY;
+                pendingMovePointerY = null;
+                if (activeSession !== null && activeSession.active && nextY !== null) {
+                    updateDragTarget(nextY);
+                }
+            });
+        }
     };
 
     const handlePointerUp = (event) => {
@@ -237,6 +272,7 @@ export function createBlockDragController(options) {
         ) {
             return;
         }
+        cancelPendingMoveRaf();
         if (activeSession.active && Number.isFinite(event.clientY)) {
             updateDragTarget(event.clientY, false);
         }

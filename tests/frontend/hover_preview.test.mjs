@@ -1699,3 +1699,82 @@ test("file tree media rows expose data-vault-media-kind and hover previews rende
     assert.equal(preview.isOpen(), false, "mouseout from tree media row must close preview after closeDelayMs");
     assert.equal(disposedCount, 2, "mouseout close must dispose thumbnail handle cleanly");
 });
+
+test("Wave 3A [MEM]: createPreviewEntityCache projects full EntityDetail payloads and prunes entityEpoch after idle invalidation", async () => {
+    const cache = createPreviewEntityCache({ maxEntries: 4 });
+    const fullDetail = {
+        backlinks: [{ sourceEntityId: "9zZzZzZzZ9", sourceRelativePath: "docs/Other.nom", sourceTitlePlain: "Other" }],
+        file: {
+            deleted: [],
+            entity: {
+                blocks: [
+                    {
+                        children: [{ arguments: [{ kind: "quoted", value: "Preview text" }], kind: "field", name: "body" }],
+                        directive: "text",
+                        id: "b1",
+                        modified: "2027-01-01T00:00:00Z",
+                    },
+                ],
+                directive: "document",
+                fields: [],
+                id: LORE_ENTITY_ID,
+                modified: "2027-01-01T00:00:00Z",
+            },
+            nomVersion: "1.0.0",
+        },
+        outgoingLinks: [{ sourceField: "body", targetEntityId: TARGET_ENTITY_ID, targetTitlePlain: "Target" }],
+        rawNom: "document 1aLkArA001 {\n  text b1 {\n    body \"Preview text\"\n  }\n}\n".repeat(100),
+        relativePath: "lore/Alkara.nom",
+        revision: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        rulesetErrors: [{ code: "RS001", line: 1, message: "error" }],
+        title: "Alkara",
+        validation: { diagnostics: [{ address: "1aLkArA001", code: "L2", message: "warn", severity: "warning" }], valid: true },
+    };
+
+    cache.set(LORE_ENTITY_ID, /** @type {any} */ (fullDetail), 1);
+    const stored = /** @type {any} */ (cache.get(LORE_ENTITY_ID, 1));
+    assert.equal(stored !== null, true);
+    assert.equal(stored.title, "Alkara");
+    assert.equal(stored.relativePath, "lore/Alkara.nom");
+    assert.equal(stored.file?.entity?.id, LORE_ENTITY_ID);
+    assert.equal(Object.hasOwn(stored, "rawNom"), false, "projected detail must drop rawNom");
+    assert.equal(Object.hasOwn(stored, "backlinks"), false, "projected detail must drop backlinks");
+    assert.equal(Object.hasOwn(stored, "outgoingLinks"), false, "projected detail must drop outgoingLinks");
+    assert.equal(Object.hasOwn(stored, "validation"), false, "projected detail must drop validation");
+    assert.equal(Object.hasOwn(stored, "rulesetErrors"), false, "projected detail must drop rulesetErrors");
+
+    // Projected payload still renders full hover preview model cleanly.
+    const model = buildHoverPreviewModel({ detail: stored, entityId: LORE_ENTITY_ID });
+    assert.equal(model.status, "entity");
+    assert.equal(model.title, "Alkara");
+    assert.equal(model.blocks.length, 1);
+
+    // getOrLoad also projects full EntityDetail payloads and prevents stale in-flight cache poisoning
+    // while pruning epoch tracking once all in-flight loads settle.
+    /** @type {(value: any) => void} */
+    let resolveInFlight = () => {};
+    const firstLoad = cache.getOrLoad(
+        TARGET_ENTITY_ID,
+        1,
+        () =>
+            new Promise((resolve) => {
+                resolveInFlight = resolve;
+            })
+    );
+    cache.invalidate(TARGET_ENTITY_ID);
+    resolveInFlight({ ...fullDetail, title: "Stale Target" });
+    await firstLoad;
+    assert.equal(cache.get(TARGET_ENTITY_ID, 1), null, "in-flight load invalidated mid-flight must not cache");
+
+    // Subsequent load after idle invalidation caches cleanly and drops heavy fields.
+    cache.invalidate(TARGET_ENTITY_ID);
+    const fresh = /** @type {any} */ (
+        await cache.getOrLoad(TARGET_ENTITY_ID, 1, async () => ({
+            ...fullDetail,
+            title: "Fresh Target",
+        }))
+    );
+    assert.equal(fresh?.title, "Fresh Target");
+    assert.equal(Object.hasOwn(fresh, "rawNom"), false);
+    assert.equal(cache.get(TARGET_ENTITY_ID, 1)?.title, "Fresh Target");
+});

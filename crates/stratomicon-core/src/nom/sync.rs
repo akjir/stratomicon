@@ -174,24 +174,19 @@ fn block_order_changed(previous: &FileNode, candidate: &FileNode) -> bool {
         .any(|(left, right)| left.id != right.id)
 }
 
-/// Clears `modified` recursively on all Nested Sub-Blocks inside `top_block` (`NOM-MODEL-002`).
+/// Clears `modified` recursively on all Nested Sub-Blocks inside `top_block` (`NOM-MODEL-002`)
+/// without allocating a heap stack when direct children contain no nested sub-blocks (bounded
+/// statically by `NOM Base 1.0.0` `MAX_NESTING_DEPTH = 8`).
 fn clear_nested_block_timestamps(top_block: &mut BlockNode) {
-    let mut stack: Vec<&mut BlockNode> = Vec::new();
-    collect_child_sub_blocks(&mut top_block.children, &mut stack);
-    while let Some(sub_block) = stack.pop() {
-        sub_block.modified = None;
-        collect_child_sub_blocks(&mut sub_block.children, &mut stack);
-    }
+    clear_child_sub_block_timestamps(&mut top_block.children);
 }
 
-/// Pushes mutable references to direct Nested Sub-Blocks from `members` onto `stack`.
-fn collect_child_sub_blocks<'a>(
-    members: &'a mut [BlockMember],
-    stack: &mut Vec<&'a mut BlockNode>,
-) {
+/// Recursively clears `modified` on every nested [`BlockMember::SubBlock`] inside `members`.
+fn clear_child_sub_block_timestamps(members: &mut [BlockMember]) {
     for member in members {
         if let BlockMember::SubBlock(child) = member {
-            stack.push(child);
+            child.modified = None;
+            clear_child_sub_block_timestamps(&mut child.children);
         }
     }
 }

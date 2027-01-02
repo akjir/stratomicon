@@ -34,7 +34,7 @@ pub use crate::http::{
     is_active_document_mime, is_executable_javascript_mime, is_json_content_type,
     is_valid_http_field_value, is_valid_strong_etag, parse_single_byte_range,
     safe_untrusted_file_mime, trim_http_ows, ByteRangeResult, HeaderSentinelError,
-    MAX_HTTP_RANGE_CHUNK_BYTES,
+    ACTIVE_DOCUMENT_SANDBOX_CSP, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 pub use crate::identifier::{
     is_valid_config_section_suffix, is_valid_custom_element_tag, is_valid_identifier,

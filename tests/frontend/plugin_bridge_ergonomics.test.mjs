@@ -5,14 +5,30 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
 
+import { renderBinaryUnsupportedView } from "../../frontend/plugin-host/file_views.js";
+import { ByteBoundedLruMap } from "../../frontend/plugin-host/helpers.js";
+import {
+    MAX_PLUGIN_ASSET_TEXT_CACHE_BYTES,
+    MAX_PLUGIN_REWRITTEN_MODULE_CACHE_BYTES,
+    createPluginModuleFetcher,
+    evictPluginAssetCaches,
+    getPluginModuleRewriteCache,
+    trimPluginAssetCaches,
+} from "../../frontend/plugin-host/iframe_assets.js";
 import {
     mountSandboxedPluginIframe,
 } from "../../frontend/plugin-host/iframe_host.js";
+import { disposeLazyPluginRuntime } from "../../frontend/plugin-host/lazy_runtime.js";
 import {
     PLUGIN_BRIDGE_PROTOCOL,
     buildSandboxBootstrapScriptSource,
 } from "../../frontend/plugin-host/sandbox_bootstrap.js";
+import { loadPluginModuleGraph } from "../../frontend/plugin-host/sandbox_modules.js";
 import { createSandboxWindowController } from "../../frontend/plugin-host/sandbox_window_shell.js";
+import {
+    MAX_ANIMATED_PASSTHROUGH_FRAMES,
+    createSandboxThumbnailRpcHandler,
+} from "../../frontend/plugin-host/thumbnails.js";
 import { createClipboardItemFromSpec } from "../../frontend/shared/clipboard_model.js";
 import { budgetContextMenuItems } from "../../frontend/shared/context_menu.js";
 import { createShellClipboardController } from "../../frontend/shell/clipboard.js";
@@ -845,4 +861,284 @@ test("menu budgeter guards cyclic submenu trees and header dedup ignores out-of-
     // Calling setTitle("Second") again must remain deduplicated because "Second" was the latest sent value.
     await api.setTitle("Second");
     assert.equal(inflight.length, 2, "stale out-of-order resolution must not overwrite latest signature");
+});
+
+test("ByteBoundedLruMap and plugin asset caches enforce 8 MiB byte cap, per-plugin eviction, and global trim", async () => {
+    const lru = new ByteBoundedLruMap({
+        maxBytes: 100,
+        maxEntries: 10,
+        measureBytes: (val) => val.length,
+    });
+    lru.set("p1\u0000a", "a".repeat(40));
+    lru.set("p1\u0000b", "b".repeat(40));
+    assert.equal(lru.totalBytes, 80);
+    // Touch p1\u0000a so p1\u0000b becomes LRU.
+    assert.equal(lru.get("p1\u0000a")?.length, 40);
+    lru.set("p2\u0000c", "c".repeat(40));
+    assert.equal(lru.has("p1\u0000b"), false, "LRU entry must evict when byte cap exceeded");
+    assert.equal(lru.has("p1\u0000a"), true);
+    assert.equal(lru.totalBytes, 80);
+
+    // Oversized single entry > maxBytes must not be retained.
+    lru.set("p2\u0000huge", "x".repeat(120));
+    assert.equal(lru.has("p2\u0000huge"), false);
+    assert.equal(lru.deleteByPrefix("p1\u0000"), 1);
+    assert.equal(lru.has("p1\u0000a"), false);
+    assert.equal(lru.has("p2\u0000c"), true);
+
+    // End-to-end plugin asset text & rewritten module caches enforce 8 MiB cap + evict/trim.
+    const shaA = "a".repeat(64);
+    const shaB = "b".repeat(64);
+    const pluginA = { id: "ext-cache-a", packageSha256: shaA };
+    const pluginB = { id: "ext-cache-b", packageSha256: shaB };
+    const largeChunk = `export const pad = "${"z".repeat(2 * 1024 * 1024)}";`;
+    let fetchCount = 0;
+    const mockFetchAsset = async () => {
+        fetchCount += 1;
+        return largeChunk;
+    };
+    const transport = /** @type {any} */ ({
+        resolvePluginAssetUrl: (id, rel) => `plugin://${id}/${rel}`,
+    });
+    const fetcherA = createPluginModuleFetcher({
+        baseHref: null,
+        fetchAsset: mockFetchAsset,
+        plugin: pluginA,
+        signal: null,
+        transport,
+    });
+    const fetcherB = createPluginModuleFetcher({
+        baseHref: null,
+        fetchAsset: mockFetchAsset,
+        plugin: pluginB,
+        signal: null,
+        transport,
+    });
+    const cachesA = getPluginModuleRewriteCache(pluginA, mockFetchAsset);
+    const cachesB = getPluginModuleRewriteCache(pluginB, mockFetchAsset);
+
+    // Load 5 x ~2 MiB modules (= 10 MiB > 8 MiB budget) -> byte-bounded LRU must evict oldest!
+    for (let index = 0; index < 5; index += 1) {
+        await loadPluginModuleGraph({
+            entryPath: `ui/mod_${index}.js`,
+            fetchModuleText: fetcherA,
+            graphCache: cachesA.graphCache,
+            rewriteCache: cachesA.rewriteCache,
+            rewriteCacheKeyPrefix: cachesA.rewriteCacheKeyPrefix,
+        });
+    }
+    assert.equal(
+        /** @type {any} */ (cachesA.rewriteCache).totalBytes <= MAX_PLUGIN_REWRITTEN_MODULE_CACHE_BYTES,
+        true,
+        "rewritten module cache must strictly obey 8 MiB total-byte cap"
+    );
+    assert.equal(
+        cachesA.rewriteCache.size <= 4,
+        true,
+        "5 x 2 MiB modules must evict oldest under 8 MiB byte budget"
+    );
+    assert.equal(MAX_PLUGIN_ASSET_TEXT_CACHE_BYTES, 8 * 1024 * 1024);
+
+    // Load one small module for pluginB, then evict ONLY pluginA.
+    await loadPluginModuleGraph({
+        entryPath: "ui/small_b.js",
+        fetchModuleText: fetcherB,
+        graphCache: cachesB.graphCache,
+        rewriteCache: cachesB.rewriteCache,
+        rewriteCacheKeyPrefix: cachesB.rewriteCacheKeyPrefix,
+    });
+    const beforeEvictFetches = fetchCount;
+    const evictedCount = evictPluginAssetCaches(pluginA.id);
+    assert.equal(evictedCount > 0, true, "evictPluginAssetCaches(pluginA) must remove pluginA entries");
+
+    // pluginB remains cached (zero refetch), whereas pluginA refetches.
+    await loadPluginModuleGraph({
+        entryPath: "ui/small_b.js",
+        fetchModuleText: fetcherB,
+        graphCache: cachesB.graphCache,
+        rewriteCache: cachesB.rewriteCache,
+        rewriteCacheKeyPrefix: cachesB.rewriteCacheKeyPrefix,
+    });
+    assert.equal(fetchCount, beforeEvictFetches, "evicting pluginA must preserve pluginB cache");
+
+    // trimPluginAssetCaches clears remaining entries; disposeLazyPluginRuntime also evicts.
+    assert.equal(trimPluginAssetCaches() > 0, true);
+    await loadPluginModuleGraph({
+        entryPath: "ui/small_b.js",
+        fetchModuleText: fetcherB,
+        graphCache: cachesB.graphCache,
+        rewriteCache: cachesB.rewriteCache,
+        rewriteCacheKeyPrefix: cachesB.rewriteCacheKeyPrefix,
+    });
+    assert.equal(fetchCount, beforeEvictFetches + 1, "trimPluginAssetCaches must clear cached modules");
+    disposeLazyPluginRuntime(pluginB.id);
+    assert.equal(cachesB.rewriteCache.size, 0, "disposeLazyPluginRuntime must evict plugin asset caches");
+});
+
+test("createSandboxThumbnailRpcHandler skips redundant Base64 decode when backend supplies validated frameCount", async (t) => {
+    const plugin = {
+        active: true,
+        id: "ext-thumb-fast",
+        origin: "external",
+        permissions: ["file:read"],
+    };
+    const origAtob = globalThis.atob;
+    let atobCalls = 0;
+    globalThis.atob = (input) => {
+        atobCalls += 1;
+        return origAtob(input);
+    };
+    t.after(() => {
+        globalThis.atob = origAtob;
+    });
+
+    let readBase64Calls = 0;
+    const rawTransport = /** @type {any} */ ({
+        kind: "tauri",
+        async pluginGetVaultThumbnail(_id, relativePath) {
+            if (relativePath === "validated.gif") {
+                return {
+                    animated: true,
+                    bytesBase64: "c3RhdGlj",
+                    cacheHit: true,
+                    contentType: "image/png",
+                    etag: '"v1"',
+                    frameCount: 12,
+                    height: 64,
+                    providerId: "os:test",
+                    sourceHeight: 64,
+                    sourceWidth: 64,
+                    status: "ready",
+                    width: 64,
+                };
+            }
+            if (relativePath === "too-many.gif") {
+                return {
+                    animated: true,
+                    bytesBase64: "c3RhdGlj",
+                    cacheHit: true,
+                    contentType: "image/png",
+                    etag: '"v2"',
+                    frameCount: MAX_ANIMATED_PASSTHROUGH_FRAMES + 1,
+                    height: 64,
+                    providerId: "os:test",
+                    sourceHeight: 64,
+                    sourceWidth: 64,
+                    status: "ready",
+                    width: 64,
+                };
+            }
+            return {
+                animated: true,
+                bytesBase64: "c3RhdGlj",
+                cacheHit: false,
+                contentType: "image/png",
+                etag: '"v3"',
+                height: 64,
+                providerId: "os:test",
+                sourceHeight: 64,
+                sourceWidth: 64,
+                status: "ready",
+                width: 64,
+            };
+        },
+        async pluginReadVaultFileBase64() {
+            readBase64Calls += 1;
+            return {
+                bytesBase64: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+                mimeType: "image/gif",
+                sizeBytes: 42,
+            };
+        },
+    });
+
+    const rpcHandler = createSandboxThumbnailRpcHandler(rawTransport, plugin);
+    const fastAnimated = await rpcHandler({
+        preserveAnimation: true,
+        size: "md",
+        target: { kind: "vault", relativePath: "validated.gif" },
+    });
+    assert.equal(fastAnimated.contentType, "image/gif");
+    assert.equal(atobCalls, 0, "validated backend frameCount must skip host Base64 decode");
+
+    const overLimit = await rpcHandler({
+        preserveAnimation: true,
+        size: "md",
+        target: { kind: "vault", relativePath: "too-many.gif" },
+    });
+    assert.equal(overLimit.contentType, "image/png");
+    assert.equal(readBase64Calls, 1, "over-limit backend frameCount must skip readBase64 completely");
+
+    // Without backend frameCount, fallback decode inspects the GIF frames.
+    const unvalidated = await rpcHandler({
+        preserveAnimation: true,
+        size: "md",
+        target: { kind: "vault", relativePath: "unknown-frames.gif" },
+    });
+    assert.equal(unvalidated.contentType, "image/gif");
+    assert.equal(atobCalls, 1, "missing backend frameCount must still decode and inspect frame count");
+});
+
+test("renderBinaryUnsupportedView uses createToggle switch without raw checkbox and keeps change/checked compatibility", () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    const changes = [];
+    renderBinaryUnsupportedView(
+        container,
+        {
+            alwaysOpenExternally: false,
+            detectedType: "Binary data",
+            extension: ".bin",
+            fileName: "payload.bin",
+            folderPath: "assets",
+            isKnownExtension: true,
+            relativePath: "assets/payload.bin",
+            sizeBytes: 2048,
+        },
+        {
+            onOpenExternally() {},
+            onToggleAlwaysOpenExternally(extension, enabled, controlElement) {
+                changes.push({
+                    ariaChecked: controlElement?.getAttribute?.("aria-checked"),
+                    checked: controlElement?.checked,
+                    enabled,
+                    extension,
+                });
+            },
+        }
+    );
+
+    assert.equal(
+        container.querySelector('input[type="checkbox"]') === null,
+        true,
+        "binary fallback card must not render a raw checkbox input"
+    );
+    const toggleButton = container.querySelector('[data-action="always-open-externally"]');
+    assert.ok(toggleButton);
+    assert.equal(toggleButton.getAttribute("role"), "switch");
+    assert.equal(toggleButton.classList.contains("skit-toggle"), true);
+    assert.equal(toggleButton.getAttribute("aria-checked"), "false");
+    assert.equal(toggleButton.checked, false);
+
+    // Clicking switch button toggles checked + aria-checked and triggers callback.
+    toggleButton.click();
+    assert.equal(toggleButton.checked, true);
+    assert.equal(toggleButton.getAttribute("aria-checked"), "true");
+    assert.deepEqual(changes.at(-1), {
+        ariaChecked: "true",
+        checked: true,
+        enabled: true,
+        extension: ".bin",
+    });
+
+    // Reverting via .checked setter (error rollback path) syncs aria-checked cleanly.
+    toggleButton.checked = false;
+    assert.equal(toggleButton.getAttribute("aria-checked"), "false");
+    toggleButton.dispatchEvent({ type: "change" });
+    assert.deepEqual(changes.at(-1), {
+        ariaChecked: "false",
+        checked: false,
+        enabled: false,
+        extension: ".bin",
+    });
 });

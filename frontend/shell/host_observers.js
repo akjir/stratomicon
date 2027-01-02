@@ -15,6 +15,7 @@ import {
     logShellDiagnostic,
     logShellDiagnosticLazy,
     shouldEmitShellDiagnostic,
+    startShellPerfSpan,
 } from "./diagnostics.js";
 import { formatShellError } from "./dom.js";
 
@@ -33,11 +34,21 @@ const DIRTY_SESSION_REASONS = new Set([
 ]);
 const FALLBACK_STAGE_HEIGHT_PX = 800;
 const FALLBACK_STAGE_WIDTH_PX = 1280;
+const FOCUS_OSCILLATION_DAMP_MS = 150;
+const FOCUS_OSCILLATION_STREAK_THRESHOLD = 2;
 const FOCUS_OSCILLATION_WINDOW_MS = 250;
+const KNOWN_WINDOWS_SKIP_REASONS = new Set(["chrome", "focus", "window-meta"]);
 const MAX_DEFERRED_TRANSPORT_DIAGNOSTICS = 8;
 const MAX_UI_ERRORS_PER_SECOND = 10;
+const NON_EXPLICIT_FOCUS_TRIGGERS = new Set([
+    "focusin",
+    "hover-pointermove",
+    "hover-pointerover",
+    "window-blur-iframe",
+]);
 const POPOVER_CLOSE_REASONS = new Set(["hydrate", "reset", "workspace"]);
 const PRESET_SYNC_REASONS = new Set(["hydrate", "layout", "redo", "reset", "undo", "workspace"]);
+const RECONCILE_PERF_THRESHOLD_MS = 2;
 const RIBBON_DESKTOP_WIDTH_PX = 44;
 const STRUCTURAL_CANCEL_REASONS = new Set([
     "hydrate",
@@ -56,7 +67,7 @@ const TOPBAR_HEIGHT_PX = 36;
 /**
  * Binds `visibilitychange`, `blur`/`focus`, `pagehide`, `beforeunload`, idle memory trimming,
  * and global UI error listeners.
- * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, disposers: Array<() => void>, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, pluginManager: ShellPluginManager, sessionStateController: any, state: ShellHostState, unfocusedMemoryTrimDelayMs?: number }} context Lifecycle observer context.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, disposers: Array<() => void>, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, pluginManager: ShellPluginManager, sessionStateController: any, state: ShellHostState, unfocusedMemoryTrimDelayMs?: number, workspaceStore?: TileWorkspaceStore | null }} context Lifecycle observer context.
  */
 export function bindLifecycleUnloadListeners(context) {
     const {
@@ -69,6 +80,7 @@ export function bindLifecycleUnloadListeners(context) {
         sessionStateController,
         state,
         unfocusedMemoryTrimDelayMs,
+        workspaceStore = null,
     } = context;
     const delayMs =
         typeof idleMemoryTrimDelayMs === "number" &&
@@ -112,6 +124,7 @@ export function bindLifecycleUnloadListeners(context) {
             idleMemoryTrimTimer = null;
             if (!state.disposed && documentObject.visibilityState === "hidden") {
                 pluginManager.trimLazyPluginRuntimes();
+                workspaceStore?.trimMemory?.();
                 if (typeof state.transport?.trimMemory === "function") {
                     void state.transport.trimMemory().catch(() => {});
                 }
@@ -329,6 +342,148 @@ export function bindViewportObservers(context) {
 }
 
 /**
+ * Creates the always-on focus-oscillation circuit breaker shared between `stage` focus inputs
+ * and `subscribeWorkspaceStore`. Damps rapid non-explicit (`hover`/`focusin`/`window-blur-iframe`)
+ * A<->B bouncebacks for `150ms` after `oscillationStreak >= 2`, while explicit user actions
+ * (`pointerdown`, `keyboard`, `programmatic`) always win immediately and reset the breaker.
+ * @param {ShellHostState | null | undefined} state Shared shell host state.
+ * @returns {{ observeCommittedFocusChange: (detail: { nextWindowId: string | null, nowMs?: number, previousWindowId: string | null, trigger: string }) => { deltaMs: number, oscillationStreak: number }, reset: () => void, shouldAllowFocusSwitch: (detail: { currentWindowId: string | null, nowMs?: number, targetWindowId: string | null, trigger: string }) => boolean }}
+ */
+export function createFocusOscillationBreaker(state) {
+    /** @type {string | null} */
+    let priorFocusedWindowId = null;
+    let lastFocusChangeAtMs = 0;
+    let nonExplicitOscillationStreak = 0;
+    let traceOscillationStreak = 0;
+    let dampUntilMs = 0;
+
+    const resetNonExplicitBreaker = () => {
+        nonExplicitOscillationStreak = 0;
+        dampUntilMs = 0;
+    };
+
+    const reset = () => {
+        resetNonExplicitBreaker();
+        traceOscillationStreak = 0;
+    };
+
+    const emitDampedWarning = (fields) => {
+        if (!state) {
+            return;
+        }
+        logShellDiagnostic(
+            state,
+            "warn",
+            "ui",
+            "shell.window.focus_oscillation_damped",
+            fields,
+            "Damped rapid non-explicit window focus oscillation."
+        );
+    };
+
+    const shouldAllowFocusSwitch = (detail) => {
+        const currentWindowId = detail?.currentWindowId ?? null;
+        const targetWindowId = detail?.targetWindowId ?? null;
+        const trigger =
+            typeof detail?.trigger === "string" && detail.trigger.length > 0
+                ? detail.trigger
+                : "store";
+        if (targetWindowId === null || targetWindowId === currentWindowId) {
+            return true;
+        }
+        if (!NON_EXPLICIT_FOCUS_TRIGGERS.has(trigger)) {
+            resetNonExplicitBreaker();
+            return true;
+        }
+        const nowMs =
+            typeof detail?.nowMs === "number" && Number.isFinite(detail.nowMs)
+                ? detail.nowMs
+                : Date.now();
+        if (dampUntilMs > 0) {
+            if (nowMs < dampUntilMs) {
+                return false;
+            }
+            dampUntilMs = 0;
+            nonExplicitOscillationStreak = 0;
+        }
+        const deltaMs = lastFocusChangeAtMs > 0 ? Math.max(0, nowMs - lastFocusChangeAtMs) : -1;
+        const isBounceback =
+            currentWindowId !== null &&
+            targetWindowId === priorFocusedWindowId &&
+            deltaMs >= 0 &&
+            deltaMs < FOCUS_OSCILLATION_WINDOW_MS;
+        if (isBounceback) {
+            const candidateStreak = nonExplicitOscillationStreak + 1;
+            if (candidateStreak >= FOCUS_OSCILLATION_STREAK_THRESHOLD) {
+                nonExplicitOscillationStreak = candidateStreak;
+                dampUntilMs = nowMs + FOCUS_OSCILLATION_DAMP_MS;
+                emitDampedWarning({
+                    damp_ms: FOCUS_OSCILLATION_DAMP_MS,
+                    delta_ms: deltaMs,
+                    oscillation_streak: nonExplicitOscillationStreak,
+                    previous_window_id: currentWindowId,
+                    target_window_id: targetWindowId,
+                    trigger,
+                });
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const observeCommittedFocusChange = (detail) => {
+        const previousWindowId = detail?.previousWindowId ?? null;
+        const nextWindowId = detail?.nextWindowId ?? null;
+        const trigger =
+            typeof detail?.trigger === "string" && detail.trigger.length > 0
+                ? detail.trigger
+                : "store";
+        const nowMs =
+            typeof detail?.nowMs === "number" && Number.isFinite(detail.nowMs)
+                ? detail.nowMs
+                : Date.now();
+        const deltaMs = lastFocusChangeAtMs > 0 ? Math.max(0, nowMs - lastFocusChangeAtMs) : -1;
+        const isBounceback =
+            nextWindowId !== null &&
+            previousWindowId !== null &&
+            nextWindowId === priorFocusedWindowId &&
+            deltaMs >= 0 &&
+            deltaMs < FOCUS_OSCILLATION_WINDOW_MS;
+        traceOscillationStreak = isBounceback ? traceOscillationStreak + 1 : 0;
+        if (!NON_EXPLICIT_FOCUS_TRIGGERS.has(trigger)) {
+            resetNonExplicitBreaker();
+        } else if (isBounceback) {
+            nonExplicitOscillationStreak += 1;
+            if (
+                nonExplicitOscillationStreak >= FOCUS_OSCILLATION_STREAK_THRESHOLD &&
+                nowMs >= dampUntilMs
+            ) {
+                dampUntilMs = nowMs + FOCUS_OSCILLATION_DAMP_MS;
+                emitDampedWarning({
+                    damp_ms: FOCUS_OSCILLATION_DAMP_MS,
+                    delta_ms: deltaMs,
+                    oscillation_streak: nonExplicitOscillationStreak,
+                    previous_window_id: previousWindowId,
+                    target_window_id: nextWindowId,
+                    trigger,
+                });
+            }
+        } else {
+            nonExplicitOscillationStreak = 0;
+        }
+        priorFocusedWindowId = previousWindowId;
+        lastFocusChangeAtMs = nowMs;
+        return { deltaMs, oscillationStreak: traceOscillationStreak };
+    };
+
+    return {
+        observeCommittedFocusChange,
+        reset,
+        shouldAllowFocusSwitch,
+    };
+}
+
+/**
  * Creates the viewport measurement, responsive presentation-policy, and stage/chrome reconciler.
  * @param {{ documentObject: Document, elements: Record<string, any>, getRibbonBar: () => any, getTilingStage: () => any, getTopBar: () => any, globalObject: StratomiconGlobalObject, state: ShellHostState, syncAppShellInert: () => void, workspaceStore: any }} context Viewport controller dependencies.
  */
@@ -441,32 +596,97 @@ export function createShellViewportController(context) {
         if (!tilingStage || !topBar || !ribbonBar) {
             return;
         }
-        const stageRect = getStageRect();
-        if (liveSplitOverride !== null && latestPolicy !== null) {
-            tilingStage.reconcile(stageRect, latestPolicy, liveSplitOverride);
-            return;
-        }
-        const activeTree = liveSplitOverride ?? workspaceStore.getActiveWorkspace()?.root ?? null;
-        const policy = computeEffectivePolicy(stageRect, activeTree);
+        const perfSpan = startShellPerfSpan(
+            state,
+            "ui",
+            "shell.perf.reconcile",
+            RECONCILE_PERF_THRESHOLD_MS
+        );
+        try {
+            const stageRect = getStageRect();
+            if (liveSplitOverride !== null && latestPolicy !== null) {
+                tilingStage.reconcile(stageRect, latestPolicy, liveSplitOverride);
+                return;
+            }
+            const activeTree = liveSplitOverride ?? workspaceStore.getActiveWorkspace()?.root ?? null;
+            const policy = computeEffectivePolicy(stageRect, activeTree);
 
-        if (elements.appShell?.dataset) {
-            elements.appShell.dataset.breakpoint = policy.breakpoint;
-            elements.appShell.dataset.effectiveMode = policy.effectiveMode;
-            elements.appShell.dataset.ribbonPlacement = policy.ribbonPlacement;
-        }
+            if (elements.appShell?.dataset) {
+                elements.appShell.dataset.breakpoint = policy.breakpoint;
+                elements.appShell.dataset.effectiveMode = policy.effectiveMode;
+                elements.appShell.dataset.ribbonPlacement = policy.ribbonPlacement;
+            }
 
-        tilingStage.reconcile(stageRect, policy, liveSplitOverride);
-        topBar.render({
-            policy,
-            theme: state.theme,
-            windowState: state.windowState,
-        });
-        ribbonBar.render({
-            ribbonActions: state.ribbonActions,
-            ribbonBottomActions: state.ribbonBottomActions,
-            ribbonOrder: state.ribbonOrder,
-        });
-        syncAppShellInert();
+            tilingStage.reconcile(stageRect, policy, liveSplitOverride);
+            topBar.render({
+                policy,
+                theme: state.theme,
+                windowState: state.windowState,
+            });
+            ribbonBar.render({
+                ribbonActions: state.ribbonActions,
+                ribbonBottomActions: state.ribbonBottomActions,
+                ribbonOrder: state.ribbonOrder,
+            });
+            syncAppShellInert();
+        } finally {
+            perfSpan.end(() => ({
+                live_split: liveSplitOverride !== null,
+                mode: latestPolicy?.effectiveMode ?? "unknown",
+            }));
+        }
+    };
+
+    const reconcileFocusOnly = (previousWindowId, nextWindowId, focusOptions = {}) => {
+        if (state.disposed || reconciling || latestPolicy === null || latestPolicy.effectiveMode !== "tiled") {
+            return false;
+        }
+        const tilingStage = getTilingStage();
+        const topBar = getTopBar();
+        const ribbonBar = getRibbonBar();
+        if (!tilingStage || !topBar || !ribbonBar || typeof tilingStage.applyFocusChange !== "function") {
+            return false;
+        }
+        const perfSpan = startShellPerfSpan(
+            state,
+            "ui",
+            "shell.perf.reconcile",
+            RECONCILE_PERF_THRESHOLD_MS
+        );
+        let applied = false;
+        try {
+            applied = tilingStage.applyFocusChange(previousWindowId, nextWindowId, focusOptions);
+            if (!applied) {
+                return false;
+            }
+            const focusedRecord = nextWindowId ? workspaceStore.getWindow(nextWindowId) : null;
+            if (typeof topBar.syncActiveWindowFocus === "function") {
+                topBar.syncActiveWindowFocus(focusedRecord);
+            } else {
+                topBar.render({
+                    policy: latestPolicy,
+                    theme: state.theme,
+                    windowState: state.windowState,
+                });
+            }
+            if (typeof ribbonBar.syncFocusedWindowType === "function") {
+                ribbonBar.syncFocusedWindowType(focusedRecord?.typeId ?? null);
+            } else {
+                ribbonBar.render({
+                    ribbonActions: state.ribbonActions,
+                    ribbonBottomActions: state.ribbonBottomActions,
+                    ribbonOrder: state.ribbonOrder,
+                });
+            }
+            return true;
+        } finally {
+            if (applied) {
+                perfSpan.end(() => ({
+                    fast_path: true,
+                    mode: "tiled",
+                }));
+            }
+        }
     };
 
     const reconcileShellView = (liveSplitOverride = null) => {
@@ -537,6 +757,7 @@ export function createShellViewportController(context) {
         invalidateStageRect: () => {
             cachedStageRect = null;
         },
+        reconcileFocusOnly,
         reconcileShellView,
         renderRibbon,
         renderTopBar,
@@ -736,13 +957,14 @@ export function subscribeTransportStreams(hostDeps, transport) {
 /**
  * Subscribes shell drag cleanup, popover dismissal, session persistence, and `window:focused`
  * emissions to `workspaceStore` mutations.
- * @param {{ documentObject?: Document | null, emit: (eventName: string, payload?: unknown) => void, getDataTransfer?: () => any, getDragController: () => any, getExternalFileDrop: () => any, getMediaLinkController?: () => any, getPresentationController?: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosedWindowActiveEntities?: () => void, pruneClosingWindowIds: () => void, reconcileShellView: () => void, state?: ShellHostState | null, syncActiveEntityForFocusedWindow?: (windowId: string | null) => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
+ * @param {{ documentObject?: Document | null, emit: (eventName: string, payload?: unknown) => void, focusBreaker?: ReturnType<typeof createFocusOscillationBreaker> | null, getDataTransfer?: () => any, getDragController: () => any, getExternalFileDrop: () => any, getMediaLinkController?: () => any, getPresentationController?: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosedWindowActiveEntities?: () => void, pruneClosingWindowIds: () => void, reconcileFocusOnly?: ((previousWindowId: string | null, nextWindowId: string | null, focusOptions?: { focusNewTile?: boolean }) => boolean) | null, reconcileShellView: () => void, state?: ShellHostState | null, syncActiveEntityForFocusedWindow?: (windowId: string | null) => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
  * @returns {() => void}
  */
 export function subscribeWorkspaceStore(context) {
     const {
         documentObject = null,
         emit,
+        focusBreaker: externalFocusBreaker = null,
         getDataTransfer,
         getDragController,
         getExternalFileDrop,
@@ -754,6 +976,7 @@ export function subscribeWorkspaceStore(context) {
         overlayController,
         pruneClosedWindowActiveEntities,
         pruneClosingWindowIds,
+        reconcileFocusOnly = null,
         reconcileShellView,
         state = null,
         syncActiveEntityForFocusedWindow,
@@ -761,12 +984,9 @@ export function subscribeWorkspaceStore(context) {
         workspaceStore,
     } = context;
 
+    const focusBreaker = externalFocusBreaker ?? createFocusOscillationBreaker(state);
     let lastEmittedFocusedWorkspaceId = workspaceStore.getActiveWorkspaceId();
     let lastEmittedFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
-    /** @type {string | null} */
-    let priorFocusedWindowId = null;
-    let lastFocusChangeAtMs = 0;
-    let oscillationStreak = 0;
     /** @type {Map<string, { pluginId: string, typeId: string }>} */
     let knownWindowsById = new Map();
     if (typeof workspaceStore.getAllWindows === "function") {
@@ -782,7 +1002,7 @@ export function subscribeWorkspaceStore(context) {
 
     return workspaceStore.subscribe(({ reason }) => {
         const previousWindowsById = knownWindowsById;
-        if (typeof workspaceStore.getAllWindows === "function") {
+        if (!KNOWN_WINDOWS_SKIP_REASONS.has(reason) && typeof workspaceStore.getAllWindows === "function") {
             /** @type {Map<string, { pluginId: string, typeId: string }>} */
             const nextWindowsById = new Map();
             for (const record of workspaceStore.getAllWindows()) {
@@ -824,109 +1044,133 @@ export function subscribeWorkspaceStore(context) {
         }
         getMediaLinkController?.()?.syncWithWorkspaceStore?.();
         getPresentationController?.()?.syncWithWorkspaceStore?.();
-        reconcileShellView();
+
+        const nextWorkspaceId = workspaceStore.getActiveWorkspaceId();
+        const nextFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        const focusChanged =
+            nextWorkspaceId !== lastEmittedFocusedWorkspaceId ||
+            nextFocusedWindowId !== lastEmittedFocusedWindowId;
+
+        if (!focusChanged) {
+            reconcileShellView();
+            if (DIRTY_SESSION_REASONS.has(reason)) {
+                getSessionStateController()?.markShellDirty();
+            }
+            if (state) {
+                state.pendingFocusTrigger = null;
+                state.pendingFocusTraceMeta = null;
+            }
+            return;
+        }
+
+        const previousWorkspaceId = lastEmittedFocusedWorkspaceId;
+        const previousFocusedWindowId = lastEmittedFocusedWindowId;
+        const pendingTraceMeta = state?.pendingFocusTraceMeta ?? null;
+        const focusTrigger =
+            state?.pendingFocusTrigger ?? pendingTraceMeta?.trigger ?? "store";
+        if (state) {
+            state.pendingFocusTrigger = null;
+            state.pendingFocusTraceMeta = null;
+        }
+        // Update tracked focus BEFORE reconcile/focusTile so synchronous observers never read stale IDs.
+        lastEmittedFocusedWorkspaceId = nextWorkspaceId;
+        lastEmittedFocusedWindowId = nextFocusedWindowId;
+
+        const { deltaMs, oscillationStreak } = focusBreaker.observeCommittedFocusChange({
+            nextWindowId: nextFocusedWindowId,
+            previousWindowId: previousFocusedWindowId,
+            trigger: focusTrigger,
+        });
+
+        const shouldFocusNewTile = nextFocusedWindowId !== null && !isModalOpen();
+        const usedFocusFastPath =
+            reason === "focus" &&
+            nextWorkspaceId === previousWorkspaceId &&
+            typeof reconcileFocusOnly === "function" &&
+            reconcileFocusOnly(previousFocusedWindowId, nextFocusedWindowId, {
+                focusNewTile: shouldFocusNewTile,
+            });
+
+        if (!usedFocusFastPath) {
+            // Move DOM focus to the NEW window B BEFORE blurring old window A during reconcile when B is already visible.
+            if (shouldFocusNewTile) {
+                getTilingStage()?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
+            }
+            reconcileShellView();
+            if (shouldFocusNewTile) {
+                getTilingStage()?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
+            }
+            if (
+                previousFocusedWindowId !== null &&
+                previousFocusedWindowId !== nextFocusedWindowId
+            ) {
+                getTilingStage()?.getWindowShell(previousFocusedWindowId)?.blurIfFocusedInside?.();
+            }
+        }
+
         if (DIRTY_SESSION_REASONS.has(reason)) {
             getSessionStateController()?.markShellDirty();
         }
-        const nextWorkspaceId = workspaceStore.getActiveWorkspaceId();
-        const nextFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
-        if (
-            nextWorkspaceId !== lastEmittedFocusedWorkspaceId ||
-            nextFocusedWindowId !== lastEmittedFocusedWindowId
-        ) {
-            const previousWorkspaceId = lastEmittedFocusedWorkspaceId;
-            const previousFocusedWindowId = lastEmittedFocusedWindowId;
-            const previousPriorFocusedWindowId = priorFocusedWindowId;
-            const pendingTraceMeta = state?.pendingFocusTraceMeta ?? null;
-            if (state) {
-                state.pendingFocusTraceMeta = null;
-            }
-            lastEmittedFocusedWorkspaceId = nextWorkspaceId;
-            lastEmittedFocusedWindowId = nextFocusedWindowId;
-            priorFocusedWindowId = previousFocusedWindowId;
 
-            if (state && shouldEmitShellDiagnostic(state, "trace")) {
-                const nowMs = Date.now();
-                const deltaMs = lastFocusChangeAtMs > 0 ? Math.max(0, nowMs - lastFocusChangeAtMs) : -1;
-                lastFocusChangeAtMs = nowMs;
-                if (
-                    nextFocusedWindowId !== null &&
-                    previousFocusedWindowId !== null &&
-                    nextFocusedWindowId === previousPriorFocusedWindowId &&
-                    deltaMs >= 0 &&
-                    deltaMs < FOCUS_OSCILLATION_WINDOW_MS
-                ) {
-                    oscillationStreak += 1;
-                } else {
-                    oscillationStreak = 0;
+        if (state && shouldEmitShellDiagnostic(state, "trace")) {
+            logShellDiagnosticLazy(state, "trace", "ui", "shell.window.focus_changed", () => {
+                const nextRecord = nextFocusedWindowId
+                    ? workspaceStore.getWindow(nextFocusedWindowId)
+                    : null;
+                const previousMeta = previousFocusedWindowId
+                    ? (previousWindowsById.get(previousFocusedWindowId) ?? null)
+                    : null;
+                const nextShell = nextFocusedWindowId
+                    ? getTilingStage()?.getWindowShell(nextFocusedWindowId)
+                    : null;
+                const activeInfo = describeDiagnosticElement(
+                    documentObject?.activeElement ?? null
+                );
+                /** @type {Record<string, boolean | number | string>} */
+                const fields = {
+                    focused_marked: Boolean(
+                        nextFocusedWindowId !== null && nextShell?.root?.dataset?.focused === "true"
+                    ),
+                    hover_focus: Boolean(state.windowHoverFocus),
+                    plugin_id: nextRecord?.pluginId ?? "none",
+                    previous_plugin_id: previousMeta?.pluginId ?? "none",
+                    previous_window_id: previousFocusedWindowId ?? "none",
+                    reason: typeof reason === "string" && reason.length > 0 ? reason : "unknown",
+                    trigger: focusTrigger,
+                    type_id: nextRecord?.typeId ?? "none",
+                    window_id: nextFocusedWindowId ?? "none",
+                    workspace_id: nextWorkspaceId,
+                };
+                if (nextWorkspaceId !== previousWorkspaceId) {
+                    fields.previous_workspace_id = previousWorkspaceId;
                 }
-                logShellDiagnosticLazy(state, "trace", "ui", "shell.window.focus_changed", () => {
-                    const nextRecord = nextFocusedWindowId
-                        ? workspaceStore.getWindow(nextFocusedWindowId)
-                        : null;
-                    const previousMeta = previousFocusedWindowId
-                        ? (previousWindowsById.get(previousFocusedWindowId) ?? null)
-                        : null;
-                    const nextShell = nextFocusedWindowId
-                        ? getTilingStage()?.getWindowShell(nextFocusedWindowId)
-                        : null;
-                    const activeInfo = describeDiagnosticElement(
-                        documentObject?.activeElement ?? null
-                    );
-                    /** @type {Record<string, boolean | number | string>} */
-                    const fields = {
-                        focused_marked: Boolean(
-                            nextFocusedWindowId !== null && nextShell?.root?.dataset?.focused === "true"
-                        ),
-                        hover_focus: Boolean(state.windowHoverFocus),
-                        plugin_id: nextRecord?.pluginId ?? "none",
-                        previous_plugin_id: previousMeta?.pluginId ?? "none",
-                        previous_window_id: previousFocusedWindowId ?? "none",
-                        reason: typeof reason === "string" && reason.length > 0 ? reason : "unknown",
-                        trigger: pendingTraceMeta?.trigger ?? "store",
-                        type_id: nextRecord?.typeId ?? "none",
-                        window_id: nextFocusedWindowId ?? "none",
-                        workspace_id: nextWorkspaceId,
-                    };
-                    if (nextWorkspaceId !== previousWorkspaceId) {
-                        fields.previous_workspace_id = previousWorkspaceId;
-                    }
-                    if (pendingTraceMeta?.targetTag) {
-                        fields.target_tag = pendingTraceMeta.targetTag;
-                    }
-                    if (pendingTraceMeta?.targetClass) {
-                        fields.target_class = pendingTraceMeta.targetClass;
-                    }
-                    if (activeInfo.tag) {
-                        fields.active_tag = activeInfo.tag;
-                    }
-                    if (activeInfo.windowId) {
-                        fields.active_window_id = activeInfo.windowId;
-                    }
-                    if (deltaMs >= 0) {
-                        fields.delta_ms = deltaMs;
-                    }
-                    if (oscillationStreak > 0) {
-                        fields.oscillation_streak = oscillationStreak;
-                    }
-                    return fields;
-                });
-            } else {
-                lastFocusChangeAtMs = 0;
-                oscillationStreak = 0;
-            }
-
-            if (nextFocusedWindowId !== null && !isModalOpen()) {
-                getTilingStage()?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
-            }
-            emit("window:focused", {
-                windowId: nextFocusedWindowId,
-                workspaceId: nextWorkspaceId,
+                if (pendingTraceMeta?.targetTag) {
+                    fields.target_tag = pendingTraceMeta.targetTag;
+                }
+                if (pendingTraceMeta?.targetClass) {
+                    fields.target_class = pendingTraceMeta.targetClass;
+                }
+                if (activeInfo.tag) {
+                    fields.active_tag = activeInfo.tag;
+                }
+                if (activeInfo.windowId) {
+                    fields.active_window_id = activeInfo.windowId;
+                }
+                if (deltaMs >= 0) {
+                    fields.delta_ms = deltaMs;
+                }
+                if (oscillationStreak > 0) {
+                    fields.oscillation_streak = oscillationStreak;
+                }
+                return fields;
             });
-            syncActiveEntityForFocusedWindow?.(nextFocusedWindowId);
-        } else if (state?.pendingFocusTraceMeta) {
-            state.pendingFocusTraceMeta = null;
         }
+
+        emit("window:focused", {
+            windowId: nextFocusedWindowId,
+            workspaceId: nextWorkspaceId,
+        });
+        syncActiveEntityForFocusedWindow?.(nextFocusedWindowId);
     });
 }
 
@@ -940,15 +1184,9 @@ export function subscribeWorkspaceStore(context) {
 function bindGlobalUiErrorHandlers(addListener, globalObject, state) {
     let windowSecond = 0;
     let windowCount = 0;
-    let reentrant = false;
 
     const recordGlobalError = (eventName, fields, message) => {
-        if (
-            state.disposed ||
-            reentrant ||
-            !shouldEmitShellDiagnostic(state, "error") ||
-            typeof state.transport?.logEvent !== "function"
-        ) {
+        if (state.disposed || !shouldEmitShellDiagnostic(state, "error")) {
             return;
         }
         const nowSecond = Math.floor(Date.now() / 1000);
@@ -960,14 +1198,7 @@ function bindGlobalUiErrorHandlers(addListener, globalObject, state) {
             return;
         }
         windowCount += 1;
-        reentrant = true;
-        try {
-            void state.transport
-                .logEvent("error", "ui", eventName, fields, message)
-                .catch(() => {});
-        } finally {
-            reentrant = false;
-        }
+        logShellDiagnostic(state, "error", "ui", eventName, fields, message);
     };
 
     addListener(globalObject, "error", (errorEvent) => {

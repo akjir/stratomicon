@@ -9,10 +9,25 @@ use stratomicon_core::{
     BlockFieldProjection, BlockQueryHit, CoreError, EntityQueryHit, FieldFilterOp,
     ProjectedBlockFields, QueryComparisonOp, QueryFilter, QueryPagination, QueryResult,
     QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection, QueryTarget, QueryValue,
-    VaultQuery, MAX_QUERY_FILTER_DEPTH,
+    VaultQuery, MAX_QUERY_FILTER_DEPTH, MAX_QUERY_IN_VALUES, MAX_QUERY_SELECT_BLOCK_DIRECTIVES,
+    MAX_QUERY_SORT_TERMS,
 };
 
 use crate::nom_ast::NomFieldDto;
+
+/// Maximum total filter AST nodes accepted in a single [`VaultQueryDto`] request.
+pub const MAX_QUERY_FILTER_NODES: usize = 128;
+
+/// Maximum projected field entries accepted in [`VaultQueryDto::select_fields`] or across
+/// [`VaultQueryDto::select_block_fields`].
+const MAX_QUERY_DTO_PROJECTIONS: usize = 32;
+
+/// Maximum sort clauses accepted at the DTO validation boundary (`<= 32`).
+const MAX_QUERY_DTO_SORT_TERMS: usize = if MAX_QUERY_SORT_TERMS < 32 {
+    MAX_QUERY_SORT_TERMS
+} else {
+    32
+};
 
 /// Wire Top-Level Block field projection selector accepted inside [`VaultQueryDto::select_block_fields`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -366,17 +381,24 @@ pub enum QueryFilterDto {
 }
 
 impl QueryFilterDto {
-    /// Converts this wire filter tree into a core [`QueryFilter`] while enforcing nesting bounds.
+    /// Converts this wire filter tree into a core [`QueryFilter`] while enforcing nesting depth,
+    /// total node count (`MAX_QUERY_FILTER_NODES`), `In` list length, and finite-float bounds.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidQuery`] when logical nesting exceeds [`MAX_QUERY_FILTER_DEPTH`].
+    /// Returns [`CoreError::InvalidQuery`] when nesting depth, node count, `In` list size, or
+    /// float finiteness bounds are violated.
     pub fn try_into_core(self) -> Result<QueryFilter, CoreError> {
-        self.try_into_core_bounded(1)
+        let mut node_count: usize = 0;
+        self.try_into_core_bounded(1, &mut node_count)
     }
 
-    /// Recursively converts wire filter nodes with an explicit nesting depth guard.
-    fn try_into_core_bounded(self, depth: usize) -> Result<QueryFilter, CoreError> {
+    /// Recursively converts wire filter nodes with explicit nesting depth and total node guards.
+    fn try_into_core_bounded(
+        self,
+        depth: usize,
+        node_count: &mut usize,
+    ) -> Result<QueryFilter, CoreError> {
         if depth > MAX_QUERY_FILTER_DEPTH {
             return Err(CoreError::InvalidQuery {
                 detail: format!(
@@ -384,9 +406,17 @@ impl QueryFilterDto {
                 ),
             });
         }
+        *node_count = node_count.saturating_add(1);
+        if *node_count > MAX_QUERY_FILTER_NODES {
+            return Err(CoreError::InvalidQuery {
+                detail: format!(
+                    "Filter node count exceeds the maximum of {MAX_QUERY_FILTER_NODES}."
+                ),
+            });
+        }
         match self {
             Self::And { filters } => Ok(QueryFilter::And {
-                filters: convert_filter_list(filters, depth.saturating_add(1))?,
+                filters: convert_filter_list(filters, depth.saturating_add(1), node_count)?,
             }),
             Self::BlockType { directive } => Ok(QueryFilter::BlockType { directive }),
             Self::EntityId { entity_id } => Ok(QueryFilter::EntityId { entity_id }),
@@ -399,15 +429,38 @@ impl QueryFilterDto {
                 op,
                 value,
                 values,
-            } => Ok(QueryFilter::Field {
-                arg_index,
-                block_directive,
-                case_sensitive,
-                field,
-                op: op.into(),
-                value: value.map(QueryValue::from),
-                values: values.map(|list| list.into_iter().map(QueryValue::from).collect()),
-            }),
+            } => {
+                let converted_value = match value {
+                    Some(scalar) => Some(scalar.try_into_core()?),
+                    None => None,
+                };
+                let converted_values = match values {
+                    Some(list) => {
+                        if list.len() > MAX_QUERY_IN_VALUES {
+                            return Err(CoreError::InvalidQuery {
+                                detail: format!(
+                                    "Filter 'in' list exceeds the maximum of {MAX_QUERY_IN_VALUES} values."
+                                ),
+                            });
+                        }
+                        let mut out = Vec::with_capacity(list.len());
+                        for item in list {
+                            out.push(item.try_into_core()?);
+                        }
+                        Some(out)
+                    }
+                    None => None,
+                };
+                Ok(QueryFilter::Field {
+                    arg_index,
+                    block_directive,
+                    case_sensitive,
+                    field,
+                    op: op.into(),
+                    value: converted_value,
+                    values: converted_values,
+                })
+            }
             Self::HasValidationErrors { value } => Ok(QueryFilter::HasValidationErrors { value }),
             Self::IncomingLinkCount { op, value } => Ok(QueryFilter::IncomingLinkCount {
                 op: op.into(),
@@ -423,10 +476,12 @@ impl QueryFilterDto {
             Self::ModifiedBefore { timestamp } => Ok(QueryFilter::ModifiedBefore { timestamp }),
             Self::ModifiedSince { timestamp } => Ok(QueryFilter::ModifiedSince { timestamp }),
             Self::Not { filter } => Ok(QueryFilter::Not {
-                filter: Box::new(filter.try_into_core_bounded(depth.saturating_add(1))?),
+                filter: Box::new(
+                    filter.try_into_core_bounded(depth.saturating_add(1), node_count)?,
+                ),
             }),
             Self::Or { filters } => Ok(QueryFilter::Or {
-                filters: convert_filter_list(filters, depth.saturating_add(1))?,
+                filters: convert_filter_list(filters, depth.saturating_add(1), node_count)?,
             }),
             Self::OutgoingLinkCount { op, value } => Ok(QueryFilter::OutgoingLinkCount {
                 op: op.into(),
@@ -647,6 +702,30 @@ pub enum QueryValueDto {
     String(String),
 }
 
+impl QueryValueDto {
+    /// Converts this wire scalar into [`QueryValue`], rejecting non-finite IEEE-754 floats
+    /// (`NaN`, `+Infinity`, `-Infinity`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidQuery`] when a floating-point operand is not finite.
+    pub fn try_into_core(self) -> Result<QueryValue, CoreError> {
+        match self {
+            Self::Bool(flag) => Ok(QueryValue::Bool(flag)),
+            Self::Int(integer) => Ok(QueryValue::Int(integer)),
+            Self::Float(number) => {
+                if !number.is_finite() {
+                    return Err(CoreError::InvalidQuery {
+                        detail: "Query numeric float value must be finite.".to_owned(),
+                    });
+                }
+                Ok(QueryValue::Float(number))
+            }
+            Self::String(text) => Ok(QueryValue::String(text)),
+        }
+    }
+}
+
 impl From<QueryValueDto> for QueryValue {
     fn from(value: QueryValueDto) -> Self {
         match value {
@@ -683,12 +762,53 @@ pub struct VaultQueryDto {
 }
 
 impl VaultQueryDto {
-    /// Converts this wire request DTO into a core [`VaultQuery`], enforcing filter depth bounds.
+    /// Converts this wire request DTO into a core [`VaultQuery`], enforcing filter depth, total
+    /// filter node count, `In` list cap, sort/projection caps, and finite-float validation.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidQuery`] when filter nesting exceeds [`MAX_QUERY_FILTER_DEPTH`].
+    /// Returns [`CoreError::InvalidQuery`] when any query bound or float finiteness rule fails.
     pub fn try_into_core(self) -> Result<VaultQuery, CoreError> {
+        if self.sort.len() > MAX_QUERY_DTO_SORT_TERMS {
+            return Err(CoreError::InvalidQuery {
+                detail: format!(
+                    "Sort clause count exceeds the maximum of {MAX_QUERY_DTO_SORT_TERMS}."
+                ),
+            });
+        }
+        if let Some(ref fields) = self.select_fields {
+            if fields.len() > MAX_QUERY_DTO_PROJECTIONS {
+                return Err(CoreError::InvalidQuery {
+                    detail: format!(
+                        "Projected field count exceeds the maximum of {MAX_QUERY_DTO_PROJECTIONS}."
+                    ),
+                });
+            }
+        }
+        if let Some(ref block_projections) = self.select_block_fields {
+            let max_block_directives =
+                MAX_QUERY_SELECT_BLOCK_DIRECTIVES.min(MAX_QUERY_DTO_PROJECTIONS);
+            if block_projections.len() > max_block_directives {
+                return Err(CoreError::InvalidQuery {
+                    detail: format!(
+                        "Block projection count exceeds the maximum of {max_block_directives}."
+                    ),
+                });
+            }
+            let mut total_block_fields: usize = 0;
+            for projection in block_projections {
+                if let Some(ref projected_fields) = projection.fields {
+                    total_block_fields = total_block_fields.saturating_add(projected_fields.len());
+                    if total_block_fields > MAX_QUERY_DTO_PROJECTIONS {
+                        return Err(CoreError::InvalidQuery {
+                            detail: format!(
+                                "Projected block field count exceeds the maximum of {MAX_QUERY_DTO_PROJECTIONS}."
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         let filter = match self.filter {
             Some(node) => Some(node.try_into_core()?),
             None => None,
@@ -706,14 +826,15 @@ impl VaultQueryDto {
     }
 }
 
-/// Converts a slice of nested child filter DTOs while propagating the recursion depth counter.
+/// Converts a slice of nested child filter DTOs while propagating depth and node count guards.
 fn convert_filter_list(
     filters: Vec<QueryFilterDto>,
     depth: usize,
+    node_count: &mut usize,
 ) -> Result<Vec<QueryFilter>, CoreError> {
-    let mut converted = Vec::with_capacity(filters.len());
+    let mut converted = Vec::with_capacity(filters.len().min(MAX_QUERY_FILTER_NODES));
     for child in filters {
-        converted.push(child.try_into_core_bounded(depth)?);
+        converted.push(child.try_into_core_bounded(depth, node_count)?);
     }
     Ok(converted)
 }
@@ -863,5 +984,102 @@ mod tests {
             serialized_empty.get("blockFields").is_none(),
             "empty blockFields must be omitted from wire JSON"
         );
+    }
+
+    #[test]
+    fn vault_query_dto_enforces_filter_node_in_list_projection_sort_and_finite_float_caps() {
+        let ok_nodes = VaultQueryDto {
+            filter: Some(QueryFilterDto::And {
+                filters: (0..(MAX_QUERY_FILTER_NODES - 1))
+                    .map(|_| QueryFilterDto::EntityType {
+                        directive: "document".to_owned(),
+                    })
+                    .collect(),
+            }),
+            ..VaultQueryDto::default()
+        };
+        assert!(ok_nodes.try_into_core().is_ok());
+
+        let too_many_nodes = VaultQueryDto {
+            filter: Some(QueryFilterDto::And {
+                filters: (0..MAX_QUERY_FILTER_NODES)
+                    .map(|_| QueryFilterDto::EntityType {
+                        directive: "document".to_owned(),
+                    })
+                    .collect(),
+            }),
+            ..VaultQueryDto::default()
+        };
+        assert!(matches!(
+            too_many_nodes.try_into_core(),
+            Err(CoreError::InvalidQuery { .. })
+        ));
+
+        let too_many_in = VaultQueryDto {
+            filter: Some(QueryFilterDto::Field {
+                arg_index: None,
+                block_directive: None,
+                case_sensitive: Some(false),
+                field: "status".to_owned(),
+                op: FieldFilterOpDto::In,
+                value: None,
+                values: Some(
+                    (0..=MAX_QUERY_IN_VALUES)
+                        .map(|index| QueryValueDto::Int(i64::try_from(index).unwrap_or(0)))
+                        .collect(),
+                ),
+            }),
+            ..VaultQueryDto::default()
+        };
+        assert!(matches!(
+            too_many_in.try_into_core(),
+            Err(CoreError::InvalidQuery { .. })
+        ));
+
+        let non_finite_float = VaultQueryDto {
+            filter: Some(QueryFilterDto::Field {
+                arg_index: None,
+                block_directive: None,
+                case_sensitive: Some(false),
+                field: "score".to_owned(),
+                op: FieldFilterOpDto::Eq,
+                value: Some(QueryValueDto::Float(f64::NAN)),
+                values: None,
+            }),
+            ..VaultQueryDto::default()
+        };
+        assert!(matches!(
+            non_finite_float.try_into_core(),
+            Err(CoreError::InvalidQuery { .. })
+        ));
+
+        let too_many_sorts = VaultQueryDto {
+            sort: (0..=MAX_QUERY_DTO_SORT_TERMS)
+                .map(|_| QuerySortDto {
+                    block_directive: None,
+                    by: QuerySortByDto::Path,
+                    direction: QuerySortDirectionDto::Asc,
+                    field: None,
+                })
+                .collect(),
+            ..VaultQueryDto::default()
+        };
+        assert!(matches!(
+            too_many_sorts.try_into_core(),
+            Err(CoreError::InvalidQuery { .. })
+        ));
+
+        let too_many_select_fields = VaultQueryDto {
+            select_fields: Some(
+                (0..=MAX_QUERY_DTO_PROJECTIONS)
+                    .map(|index| format!("field_{index}"))
+                    .collect(),
+            ),
+            ..VaultQueryDto::default()
+        };
+        assert!(matches!(
+            too_many_select_fields.try_into_core(),
+            Err(CoreError::InvalidQuery { .. })
+        ));
     }
 }

@@ -42,6 +42,9 @@ use super::types::{
 /// Maximum sanitized detail bytes retained from a Windows worker error reply.
 const MAX_WINDOWS_ERROR_BYTES: usize = 160;
 
+/// Maximum legacy Win32 `MAX_PATH` UTF-16 code-unit length for stripping `\\?\<drive>:\`.
+const WINDOWS_LEGACY_MAX_PATH_CHARS: usize = 260;
+
 /// Win32 `CREATE_NO_WINDOW` process creation flag preventing console flashes.
 #[cfg(target_os = "windows")]
 const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -125,6 +128,9 @@ public static class StratomiconThumbHost {
             BITMAP bm;
             if (GetObject(hBitmap, Marshal.SizeOf(typeof(BITMAP)), out bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0) {
                 return unchecked((int)0x80004005);
+            }
+            if (bm.bmWidth > 2048 || bm.bmHeight > 2048) {
+                return unchecked((int)0x80070057);
             }
             outWidth = bm.bmWidth;
             outHeight = bm.bmHeight;
@@ -448,7 +454,9 @@ pub(crate) fn evaluate_windows_worker_reply(
     }
 }
 
-/// Formats a single JSON request line for the Windows STA thumbnail worker.
+/// Formats a single JSON request line for the Windows STA thumbnail worker, stripping
+/// `\\?\<drive>:\` verbatim prefixes on paths shorter than 260 UTF-16 code units so
+/// `SHCreateItemFromParsingName` and `System.Drawing` handlers accept canonical paths cleanly.
 #[must_use]
 pub(crate) fn format_windows_worker_request(
     id: u64,
@@ -458,11 +466,28 @@ pub(crate) fn format_windows_worker_request(
 ) -> String {
     json!({
         "id": id,
-        "output": output_path,
-        "path": input_path,
+        "output": normalize_windows_shell_path(output_path),
+        "path": normalize_windows_shell_path(input_path),
         "size": size_px,
     })
     .to_string()
+}
+
+/// Strips Windows verbatim drive prefixes (`\\?\<drive>:\`) when the stripped path fits below
+/// legacy `MAX_PATH` (`260` UTF-16 code units), preserving long paths and `\\?\UNC\` paths intact.
+#[must_use]
+pub(crate) fn normalize_windows_shell_path(raw_path: &str) -> &str {
+    let Some(stripped) = raw_path.strip_prefix(r"\\?\") else {
+        return raw_path;
+    };
+    let bytes = stripped.as_bytes();
+    let is_drive_rooted =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    if is_drive_rooted && stripped.encode_utf16().count() < WINDOWS_LEGACY_MAX_PATH_CHARS {
+        stripped
+    } else {
+        raw_path
+    }
 }
 
 /// Returns true when a Windows `HRESULT` string indicates an unsupported file type rather than a
@@ -792,5 +817,37 @@ mod tests {
         ));
         assert!(slot.is_none());
         assert!(terminated);
+    }
+
+    #[test]
+    fn normalize_windows_shell_path_strips_short_drive_verbatim_and_preserves_long_and_unc() {
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\C:\Vault\photo.png"),
+            r"C:\Vault\photo.png"
+        );
+        assert_eq!(
+            normalize_windows_shell_path(r"C:\Vault\photo.png"),
+            r"C:\Vault\photo.png"
+        );
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\UNC\server\share\photo.png"),
+            r"\\?\UNC\server\share\photo.png"
+        );
+        let long_path = format!(r"\\?\C:\{}\photo.png", "a".repeat(260));
+        assert_eq!(
+            normalize_windows_shell_path(&long_path),
+            long_path.as_str(),
+            "long paths >= 260 UTF-16 code units must preserve \\\\?\\ prefix"
+        );
+
+        let request = format_windows_worker_request(
+            12,
+            r"\\?\D:\Media\clip.mp4",
+            r"\\?\C:\Temp\out.png",
+            256,
+        );
+        let parsed: JsonValue = serde_json::from_str(&request).expect("parse request json");
+        assert_eq!(parsed["path"], r"D:\Media\clip.mp4");
+        assert_eq!(parsed["output"], r"C:\Temp\out.png");
     }
 }

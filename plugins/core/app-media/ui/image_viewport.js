@@ -14,6 +14,7 @@
  */
 
 import { createImageAnnotatorController } from "./image_annotator_controller.js";
+import { releaseAnnotatorScratchCanvas } from "./image_annotator_renderer.js";
 import { buildImageExportErrorDiagnostics } from "./image_export_diagnostics.js";
 import { createManagedImageLoader } from "./image_source_loader.js";
 import { createMediaMetaBarController } from "./media_meta_bar.js";
@@ -32,6 +33,7 @@ import {
     normalizeRotationDegrees,
     stepZoomPercent,
 } from "./media_model.js";
+import { clampCanvasExportDimensions } from "./media_security.js";
 import {
     buildOverflowMenu,
     buildPresentationMenuItems,
@@ -558,7 +560,8 @@ export function createImageViewportController(options) {
 
         /** @type {ReturnType<typeof buildImageExportErrorDiagnostics> | null} */
         let lastCopyDiagnostics = null;
-        if (width > 0 && height > 0 && (canWriteNativeImage || canWriteBrowserImage)) {
+        const exportBounds = clampCanvasExportDimensions(width, height);
+        if (exportBounds !== null && (canWriteNativeImage || canWriteBrowserImage)) {
             /** @type {"canvas_export" | "clipboard_write"} */
             let copyStage = "canvas_export";
             try {
@@ -568,12 +571,18 @@ export function createImageViewportController(options) {
                 let pngBytes = null;
                 const canvas = documentObject.createElement("canvas");
                 try {
-                    canvas.width = width;
-                    canvas.height = height;
+                    canvas.width = exportBounds.width;
+                    canvas.height = exportBounds.height;
                     const canvasContext =
                         typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
                     if (canvasContext && typeof canvasContext.drawImage === "function") {
-                        canvasContext.drawImage(dom.image, 0, 0, width, height);
+                        canvasContext.drawImage(
+                            dom.image,
+                            0,
+                            0,
+                            exportBounds.width,
+                            exportBounds.height
+                        );
                         if (typeof canvas.toBlob === "function") {
                             blob = await new Promise((resolve) => {
                                 canvas.toBlob((result) => resolve(result), "image/png");
@@ -965,11 +974,23 @@ export function createImageViewportController(options) {
         }
     };
 
+    /** @type {number | null} */
+    let resizeRafId = null;
+    const cancelScheduledResize = () => {
+        if (resizeRafId !== null) {
+            const pendingId = resizeRafId;
+            resizeRafId = null;
+            if (typeof globalObject?.cancelAnimationFrame === "function") {
+                globalObject.cancelAnimationFrame(pendingId);
+            }
+        }
+    };
     const ResizeObserverCtor = /** @type {typeof ResizeObserver | undefined} */ (
         globalObject?.ResizeObserver ?? globalThis.ResizeObserver
     );
     if (typeof ResizeObserverCtor === "function") {
-        const stageResizeObserver = new ResizeObserverCtor(() => {
+        const applyResizedPresentation = () => {
+            resizeRafId = null;
             if (
                 !disposed &&
                 (state.fitMode === "fit" || state.fitMode === "width") &&
@@ -978,9 +999,24 @@ export function createImageViewportController(options) {
             ) {
                 applyImagePresentation();
             }
+        };
+        const stageResizeObserver = new ResizeObserverCtor(() => {
+            if (disposed) {
+                return;
+            }
+            if (typeof globalObject?.requestAnimationFrame === "function") {
+                if (resizeRafId === null) {
+                    resizeRafId = globalObject.requestAnimationFrame(applyResizedPresentation);
+                }
+                return;
+            }
+            applyResizedPresentation();
         });
         stageResizeObserver.observe(dom.stage);
-        disposers.push(() => stageResizeObserver.disconnect());
+        disposers.push(() => {
+            cancelScheduledResize();
+            stageResizeObserver.disconnect();
+        });
     }
 
     loadFile(currentFile, { initialEditMode: Boolean(options.initialEditMode) });
@@ -1015,7 +1051,9 @@ export function createImageViewportController(options) {
                 return;
             }
             disposed = true;
+            cancelScheduledResize();
             exitAnnotateMode();
+            releaseAnnotatorScratchCanvas(documentObject);
             closeActivePopover();
             cancelActivePan();
             for (const dispose of disposers) {
@@ -1064,6 +1102,8 @@ export function createImageViewportController(options) {
             siblingNav.updateControls();
         },
         trimMemory() {
+            cancelScheduledResize();
+            releaseAnnotatorScratchCanvas(documentObject);
             loader.trimMemory();
         },
     };

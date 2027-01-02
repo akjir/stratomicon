@@ -8,6 +8,7 @@
 import {
     attachInlineKeyHandlers,
     bindRoleLinkActivation,
+    createAppDocsToggle,
     preventMouseDownFocusLoss,
     resolveEntityLookup,
 } from "./block_ui_helpers.js";
@@ -315,10 +316,10 @@ function appendEditableArgControl(
     const primitiveType = slotRule?.primitiveType ?? (token.kind === "quoted" ? "string" : "any_scalar");
 
     if (primitiveType === "bool") {
-        const checkbox = buildBoolControl(documentObject, token, nomContext);
-        row.appendChild(checkbox);
+        const toggle = buildBoolControl(documentObject, token, field.name, nomContext);
+        row.appendChild(toggle.root);
         if (tracker.firstControl === null) {
-            tracker.firstControl = checkbox;
+            tracker.firstControl = toggle.button;
         }
         return;
     }
@@ -435,23 +436,28 @@ function buildAddressLinkChip(documentObject, parsed, nomContext) {
 }
 
 /**
- * Builds a boolean checkbox control bound directly to a `bare` `"true"`/`"false"` argument token.
+ * Builds a boolean bubble toggle switch (`role="switch"`, `.skit-toggle`) bound directly to a
+ * `bare` `"true"`/`"false"` argument token.
  * @param {Document} documentObject DOM document factory.
  * @param {NomArgToken} token Mutable argument token.
+ * @param {string} fieldName Owning schema field name for accessible switch labeling.
  * @param {NomHandlerViewContext} nomContext Active view context.
- * @returns {HTMLInputElement}
+ * @returns {{ button: HTMLButtonElement & { checked: boolean }, root: HTMLElement }}
  */
-function buildBoolControl(documentObject, token, nomContext) {
-    const checkbox = documentObject.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.className = "checkbox-control";
-    checkbox.checked = token.value === "true";
-    checkbox.addEventListener("change", () => {
-        token.kind = "bare";
-        token.value = checkbox.checked ? "true" : "false";
-        notifyFieldChanged(nomContext);
+function buildBoolControl(documentObject, token, fieldName, nomContext) {
+    const ui = /** @type {Readonly<StratomiconUiApi> | null} */ (nomContext?.ui ?? null);
+    const label = fieldName ? formatDirectiveLabel(fieldName) : "Boolean value";
+    const toggle = createAppDocsToggle(documentObject, ui, {
+        ariaLabel: label,
+        checked: token.value === "true",
+        onChange: (checked) => {
+            token.kind = "bare";
+            token.value = checked ? "true" : "false";
+            notifyFieldChanged(nomContext);
+        },
+        preventFocusLoss: true,
     });
-    return checkbox;
+    return { button: toggle.button, root: toggle.root };
 }
 
 /**

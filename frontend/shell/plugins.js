@@ -10,6 +10,7 @@ import {
     createPluginLogApi,
     isPluginActive,
 } from "../plugin-host/helpers.js";
+import { evictPluginAssetCaches, trimPluginAssetCaches } from "../plugin-host/iframe_assets.js";
 import { activateSandboxedExternalPlugin } from "../plugin-host/iframe_host.js";
 import {
     disposeAllLazyPluginRuntimes,
@@ -36,6 +37,7 @@ import {
 import { STRATOMICON_UI } from "../stratomicon-ui/index.js";
 import { createShellAutoSettingsManager } from "./auto_settings.js";
 import { createShellDeclarativeViewsManager } from "./declarative_views.js";
+import { logShellDiagnostic, startShellPerfSpan } from "./diagnostics.js";
 import {
     formatShellError,
     removeOrphanPluginStylesheets,
@@ -100,6 +102,7 @@ export function createShellPluginManager(context) {
 
     const unloadPluginById = (pluginId) => {
         const handle = state.loadedPlugins.get(pluginId);
+        evictPluginAssetCaches(pluginId);
         const disposedLazy = disposeLazyPluginRuntime(pluginId);
         const disposedAutoSettings = autoSettings.unloadPluginById(pluginId);
         const disposedDeclarative = declarativeViews.unloadPluginById(pluginId);
@@ -165,6 +168,7 @@ export function createShellPluginManager(context) {
         if (removedAny) {
             refreshSurfacesAfterUnload();
         }
+        trimPluginAssetCaches();
     };
 
     const unloadAllPlugins = () => {
@@ -472,7 +476,7 @@ export function createShellPluginManager(context) {
     };
 
     const getSandboxDiagnosticsSnapshot = async () => {
-        /** @type {Map<string, { activeFrames: number, moduleBlobUrls: number, thumbnailBlobUrls: number, thumbnailPoolEntries: number }>} */
+        /** @type {Map<string, { activeFrames: number, mediaBlobUrls: number, moduleBlobUrls: number, thumbnailBlobUrls: number, thumbnailPoolEntries: number }>} */
         const snapshotByPlugin = new Map();
         /** @type {Array<Promise<void>>} */
         const probes = [];
@@ -487,11 +491,13 @@ export function createShellPluginManager(context) {
             const probePromise = (
                 typeof diagnostics?.probeBlobCounts === "function"
                     ? diagnostics.probeBlobCounts().catch(() => ({
+                          mediaBlobUrls: 0,
                           moduleBlobUrls: 0,
                           thumbnailBlobUrls: 0,
                           thumbnailPoolEntries: 0,
                       }))
                     : Promise.resolve({
+                          mediaBlobUrls: 0,
                           moduleBlobUrls: 0,
                           thumbnailBlobUrls: 0,
                           thumbnailPoolEntries: 0,
@@ -499,6 +505,7 @@ export function createShellPluginManager(context) {
             ).then((counts) => {
                 snapshotByPlugin.set(pluginId, {
                     activeFrames,
+                    mediaBlobUrls: counts.mediaBlobUrls ?? 0,
                     moduleBlobUrls: counts.moduleBlobUrls ?? 0,
                     thumbnailBlobUrls: counts.thumbnailBlobUrls ?? 0,
                     thumbnailPoolEntries: counts.thumbnailPoolEntries ?? 0,
@@ -735,6 +742,7 @@ async function loadSingleUiPlugin(
     const loadToken = Symbol(`load:${plugin.id}`);
     state.loadingPlugins.add(plugin.id);
     loadingTokensByPluginId.set(plugin.id, loadToken);
+    const perfSpan = startShellPerfSpan(state, "plugin", "shell.perf.plugin_load");
     /** @type {HTMLLinkElement | null} */
     let styleLink = null;
     /** @type {Set<(() => void) & { isRevocation?: boolean }>} */
@@ -937,15 +945,24 @@ async function loadSingleUiPlugin(
         );
         const formattedError = formatShellError(error);
         syncPluginRuntimeError(context, plugin.id, formattedError);
-        if (typeof state.transport?.logEvent === "function") {
-            void state.transport
-                .logEvent("error", "plugin", "plugin.ui.load_failed", { pluginId: plugin.id }, formattedError)
-                .catch(() => {});
-        }
+        logShellDiagnostic(
+            state,
+            "error",
+            "plugin",
+            "plugin.ui.load_failed",
+            { pluginId: plugin.id },
+            formattedError
+        );
         if (!runtimeState.disposed) {
             notify(`Failed to load UI plugin ${plugin.id}: ${formattedError}`, "error");
         }
     } finally {
+        perfSpan.end(() => ({
+            loaded: state.loadedPlugins.has(plugin.id),
+            origin: plugin.origin ?? "unknown",
+            plugin_id: plugin.id,
+            stale: staleTeardown,
+        }));
         if (loadingTokensByPluginId.get(plugin.id) === loadToken) {
             loadingTokensByPluginId.delete(plugin.id);
             state.loadingPlugins.delete(plugin.id);

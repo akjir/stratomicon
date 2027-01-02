@@ -3229,3 +3229,95 @@ test("app-media metadata bar path overlay and subtle copy button obey Tier 2 tok
         "Forced-colors media query must cover path overlay and copy button"
     );
 });
+
+test("Settings modal widens dialog, scrolls .settings-nav cleanly, removes dead checkbox rules, and styles Forced-Colors switches and Actions overview", () => {
+    const modalsCss = readFileSync(MODALS_CSS_URL, "utf8");
+    const uiKitCss = readFileSync(STRATOMICON_UI_CSS_URL, "utf8");
+    const viewsCss = readFileSync(VIEWS_CSS_URL, "utf8");
+
+    const dialogBody = extractRuleBody(
+        modalsCss,
+        /(?:^|\n)\.settings-modal-dialog\s*\{([^}]*)\}/,
+        ".settings-modal-dialog"
+    );
+    assert.equal(dialogBody.includes("max-width: min(920px, 92vw);"), true);
+    assert.equal(dialogBody.includes("height: min(680px, 88vh);"), true);
+
+    const navBody = extractRuleBody(
+        modalsCss,
+        /(?:^|\n)\.settings-nav\s*\{([^}]*)\}/,
+        ".settings-nav"
+    );
+    assert.equal(navBody.includes("width: 200px;"), true);
+    assert.equal(navBody.includes("overflow-y: auto;"), true);
+    assert.equal(navBody.includes("min-height: 0;"), true);
+    assert.equal(navBody.includes("overscroll-behavior: contain;"), true);
+    assert.equal(navBody.includes("scrollbar-gutter: stable;"), true);
+    assert.equal(navBody.includes("contain: layout paint;"), true);
+
+    for (const [pattern, label] of [
+        [/(?:^|\n)\.settings-nav-heading\s*\{([^}]*)\}/, ".settings-nav-heading"],
+        [/(?:^|\n)\.settings-nav-item\s*\{([^}]*)\}/, ".settings-nav-item"],
+        [/(?:^|\n)\.settings-nav-plugin-section\s*\{([^}]*)\}/, ".settings-nav-plugin-section"],
+        [
+            /(?:^|\n)\.settings-core-nav-list,\s*\n\.settings-plugin-nav-list\s*\{([^}]*)\}/,
+            ".settings-core-nav-list / .settings-plugin-nav-list",
+        ],
+    ]) {
+        const body = extractRuleBody(modalsCss, pattern, label);
+        assert.equal(
+            body.includes("flex-shrink: 0;"),
+            true,
+            `${label} must declare flex-shrink: 0 to avoid collapsing inside scrollable .settings-nav`
+        );
+    }
+
+    const compactMedia = extractRuleBody(
+        modalsCss,
+        MAX_WIDTH_900_MEDIA_PATTERN,
+        "@media (max-width: 900px) in modals.css"
+    );
+    const compactNavBody = extractRuleBody(
+        compactMedia,
+        /\.settings-nav\s*\{([^}]*)\}/,
+        ".settings-nav inside @media (max-width: 900px)"
+    );
+    assert.equal(
+        compactNavBody.includes("overflow-y: hidden;"),
+        true,
+        "@media (max-width: 900px) .settings-nav must explicitly set overflow-y: hidden"
+    );
+
+    assert.equal(
+        modalsCss.includes(".settings-checkbox-toggle"),
+        false,
+        "modals.css must remove dead .settings-checkbox-toggle selector"
+    );
+    assert.equal(
+        modalsCss.includes(".server-checkbox-label"),
+        false,
+        "modals.css must remove dead .server-checkbox-label selector"
+    );
+
+    const forcedColorsIndex = uiKitCss.indexOf("@media (forced-colors: active)");
+    assert.equal(
+        forcedColorsIndex !== -1,
+        true,
+        "stratomicon-ui.css must declare @media (forced-colors: active) for .skit-toggle"
+    );
+    const forcedColorsSlice = uiKitCss.slice(forcedColorsIndex);
+    assert.equal(forcedColorsSlice.includes(".skit-toggle"), true);
+    assert.equal(forcedColorsSlice.includes(".skit-toggle-thumb"), true);
+    assert.equal(forcedColorsSlice.includes("border: 1px solid ButtonText;"), true);
+    assert.equal(forcedColorsSlice.includes("background: Highlight;"), true);
+    assert.equal(forcedColorsSlice.includes("border-color: Highlight;"), true);
+    assert.equal(forcedColorsSlice.includes("border: 2px solid ButtonText;"), true);
+    assert.equal(forcedColorsSlice.includes("background: ButtonText;"), true);
+    assert.equal(forcedColorsSlice.includes("background: HighlightText;"), true);
+    assert.equal(forcedColorsSlice.includes("border-color: HighlightText;"), true);
+
+    assert.equal(viewsCss.includes(".actions-overview-root"), true);
+    assert.equal(viewsCss.includes(".actions-overview-shortcut-group.is-collision"), true);
+    assert.equal(viewsCss.includes(".vault-storage-settings-scroll"), true);
+    assert.equal(viewsCss.includes("backdrop-filter"), false);
+});

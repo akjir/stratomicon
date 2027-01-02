@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use rusqlite::types::Value as SqlValue;
-use rusqlite::{params_from_iter, Connection, Row};
+use rusqlite::types::{Type as SqlType, Value as SqlValue};
+use rusqlite::{params_from_iter, Connection, Row, Rows};
 use stratomicon_library::nom_base::{ArgumentToken, FieldNode};
 use stratomicon_library::NomUtcTimestamp;
 
@@ -18,13 +18,38 @@ use super::schema::{wrap_sqlite_error, EntityFilter, MAX_SEARCH_QUERY_BYTES, MAX
 /// Maximum number of entity IDs queried per chunked `IN (...)` batch for `entity_fields`.
 const ATTACH_FIELDS_CHUNK_SIZE: usize = 200;
 
-/// Single decoded row returned by the batched `entity_fields` query.
-struct EntityFieldRow {
-    entity_id: String,
-    field_index: i64,
-    field_name: String,
-    token_kind: String,
-    value_raw: String,
+/// Attaches all ordered direct `entity_fields` onto `summaries` in a single cached full-index
+/// scan (`idx_entity_fields_entity`) instead of `ceil(N / 200)` chunked `IN (...)` queries.
+pub(super) fn attach_all_entity_fields_single_pass(
+    connection: &Connection,
+    summaries: &mut [EntitySummary],
+) -> Result<(), CoreError> {
+    if summaries.is_empty() {
+        return Ok(());
+    }
+    let mut fields_by_slot: Vec<Vec<FieldNode>> = vec![Vec::new(); summaries.len()];
+    {
+        let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(summaries.len());
+        for (slot, summary) in summaries.iter().enumerate() {
+            index_by_id.insert(summary.id.as_str(), slot);
+        }
+        let mut statement = connection
+            .prepare(
+                "SELECT entity_id, field_index, field_name, token_kind, value_raw
+                 FROM entity_fields
+                 ORDER BY entity_id ASC, field_index ASC, arg_index ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = statement.query([]).map_err(wrap_sqlite_error)?;
+        consume_entity_field_rows(rows, &index_by_id, &mut fields_by_slot)?;
+    }
+    for (summary, mut fields) in summaries.iter_mut().zip(fields_by_slot) {
+        if fields.capacity() > fields.len() {
+            fields.shrink_to_fit();
+        }
+        summary.fields = fields;
+    }
+    Ok(())
 }
 
 /// Attaches ordered direct Entity `FieldNode`s from `entity_fields` onto each [`EntitySummary`]
@@ -33,11 +58,29 @@ pub(super) fn attach_fields_to_summaries(
     connection: &Connection,
     summaries: &mut [EntitySummary],
 ) -> Result<(), CoreError> {
-    if summaries.is_empty() {
+    hydrate_entity_fields_batch(
+        connection,
+        summaries,
+        None,
+        |summary| summary.id.as_str(),
+        |summary| &mut summary.fields,
+    )
+}
+
+/// Hydrates ordered direct `entity_fields` onto target records in bounded `IN (...)` chunks
+/// while borrowing `&str` entity IDs with zero key-string duplication.
+pub(super) fn hydrate_entity_fields_batch<T>(
+    connection: &Connection,
+    items: &mut [T],
+    select_fields: Option<&[String]>,
+    entity_id: impl Fn(&T) -> &str,
+    fields_mut: impl Fn(&mut T) -> &mut Vec<FieldNode>,
+) -> Result<(), CoreError> {
+    if items.is_empty() || matches!(select_fields, Some([])) {
         return Ok(());
     }
-    for chunk in summaries.chunks_mut(ATTACH_FIELDS_CHUNK_SIZE) {
-        attach_fields_chunk(connection, chunk)?;
+    for chunk in items.chunks_mut(ATTACH_FIELDS_CHUNK_SIZE) {
+        hydrate_entity_fields_chunk(connection, chunk, select_fields, &entity_id, &fields_mut)?;
     }
     Ok(())
 }
@@ -135,11 +178,11 @@ pub(super) fn map_backlink_row(row: &Row<'_>) -> Result<BacklinkEntry, rusqlite:
     })
 }
 
-/// Maps one entity summary SQL row into [`EntitySummary`] (with empty `fields` attached afterward).
+/// Maps one entity summary SQL row into [`EntitySummary`] (with empty `fields` attached afterward),
+/// parsing `modified` directly from the borrowed `SQLite` text buffer without heap allocation.
 pub(super) fn map_entity_summary_row(row: &Row<'_>) -> Result<EntitySummary, rusqlite::Error> {
-    let raw_modified: String = row.get(4)?;
-    let modified =
-        NomUtcTimestamp::parse_strict(&raw_modified).unwrap_or_else(NomUtcTimestamp::now);
+    let raw_modified = borrow_row_str(row, 4)?;
+    let modified = NomUtcTimestamp::parse_strict(raw_modified).unwrap_or_else(NomUtcTimestamp::now);
     let block_count_i64: i64 = row.get(5)?;
     Ok(EntitySummary {
         block_count: usize::try_from(block_count_i64).unwrap_or(0),
@@ -254,31 +297,50 @@ fn append_block_filter(filter: &EntityFilter, query: &mut String, parameters: &m
     }
 }
 
-/// Appends one ordered `entity_fields` row directly onto its target summary's field list.
-fn append_entity_field_row(
-    fields: &mut Vec<FieldNode>,
-    active_group: &mut Option<(usize, i64)>,
-    slot: usize,
-    row: EntityFieldRow,
-) {
-    let token = if row.token_kind == "bare" {
-        ArgumentToken::BareWord(row.value_raw)
-    } else {
-        ArgumentToken::QuotedString(row.value_raw)
-    };
-    if *active_group == Some((slot, row.field_index)) {
-        if let Some(last) = fields.last_mut() {
-            last.arguments.push(token);
+/// Borrows a UTF-8 text column directly from a `SQLite` row without heap allocation.
+fn borrow_row_str<'a>(row: &'a Row<'_>, column_index: usize) -> Result<&'a str, rusqlite::Error> {
+    row.get_ref(column_index)?.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column_index, SqlType::Text, Box::new(error))
+    })
+}
+
+/// Streams ordered `entity_fields` rows directly into `fields_by_slot`, borrowing `entity_id` and
+/// `token_kind` and reading `field_name` only when starting a new `(slot, field_index)` group.
+fn consume_entity_field_rows(
+    mut rows: Rows<'_>,
+    index_by_id: &HashMap<&str, usize>,
+    fields_by_slot: &mut [Vec<FieldNode>],
+) -> Result<(), CoreError> {
+    let mut active_group: Option<(usize, i64)> = None;
+    while let Some(row) = rows.next().map_err(wrap_sqlite_error)? {
+        let entity_id = borrow_row_str(row, 0).map_err(wrap_sqlite_error)?;
+        let Some(&slot) = index_by_id.get(entity_id) else {
+            continue;
+        };
+        let field_index: i64 = row.get(1).map_err(wrap_sqlite_error)?;
+        let is_bare = borrow_row_str(row, 3).map_err(wrap_sqlite_error)? == "bare";
+        let value_raw: String = row.get(4).map_err(wrap_sqlite_error)?;
+        let token = if is_bare {
+            ArgumentToken::BareWord(value_raw)
+        } else {
+            ArgumentToken::QuotedString(value_raw)
+        };
+        if active_group == Some((slot, field_index)) {
+            if let Some(last) = fields_by_slot[slot].last_mut() {
+                last.arguments.push(token);
+            }
+            continue;
         }
-        return;
+        let field_name: String = row.get(2).map_err(wrap_sqlite_error)?;
+        active_group = Some((slot, field_index));
+        fields_by_slot[slot].push(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![token],
+            name: field_name,
+            span: None,
+        });
     }
-    *active_group = Some((slot, row.field_index));
-    fields.push(FieldNode {
-        argument_spans: Vec::new(),
-        arguments: vec![token],
-        name: row.field_name,
-        span: None,
-    });
+    Ok(())
 }
 
 /// Appends optional `entity_field_name` / `entity_field_prefix` / `entity_field_value` predicates to `query`.
@@ -395,50 +457,61 @@ fn append_search_query_filter(
     }
 }
 
-/// Attaches direct entity fields for one bounded slice of summaries in a single batched query.
-fn attach_fields_chunk(
+/// Attaches direct entity fields for one bounded slice using `&str`-borrowed map keys and params.
+fn hydrate_entity_fields_chunk<T>(
     connection: &Connection,
-    chunk: &mut [EntitySummary],
+    chunk: &mut [T],
+    select_fields: Option<&[String]>,
+    entity_id: &impl Fn(&T) -> &str,
+    fields_mut: &impl Fn(&mut T) -> &mut Vec<FieldNode>,
 ) -> Result<(), CoreError> {
-    let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(chunk.len());
-    let mut parameters: Vec<SqlValue> = Vec::with_capacity(chunk.len());
-    for (slot, summary) in chunk.iter().enumerate() {
-        index_by_id.insert(summary.id.clone(), slot);
-        parameters.push(SqlValue::Text(summary.id.clone()));
-    }
+    let mut fields_by_slot: Vec<Vec<FieldNode>> = vec![Vec::new(); chunk.len()];
+    {
+        let selected_len = select_fields.map_or(0, <[String]>::len);
+        let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(chunk.len());
+        let mut sql =
+            String::with_capacity(180 + chunk.len().saturating_add(selected_len).saturating_mul(2));
+        sql.push_str(
+            "SELECT entity_id, field_index, field_name, token_kind, value_raw
+             FROM entity_fields
+             WHERE entity_id IN (",
+        );
+        let mut parameters: Vec<&str> =
+            Vec::with_capacity(chunk.len().saturating_add(selected_len));
+        for (slot, item) in chunk.iter().enumerate() {
+            if slot > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+            let id = entity_id(item);
+            index_by_id.insert(id, slot);
+            parameters.push(id);
+        }
+        sql.push(')');
 
-    let sql = build_entity_fields_in_query(chunk.len());
-    let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
-    let rows = statement
-        .query_map(params_from_iter(parameters), map_entity_field_row)
-        .map_err(wrap_sqlite_error)?;
-    let mut active_group: Option<(usize, i64)> = None;
-    for row_result in rows {
-        let row = row_result.map_err(wrap_sqlite_error)?;
-        let Some(&slot) = index_by_id.get(&row.entity_id) else {
-            continue;
-        };
-        append_entity_field_row(&mut chunk[slot].fields, &mut active_group, slot, row);
+        if let Some(field_names) = select_fields {
+            sql.push_str(" AND field_name IN (");
+            for (index, field_name) in field_names.iter().enumerate() {
+                if index > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                parameters.push(field_name.as_str());
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY entity_id ASC, field_index ASC, arg_index ASC");
+
+        let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query(params_from_iter(parameters))
+            .map_err(wrap_sqlite_error)?;
+        consume_entity_field_rows(rows, &index_by_id, &mut fields_by_slot)?;
+    }
+    for (item, fields) in chunk.iter_mut().zip(fields_by_slot) {
+        *fields_mut(item) = fields;
     }
     Ok(())
-}
-
-/// Builds a batched `SELECT ... FROM entity_fields WHERE entity_id IN (?, ...)` statement for `count` IDs.
-fn build_entity_fields_in_query(count: usize) -> String {
-    let mut sql = String::with_capacity(140 + count.saturating_mul(2));
-    sql.push_str(
-        "SELECT entity_id, field_index, field_name, token_kind, value_raw
-         FROM entity_fields
-         WHERE entity_id IN (",
-    );
-    for placeholder_index in 0..count {
-        if placeholder_index > 0 {
-            sql.push(',');
-        }
-        sql.push('?');
-    }
-    sql.push_str(") ORDER BY entity_id ASC, field_index ASC, arg_index ASC");
-    sql
 }
 
 /// Returns true when `lowered_query` can be satisfied accurately by the `FTS5` trigram index.
@@ -477,17 +550,6 @@ fn format_fts5_literal_phrase(lowered_query: &str) -> String {
     }
     phrase.push('"');
     phrase
-}
-
-/// Maps one batched `entity_fields` SQL row into [`EntityFieldRow`].
-fn map_entity_field_row(row: &Row<'_>) -> Result<EntityFieldRow, rusqlite::Error> {
-    Ok(EntityFieldRow {
-        entity_id: row.get(0)?,
-        field_index: row.get(1)?,
-        field_name: row.get(2)?,
-        token_kind: row.get(3)?,
-        value_raw: row.get(4)?,
-    })
 }
 
 #[cfg(test)]

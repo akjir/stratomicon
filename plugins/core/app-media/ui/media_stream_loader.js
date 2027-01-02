@@ -28,8 +28,17 @@ import {
     createAudioDecodeWatchdog,
     emitMediaLog,
     evaluateMediaCapabilities,
+    measureMediaDurationMs,
     probeMediaSource,
+    readMediaPerfNow,
 } from "./media_playback_diagnostics.js";
+import {
+    MAX_MEDIA_BASE64_BYTES,
+    canUseAnonymousCrossOriginForVideoUrl,
+    isSafeLocalMediaUrl,
+    isWithinBase64ByteCap,
+    resolveSafeMediaBlobMime,
+} from "./media_security.js";
 
 const MAX_NATIVE_ERROR_MESSAGE_CHARS = 256;
 const MAX_RAW_NATIVE_ERROR_CHARS = 2048;
@@ -124,6 +133,7 @@ export function createManagedMediaStreamLoader(options) {
     /** @type {{ emittedMessage: string, errorCode: number, fallbackBlockedReason: string, nativeErrorMessage: string } | null} */
     let lastErrorForGeneration = null;
     let metadataLoadedForGeneration = false;
+    let loadStartedAtMs = 0;
     let playbackInfoLoggedForGeneration = false;
     let loadedMetricsSnapshot = { durationSeconds: 0, naturalHeight: 0, naturalWidth: 0 };
     /** @type {import("./media_playback_diagnostics.js").MediaProbeDiagnosticState} */
@@ -189,7 +199,7 @@ export function createManagedMediaStreamLoader(options) {
     };
 
     const setMediaSrc = (nextSrc) => {
-        if (!isSafeStreamMediaUrl(nextSrc)) {
+        if (!isSafeLocalMediaUrl(nextSrc)) {
             const meta = describeSourceMetadata(currentSource);
             emitMediaLog(
                 log,
@@ -205,6 +215,18 @@ export function createManagedMediaStreamLoader(options) {
             clearMediaSrc();
             options.onError?.(`Blocked unsafe ${mediaKind} source URL.`);
             return;
+        }
+        if (mediaKind === "video") {
+            if (canUseAnonymousCrossOriginForVideoUrl(nextSrc)) {
+                if (mediaElement.crossOrigin !== "anonymous") {
+                    mediaElement.crossOrigin = "anonymous";
+                }
+            } else {
+                mediaElement.removeAttribute?.("crossorigin");
+                if ("crossOrigin" in mediaElement) {
+                    mediaElement.crossOrigin = null;
+                }
+            }
         }
         expectedSrc = nextSrc;
         mediaElement.src = nextSrc;
@@ -503,10 +525,19 @@ export function createManagedMediaStreamLoader(options) {
         if (mediaPool === null) {
             return;
         }
-        const fallbackMimeType = resolveBinaryMimeType(null, source);
+        const pathCandidate =
+            source.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source.relativePath;
+        const fallbackMimeType = resolveSafeMediaBlobMime(
+            mediaKind,
+            source.kind === "system" ? source.mimeType : null,
+            pathCandidate
+        );
+        const safePoolSource = buildSafeStreamPoolSource(source, mediaKind, pathCandidate);
         const handle = forceBlobFallback
-            ? await mediaPool.acquireBlobFallback(source, { mimeType: fallbackMimeType })
-            : await mediaPool.acquire(source, {
+            ? await mediaPool.acquireBlobFallback(safePoolSource, { mimeType: fallbackMimeType })
+            : await mediaPool.acquire(safePoolSource, {
                   cacheBustToken: lastCacheBustToken,
                   mimeType: fallbackMimeType,
               });
@@ -516,6 +547,11 @@ export function createManagedMediaStreamLoader(options) {
         }
         if (handle === null || typeof handle.url !== "string" || handle.url.length === 0) {
             reportPlaybackError(source, 0, "pool_empty_handle");
+            return;
+        }
+        if (!isSafeLocalMediaUrl(handle.url)) {
+            handle.release();
+            setMediaSrc(handle.url);
             return;
         }
         if (handle.isBlob) {
@@ -539,6 +575,28 @@ export function createManagedMediaStreamLoader(options) {
             reportPlaybackError(source, 0, "fallback_empty_payload");
             return;
         }
+        const pathCandidate =
+            source.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source.relativePath;
+        if (!isWithinBase64ByteCap(rawBase64, MAX_MEDIA_BASE64_BYTES)) {
+            const meta = describeSourceMetadata(source);
+            emitMediaLog(
+                log,
+                "warn",
+                `media.${mediaKind}_fallback_limit`,
+                {
+                    extension: meta.extension,
+                    limitBytes: MAX_MEDIA_BASE64_BYTES,
+                    mimeType: meta.mimeType,
+                    reason: "base64_length_exceeded",
+                    sourceKind: meta.sourceKind,
+                },
+                `Skipped Base64 Blob fallback because ${mediaKind} payload exceeds 32 MiB limit.`
+            );
+            reportPlaybackError(source, 0, "size_limit");
+            return;
+        }
         const bytes = decodeBase64ToBytes(rawBase64, globalObject);
         const BlobCtor = /** @type {typeof Blob | undefined} */ (
             globalObject?.Blob ?? globalThis.Blob
@@ -552,7 +610,11 @@ export function createManagedMediaStreamLoader(options) {
             reportPlaybackError(source, 0, "fallback_decode_failed");
             return;
         }
-        const mimeType = resolveBinaryMimeType(binaryFile, source);
+        const mimeType = resolveSafeMediaBlobMime(
+            mediaKind,
+            binaryFile?.mimeType ?? (source.kind === "system" ? source.mimeType : null),
+            pathCandidate
+        );
         const blob = new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: mimeType });
         const nextBlobUrl = createObjectURL.call(urlBridge, blob);
         if (disposed || trimmed || loadGeneration !== generation) {
@@ -593,6 +655,16 @@ export function createManagedMediaStreamLoader(options) {
         metadataLoadedForGeneration = true;
         if (currentSource !== null) {
             maybeLogPlaybackInfo(currentSource);
+        }
+        if (mediaKind === "video") {
+            emitMediaLog(log, "trace", "media.video.load", {
+                duration_ms: measureMediaDurationMs(loadStartedAtMs, globalObject),
+                durationSeconds,
+                naturalHeight: loadedMetricsSnapshot.naturalHeight,
+                naturalWidth: loadedMetricsSnapshot.naturalWidth,
+                sourceKind: currentSource?.kind ?? "unknown",
+                usedDirectUrl,
+            });
         }
         options.onLoaded?.(loadedMetricsSnapshot);
     };
@@ -712,6 +784,7 @@ export function createManagedMediaStreamLoader(options) {
         loadFailedForGeneration = false;
         lastErrorForGeneration = null;
         metadataLoadedForGeneration = false;
+        loadStartedAtMs = readMediaPerfNow(globalObject);
         playbackInfoLoggedForGeneration = false;
         loadedMetricsSnapshot = { durationSeconds: 0, naturalHeight: 0, naturalWidth: 0 };
         probeState = {
@@ -892,42 +965,61 @@ export function trimAllMediaStreamMemory(mediaKind = null, scope = null) {
 }
 
 /**
- * Validates that a resolved media URL uses an allowlisted local/streaming scheme without
- * control characters, protocol-relative hosts, or embedded credentials.
- * @param {unknown} rawUrl Candidate media URL.
- * @returns {rawUrl is string}
+ * Wraps a stream media source before passing to `PluginMediaUrlPool` so system `readBase64()`
+ * payloads enforce Base64 size ceilings and allowlisted audio/video MIME types.
+ * @param {ManagedMediaStreamSource} source Normalized media source.
+ * @param {StreamMediaKind} mediaKind Target stream media kind.
+ * @param {string} pathCandidate File path or filename for extension correlation.
+ * @returns {PluginMediaUrlSource}
  */
-function isSafeStreamMediaUrl(rawUrl) {
-    if (typeof rawUrl !== "string") {
-        return false;
-    }
-    const candidate = rawUrl.trim();
-    if (candidate.length === 0 || candidate.length > 4096) {
-        return false;
-    }
-    for (let index = 0; index < candidate.length; index += 1) {
-        const code = candidate.charCodeAt(index);
-        if (code <= 0x1f || code === 0x7f) {
-            return false;
-        }
-    }
-    if (candidate.startsWith("/")) {
-        return !candidate.startsWith("//");
-    }
-    try {
-        const parsed = new URL(candidate);
-        if (parsed.username.length > 0 || parsed.password.length > 0) {
-            return false;
-        }
-        return (
-            parsed.protocol === "stratomicon-plugin:" ||
-            parsed.protocol === "blob:" ||
-            parsed.protocol === "http:" ||
-            parsed.protocol === "https:"
+function buildSafeStreamPoolSource(source, mediaKind, pathCandidate) {
+    const validateDecodedBytes = (_bytes, payloadMime) =>
+        resolveSafeMediaBlobMime(
+            mediaKind,
+            payloadMime ?? (source.kind === "system" ? source.mimeType : null),
+            pathCandidate
         );
-    } catch {
-        return false;
+    if (source.kind !== "system") {
+        return {
+            kind: "vault",
+            maxBase64Bytes: MAX_MEDIA_BASE64_BYTES,
+            mimeType: resolveSafeMediaBlobMime(mediaKind, null, pathCandidate),
+            relativePath: source.relativePath,
+            validateDecodedBytes,
+        };
     }
+    const safeInitialMime = resolveSafeMediaBlobMime(mediaKind, source.mimeType, pathCandidate);
+    return {
+        displayPath: source.displayPath,
+        fileName: source.fileName,
+        fileUrl: source.fileUrl,
+        kind: "system",
+        maxBase64Bytes: MAX_MEDIA_BASE64_BYTES,
+        mimeType: safeInitialMime,
+        readBase64:
+            typeof source.readBase64 === "function"
+                ? async () => {
+                      const payload = await source.readBase64();
+                      if (
+                          !payload ||
+                          typeof payload.bytesBase64 !== "string" ||
+                          payload.bytesBase64.length === 0 ||
+                          !isWithinBase64ByteCap(payload.bytesBase64, MAX_MEDIA_BASE64_BYTES)
+                      ) {
+                          return null;
+                      }
+                      return {
+                          bytesBase64: payload.bytesBase64,
+                          mimeType: resolveSafeMediaBlobMime(
+                              mediaKind,
+                              payload.mimeType ?? source.mimeType,
+                              pathCandidate
+                          ),
+                      };
+                  }
+                : null,
+        validateDecodedBytes,
+    };
 }
 
 /**

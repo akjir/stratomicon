@@ -12,13 +12,18 @@ use std::net::Ipv6Addr;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
-    ConfigureWebDavSyncRequest, ConflictKind, CredentialStorageBackend, CredentialStorageStatus,
-    DeletionResolution, ResolveSyncConflictRequest, SyncBlockMergeChoice, SyncConflictBlockDiff,
+    is_valid_conflict_id, ConfigureWebDavSyncRequest, ConflictKind, CoreError,
+    CredentialStorageBackend, CredentialStorageStatus, DeletionResolution,
+    ResolveSyncConflictRequest, Revision, SyncBlockMergeChoice, SyncConflictBlockDiff,
     SyncConflictBlockStatus, SyncConflictDetail, SyncConflictReport, SyncConflictResolutionResult,
     SyncConflictResolutionStrategy, SyncConflictSideSnapshot, SyncCycleSummary, SyncStatusSnapshot,
     TestWebDavConnectionRequest, WebDavConnectionTestResult, WebDavSyncConfigSnapshot,
-    WebDavSyncMode, DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
+    WebDavSyncMode, DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS, MAX_CONFLICT_BLOCK_RESOLUTIONS,
+    MAX_VAULT_BINARY_BYTES,
 };
+
+/// Maximum UTF-8 byte length of one `<block_id>` key in [`ResolveSyncConflictRequestDto::block_resolutions`].
+const MAX_CONFLICT_BLOCK_ID_BYTES: usize = 64;
 
 /// Wire classification of an unresolved synchronization conflict (`snake_case`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -833,6 +838,42 @@ pub struct ResolveSyncConflictRequestDto {
     pub strategy: SyncConflictResolutionStrategyDto,
 }
 
+impl ResolveSyncConflictRequestDto {
+    /// Validates request bounds and syntax off-lock before converting into a core
+    /// [`ResolveSyncConflictRequest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::SyncConflictInvalidInput`] when `conflict_id`, `expected_revision`,
+    /// `block_resolutions`, or `merged_content` violate size or format bounds.
+    pub fn try_into_core(self) -> Result<ResolveSyncConflictRequest, CoreError> {
+        if !is_valid_conflict_id(&self.conflict_id) {
+            return Err(CoreError::SyncConflictInvalidInput);
+        }
+        if let Some(ref revision) = self.expected_revision {
+            if Revision::parse(revision).is_err() {
+                return Err(CoreError::SyncConflictInvalidInput);
+            }
+        }
+        if let Some(ref resolutions) = self.block_resolutions {
+            if resolutions.len() > MAX_CONFLICT_BLOCK_RESOLUTIONS {
+                return Err(CoreError::SyncConflictInvalidInput);
+            }
+            for block_id in resolutions.keys() {
+                if block_id.is_empty() || block_id.len() > MAX_CONFLICT_BLOCK_ID_BYTES {
+                    return Err(CoreError::SyncConflictInvalidInput);
+                }
+            }
+        }
+        if let Some(ref merged) = self.merged_content {
+            if merged.len() > MAX_VAULT_BINARY_BYTES || merged.as_bytes().contains(&0) {
+                return Err(CoreError::SyncConflictInvalidInput);
+            }
+        }
+        Ok(ResolveSyncConflictRequest::from(self))
+    }
+}
+
 impl From<ResolveSyncConflictRequestDto> for ResolveSyncConflictRequest {
     fn from(dto: ResolveSyncConflictRequestDto) -> Self {
         Self {
@@ -1422,5 +1463,47 @@ mod tests {
         let parsed_value: ResolveSyncConflictResultDto =
             serde_json::from_value(value).expect("from_value requires DeserializeOwned");
         assert_eq!(parsed_value, parsed);
+    }
+
+    #[test]
+    fn resolve_sync_conflict_request_dto_validates_bounds_off_lock() {
+        let bad_id = ResolveSyncConflictRequestDto {
+            block_resolutions: None,
+            conflict_id: "../bad".to_owned(),
+            expected_revision: None,
+            merged_content: None,
+            strategy: SyncConflictResolutionStrategyDto::KeepLocal,
+        };
+        assert!(bad_id.try_into_core().is_err());
+
+        let bad_revision = ResolveSyncConflictRequestDto {
+            block_resolutions: None,
+            conflict_id: "sc-0123456789abcdef".to_owned(),
+            expected_revision: Some("not-a-sha256".to_owned()),
+            merged_content: None,
+            strategy: SyncConflictResolutionStrategyDto::KeepLocal,
+        };
+        assert!(bad_revision.try_into_core().is_err());
+
+        let nul_merged = ResolveSyncConflictRequestDto {
+            block_resolutions: None,
+            conflict_id: "sc-0123456789abcdef".to_owned(),
+            expected_revision: None,
+            merged_content: Some("bad\0content".to_owned()),
+            strategy: SyncConflictResolutionStrategyDto::ApplyManualMerge,
+        };
+        assert!(nul_merged.try_into_core().is_err());
+
+        let valid = ResolveSyncConflictRequestDto {
+            block_resolutions: Some(BTreeMap::from([(
+                "0123456789".to_owned(),
+                SyncBlockMergeChoiceDto::Local,
+            )])),
+            conflict_id: "sc-0123456789abcdef".to_owned(),
+            expected_revision: None,
+            merged_content: Some("@document 0123456789 2026-01-01T00:00:00Z".to_owned()),
+            strategy: SyncConflictResolutionStrategyDto::ApplyManualMerge,
+        };
+        assert!(valid.try_into_core().is_ok());
     }
 }

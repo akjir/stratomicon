@@ -24,7 +24,7 @@ use crate::storage::files::FileStore;
 use crate::sync::conflict::{ConflictKind, SyncConflictBuilder, SyncConflictReport};
 use crate::sync::error::SyncError;
 use crate::sync::handler::{
-    CleanupMode, DeletionResolution, ReconcileInput, ReconcileResult, SyncHandler,
+    AcknowledgedMeta, CleanupMode, DeletionResolution, ReconcileInput, ReconcileResult, SyncHandler,
 };
 use crate::sync::handlers_builtin::{
     reconcile_via_plugin_callback, BinaryAtomicHandler, PLUGIN_SYNC_HANDLER_PREFIX,
@@ -32,7 +32,10 @@ use crate::sync::handlers_builtin::{
 use crate::sync::nom_reconcile::NomSyncHandler;
 use crate::sync::remote::{RemoteEtag, RemoteObject, RemoteObjectMeta, SyncRemote};
 use crate::sync::resolution::format_bounded_conflict_copy_path;
-use crate::sync::store::{PersistentBaselineEntry, PersistentBaselineState};
+use crate::sync::store::{
+    compute_max_nom_live_timestamp, PersistentBaselineEntry, PersistentBaselineState,
+    SyncLocalStore,
+};
 use crate::sync::xmp_merge::XmpTagMergeHandler;
 
 /// Default upper bound on compare-and-swap (`If-Match` / `If-None-Match`) publish retry attempts.
@@ -404,6 +407,37 @@ pub(super) struct LocalTrackedMeta {
     pub(super) revision: Revision,
 }
 
+/// Pre-extracted `.nom` baseline metadata passed directly into baseline persistence to avoid
+/// re-parsing already parsed or reconciled `.nom` documents.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct NomBaselineMeta {
+    pub(super) entity_id: Option<String>,
+    pub(super) entity_modified: Option<NomUtcTimestamp>,
+    pub(super) max_block_modified: Option<NomUtcTimestamp>,
+}
+
+impl NomBaselineMeta {
+    /// Converts handler-computed [`AcknowledgedMeta`] into [`NomBaselineMeta`].
+    #[must_use]
+    pub(super) fn from_acknowledged_meta(meta: &AcknowledgedMeta) -> Self {
+        Self {
+            entity_id: meta.entity_id.clone(),
+            entity_modified: meta.entity_modified,
+            max_block_modified: meta.max_block_modified,
+        }
+    }
+
+    /// Extracts [`NomBaselineMeta`] directly from an already parsed [`FileNode`].
+    #[must_use]
+    pub(super) fn from_file_node(file: &FileNode) -> Self {
+        Self {
+            entity_id: Some(file.entity.id.clone()),
+            entity_modified: Some(file.entity.modified),
+            max_block_modified: Some(compute_max_nom_live_timestamp(file)),
+        }
+    }
+}
+
 /// Pre-validated member of a local rename cycle (such as `a.nom <-> b.nom`).
 pub(super) struct PreparedLocalCycleMove {
     pub(super) base_entry: PersistentBaselineEntry,
@@ -485,7 +519,10 @@ pub(super) struct SyncCycleRunner<'a, A: SyncCoreAccess> {
     pub(super) baseline_dirty: bool,
     pub(super) baseline_entity_ids: Option<HashSet<String>>,
     pub(super) baseline_state: &'a mut PersistentBaselineState,
+    pub(super) bytes_downloaded: u64,
+    pub(super) bytes_uploaded: u64,
     pub(super) cleanly_synced_paths: BTreeSet<String>,
+    pub(super) conflict_limit_warned: bool,
     pub(super) core_access: &'a mut A,
     pub(super) duplicate_local_entity_ids: BTreeMap<String, Vec<String>>,
     pub(super) effective_generation: u64,
@@ -495,7 +532,7 @@ pub(super) struct SyncCycleRunner<'a, A: SyncCoreAccess> {
     pub(super) local_entity_paths: BTreeMap<String, String>,
     pub(super) local_files: BTreeMap<String, LocalTrackedMeta>,
     pub(super) remote: &'a dyn SyncRemote,
-    pub(super) remote_cache: BTreeMap<String, CachedRemoteObject>,
+    pub(super) remote_cache: BTreeMap<String, Arc<CachedRemoteObject>>,
     pub(super) remote_cache_bytes: usize,
     pub(super) remote_entity_ids: BTreeMap<String, Option<String>>,
     pub(super) remote_metas: BTreeMap<String, RemoteObjectMeta>,
@@ -504,6 +541,7 @@ pub(super) struct SyncCycleRunner<'a, A: SyncCoreAccess> {
     pub(super) retention_days: i64,
     pub(super) rollback_detected: bool,
     pub(super) summary: SyncCycleSummary,
+    pub(super) sync_store: SyncLocalStore,
     pub(super) unprobed_remote_nom_paths: VecDeque<String>,
     pub(super) unresolved_rollback_paths: BTreeSet<String>,
     pub(super) vault_rollback_detected: bool,

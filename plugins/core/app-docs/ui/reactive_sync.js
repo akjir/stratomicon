@@ -105,7 +105,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");
     for (const pane of runtime.getVisiblePanes()) {
-        resetPaneRuntimeState(pane);
+        resetPaneRuntimeState(pane, runtime);
         pane.backlinksFilter = "";
         pane.bookmarksFilter = "";
         pane.outgoingFilter = "";
@@ -183,7 +183,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
 async function openDefaultInitialView(runtime, controllers) {
     const { state } = runtime;
     for (const pane of runtime.getVisiblePanes()) {
-        resetPaneRuntimeState(pane);
+        resetPaneRuntimeState(pane, runtime);
         pane.backlinksFilter = "";
         pane.outgoingFilter = "";
         pane.outlineFilter = "";
@@ -286,7 +286,7 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
 
     const expectedGeneration = state.vaultGeneration;
     for (const pane of mountedPanes) {
-        resetPaneRuntimeState(pane);
+        resetPaneRuntimeState(pane, runtime);
     }
     state.collapsedFolders = new Set(reconciled.collapsedFolders);
     state.filterDirective = reconciled.explorer.filterDirective;

@@ -4,7 +4,7 @@ plugin 7sCrShOt01 2026-12-31T00:00:00Z {
     plugin_spec 0.5.0
     id app-screenshot
     name "Screenshot"
-    version 0.1.0
+    version 0.2.0
     description "Optional core shell-wide screenshot capture tool with region and window selection, timed preview overlay, OS image clipboard copy, and direct handoff to Media viewer annotation."
     origin core
     requires app-media

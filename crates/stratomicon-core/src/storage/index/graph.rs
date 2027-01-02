@@ -11,14 +11,14 @@ use std::sync::{Mutex, PoisonError};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
-use stratomicon_library::nom_base::{ArgumentToken, FieldNode};
+use stratomicon_library::nom_base::FieldNode;
 use stratomicon_library::{is_valid_directive_name, is_valid_entity_id};
 
 use crate::error::CoreError;
 use crate::index_health::IndexHealthStatus;
 use crate::nom::IndexStats;
 
-use super::query::{collect_rows, query_count};
+use super::query::{collect_rows, hydrate_entity_fields_batch, query_count};
 use super::schema::{wrap_sqlite_error, ReadSnapshotGuard};
 
 /// Default local neighborhood hop depth when `center_entity_id` is supplied without `max_hops`.
@@ -296,15 +296,6 @@ pub(super) struct GraphQueryCaches<'a> {
     pub(super) stats: &'a Mutex<Option<(i64, IndexStats)>>,
 }
 
-/// Single decoded row returned by the batched `entity_fields` projection query.
-struct EntityFieldRow {
-    entity_id: String,
-    field_index: i64,
-    field_name: String,
-    token_kind: String,
-    value_raw: String,
-}
-
 /// Validated, normalized request parameters for link-graph execution.
 struct ValidatedGraphRequest {
     center_entity_id: Option<String>,
@@ -468,94 +459,20 @@ fn query_link_graph_with_edge_limit(
     })
 }
 
-/// Appends one ordered `entity_fields` row directly onto a graph node's field list.
-fn append_graph_node_field_row(
-    fields: &mut Vec<FieldNode>,
-    active_group: &mut Option<(usize, i64)>,
-    slot: usize,
-    row: EntityFieldRow,
-) {
-    let token = if row.token_kind == "bare" {
-        ArgumentToken::BareWord(row.value_raw)
-    } else {
-        ArgumentToken::QuotedString(row.value_raw)
-    };
-    if *active_group == Some((slot, row.field_index)) {
-        if let Some(last) = fields.last_mut() {
-            last.arguments.push(token);
-        }
-        return;
-    }
-    *active_group = Some((slot, row.field_index));
-    fields.push(FieldNode {
-        argument_spans: Vec::new(),
-        arguments: vec![token],
-        name: row.field_name,
-        span: None,
-    });
-}
-
-/// Attaches optional direct entity fields onto every selected [`LinkGraphNode`] in bounded chunks.
+/// Attaches optional direct entity fields onto every selected [`LinkGraphNode`] in bounded chunks
+/// via the shared `&str`-borrowing [`hydrate_entity_fields_batch`] helper.
 fn attach_fields_to_graph_nodes(
     connection: &Connection,
     nodes: &mut [LinkGraphNode],
     select_fields: Option<&[String]>,
 ) -> Result<(), CoreError> {
-    if nodes.is_empty() || matches!(select_fields, Some([])) {
-        return Ok(());
-    }
-    for chunk in nodes.chunks_mut(GRAPH_SQL_CHUNK_SIZE) {
-        attach_fields_chunk(connection, chunk, select_fields)?;
-    }
-    Ok(())
-}
-
-/// Attaches projected `entity_fields` rows for one bounded slice of graph nodes.
-fn attach_fields_chunk(
-    connection: &Connection,
-    chunk: &mut [LinkGraphNode],
-    select_fields: Option<&[String]>,
-) -> Result<(), CoreError> {
-    let field_filter_len = select_fields.map_or(0, <[String]>::len);
-    let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(chunk.len());
-    let mut parameters: Vec<SqlValue> = Vec::with_capacity(chunk.len() + field_filter_len);
-    for (slot, node) in chunk.iter().enumerate() {
-        index_by_id.insert(node.id.clone(), slot);
-        parameters.push(SqlValue::Text(node.id.clone()));
-    }
-
-    let mut sql = String::with_capacity(180 + (chunk.len() + field_filter_len).saturating_mul(2));
-    sql.push_str(
-        "SELECT entity_id, field_index, field_name, token_kind, value_raw
-         FROM entity_fields
-         WHERE entity_id IN (",
-    );
-    push_placeholders(&mut sql, chunk.len());
-    sql.push(')');
-
-    if let Some(field_names) = select_fields {
-        sql.push_str(" AND field_name IN (");
-        push_placeholders(&mut sql, field_names.len());
-        sql.push(')');
-        for field_name in field_names {
-            parameters.push(SqlValue::Text(field_name.clone()));
-        }
-    }
-    sql.push_str(" ORDER BY entity_id ASC, field_index ASC, arg_index ASC");
-
-    let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
-    let rows = statement
-        .query_map(params_from_iter(parameters), map_entity_field_row)
-        .map_err(wrap_sqlite_error)?;
-    let mut active_group: Option<(usize, i64)> = None;
-    for row_result in rows {
-        let row = row_result.map_err(wrap_sqlite_error)?;
-        let Some(&slot) = index_by_id.get(&row.entity_id) else {
-            continue;
-        };
-        append_graph_node_field_row(&mut chunk[slot].fields, &mut active_group, slot, row);
-    }
-    Ok(())
+    hydrate_entity_fields_batch(
+        connection,
+        nodes,
+        select_fields,
+        |node| node.id.as_str(),
+        |node| &mut node.fields,
+    )
 }
 
 /// Fetches distinct 1-hop resolved neighbors for one bounded frontier chunk according to `direction`.
@@ -1008,17 +925,6 @@ fn cmp_case_insensitive(left: &str, right: &str) -> std::cmp::Ordering {
     left.chars()
         .flat_map(char::to_lowercase)
         .cmp(right.chars().flat_map(char::to_lowercase))
-}
-
-/// Maps one batched `entity_fields` SQL row into [`EntityFieldRow`].
-fn map_entity_field_row(row: &Row<'_>) -> Result<EntityFieldRow, rusqlite::Error> {
-    Ok(EntityFieldRow {
-        entity_id: row.get(0)?,
-        field_index: row.get(1)?,
-        field_name: row.get(2)?,
-        token_kind: row.get(3)?,
-        value_raw: row.get(4)?,
-    })
 }
 
 /// Maps one aggregated link edge SQL row into [`LinkGraphEdge`].

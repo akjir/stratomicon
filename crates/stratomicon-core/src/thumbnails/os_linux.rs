@@ -13,9 +13,11 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +52,9 @@ const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Polling interval while waiting for a Linux thumbnailer child process within its timeout budget.
 const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Maximum wait after child exit for the bounded stderr reader thread to finish draining.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Parsed freedesktop.org `[Thumbnailer Entry]` descriptor.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,7 +100,7 @@ enum SharedCacheConfig {
 /// Linux OS thumbnail backend docking onto freedesktop.org `.thumbnailer` entries and verified
 /// read-only `$XDG_CACHE_HOME/thumbnails/` lookups.
 pub struct LinuxOsThumbnailBackend {
-    catalog: Mutex<Option<CachedThumbnailerCatalog>>,
+    catalog: Mutex<Option<Arc<CachedThumbnailerCatalog>>>,
     explicit_thumbnailer_dirs: Option<Vec<PathBuf>>,
     shared_cache: SharedCacheConfig,
     timeout: Duration,
@@ -131,8 +136,8 @@ impl LinuxOsThumbnailBackend {
         }
     }
 
-    /// Returns a cloned cached catalog snapshot, rescanning XDG directories when stale.
-    fn load_catalog(&self) -> Result<CachedThumbnailerCatalog, CoreError> {
+    /// Returns a shared cached catalog snapshot via `Arc::clone`, rescanning XDG directories when stale.
+    fn load_catalog(&self) -> Result<Arc<CachedThumbnailerCatalog>, CoreError> {
         let mut guard = self
             .catalog
             .lock()
@@ -141,15 +146,15 @@ impl LinuxOsThumbnailBackend {
             })?;
         if let Some(existing) = guard.as_ref() {
             if existing.loaded_at.elapsed() < CATALOG_CACHE_TTL {
-                return Ok(existing.clone());
+                return Ok(Arc::clone(existing));
             }
         }
         let dirs = self
             .explicit_thumbnailer_dirs
             .clone()
             .unwrap_or_else(collect_linux_thumbnailer_directories);
-        let refreshed = scan_thumbnailer_directories(&dirs);
-        *guard = Some(refreshed.clone());
+        let refreshed = Arc::new(scan_thumbnailer_directories(&dirs));
+        *guard = Some(Arc::clone(&refreshed));
         Ok(refreshed)
     }
 
@@ -191,6 +196,11 @@ impl OsThumbnailBackend for LinuxOsThumbnailBackend {
                 request.mtime_secs,
                 request.size_bytes,
             ) {
+                if let Ok(meta) = fs::symlink_metadata(&request.output_path) {
+                    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+                        return Err(CoreError::ThumbnailInvalidOutput);
+                    }
+                }
                 fs::write(&request.output_path, &bytes).map_err(|error| {
                     CoreError::ThumbnailOsBackendFailed {
                         detail: sanitize_single_line_label(
@@ -254,7 +264,7 @@ impl OsThumbnailBackend for LinuxOsThumbnailBackend {
                 }
             };
             match run_thumbnailer_command(&program, &arguments, effective_timeout, &candidate.id) {
-                Ok(()) if request.output_path.is_file() => {
+                Ok(()) if is_regular_non_symlink_file(&request.output_path) => {
                     return Ok(OsThumbnailOutcome::Generated {
                         provider_id: format!("os:linux:{}", candidate.id),
                         source_height: None,
@@ -612,19 +622,32 @@ const fn mime_type_freedesktop_aliases(normalized_mime: &str) -> &'static [&'sta
     }
 }
 
-/// Spawns `program` with `arguments` directly (zero shell), draining bounded stderr and enforcing
-/// `timeout` with kill + reap.
+/// Returns true when `path` exists as a regular non-symlink, non-reparse file.
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !is_symlink_or_reparse_point(&meta) && meta.file_type().is_file())
+}
+
+/// Spawns `program` with `arguments` directly (zero shell) in a dedicated Unix process group,
+/// draining bounded stderr without deadlocking on inherited pipes and enforcing `timeout` with
+/// process-group termination + reap.
 fn run_thumbnailer_command(
     program: &str,
     arguments: &[String],
     timeout: Duration,
     entry_id: &str,
 ) -> Result<(), CoreError> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| CoreError::ThumbnailOsBackendFailed {
             detail: sanitize_single_line_label(
@@ -633,8 +656,9 @@ fn run_thumbnailer_command(
             ),
         })?;
 
-    let stderr_handle = child.stderr.take().map(|mut stderr_pipe| {
-        thread::spawn(move || {
+    let stderr_rx = child.stderr.take().map(|mut stderr_pipe| {
+        let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(1);
+        let _ = thread::spawn(move || {
             let mut captured = Vec::new();
             let mut chunk = [0_u8; 512];
             loop {
@@ -649,16 +673,17 @@ fn run_thumbnailer_command(
                     }
                 }
             }
-            captured
-        })
+            let _ = sender.try_send(captured);
+        });
+        receiver
     });
 
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stderr_bytes = stderr_handle
-                    .and_then(|handle| handle.join().ok())
+                let stderr_bytes = stderr_rx
+                    .and_then(|rx| rx.recv_timeout(STDERR_DRAIN_TIMEOUT).ok())
                     .unwrap_or_default();
                 if status.success() {
                     return Ok(());
@@ -681,21 +706,15 @@ fn run_thumbnailer_command(
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(handle) = stderr_handle {
-                        let _ = handle.join();
-                    }
+                    terminate_thumbnailer_process_group(&mut child);
+                    drop(stderr_rx);
                     return Err(CoreError::ThumbnailTimeout);
                 }
                 thread::sleep(CHILD_WAIT_POLL_INTERVAL);
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(handle) = stderr_handle {
-                    let _ = handle.join();
-                }
+                terminate_thumbnailer_process_group(&mut child);
+                drop(stderr_rx);
                 return Err(CoreError::ThumbnailOsBackendFailed {
                     detail: sanitize_single_line_label(
                         &format!("failed waiting on {entry_id}: {error}"),
@@ -707,7 +726,26 @@ fn run_thumbnailer_command(
     }
 }
 
-/// Scans ordered XDG `thumbnailers/` directories into a deterministic MIME-indexed catalog.
+/// Terminates the spawned thumbnailer's entire Unix process group (preventing orphaned grandchildren
+/// from retaining pipes or CPU) before killing and reaping `child`.
+fn terminate_thumbnailer_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        if pgid > 1 {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pgid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Scans ordered non-symlink XDG `thumbnailers/` directories into a deterministic MIME-indexed catalog.
 fn scan_thumbnailer_directories(directories: &[PathBuf]) -> CachedThumbnailerCatalog {
     let mut by_mime: BTreeMap<String, Vec<LinuxThumbnailerEntry>> = BTreeMap::new();
     let mut entry_count: usize = 0;
@@ -715,6 +753,12 @@ fn scan_thumbnailer_directories(directories: &[PathBuf]) -> CachedThumbnailerCat
     for directory in directories {
         if entry_count >= MAX_THUMBNAILER_ENTRIES {
             break;
+        }
+        let Ok(dir_meta) = fs::symlink_metadata(directory) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&dir_meta) || !dir_meta.file_type().is_dir() {
+            continue;
         }
         let Ok(read_dir) = fs::read_dir(directory) else {
             continue;
@@ -1279,6 +1323,99 @@ MimeType=image/png;image/jpeg;image/webp;
                         && detail.len() <= MAX_SUBPROCESS_ERROR_BYTES
             ),
             "expected bounded single-line ThumbnailOsBackendFailed containing stderr, got {failure:?}"
+        );
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_thumbnailer_dir_symlinked_output_and_grandchild_timeout_are_hardened() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let workspace = std::env::temp_dir().join(format!(
+            "stratomicon-linux-hardened-{}-{nanos}",
+            std::process::id()
+        ));
+        let real_dir = workspace.join("real-thumbnailers");
+        let linked_dir = workspace.join("linked-thumbnailers");
+        fs::create_dir_all(&real_dir).expect("create real dir");
+        fs::write(
+            real_dir.join("copy.thumbnailer"),
+            "[Thumbnailer Entry]\nTryExec=/bin/cp\nExec=/bin/cp -- %i %o\nMimeType=image/png;\n",
+        )
+        .expect("write descriptor");
+        symlink(&real_dir, &linked_dir).expect("symlink thumbnailer dir");
+
+        // 1. Symlinked XDG thumbnailers directory must be skipped cleanly.
+        let catalog = scan_thumbnailer_directories(&[linked_dir]);
+        assert_eq!(
+            catalog.entry_count, 0,
+            "symlinked thumbnailers directory must be skipped"
+        );
+
+        // 2. Thumbnailer creating a symlink at output_path must be rejected as ThumbnailInvalidOutput.
+        let symlink_out_dir = workspace.join("symlink-out-thumbnailers");
+        fs::create_dir_all(&symlink_out_dir).expect("create symlink out dir");
+        let victim = workspace.join("victim.png");
+        let png = stratomicon_plugin::encode_rgba_to_png(2, 2, &[255_u8; 16]).expect("encode png");
+        fs::write(&victim, &png).expect("write victim");
+        fs::write(
+            symlink_out_dir.join("ln.thumbnailer"),
+            "[Thumbnailer Entry]\nTryExec=/bin/ln\nExec=/bin/ln -s %i %o\nMimeType=image/png;\n",
+        )
+        .expect("write ln descriptor");
+        let output_path = workspace.join("out.png");
+        let symlink_backend = LinuxOsThumbnailBackend::with_directories_for_test(
+            vec![symlink_out_dir],
+            None,
+            Duration::from_secs(3),
+        );
+        let symlink_err = symlink_backend
+            .generate_thumbnail(&OsThumbnailRequest {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: victim.clone(),
+                file_name: "victim.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                mtime_secs: 1,
+                output_path: output_path.clone(),
+                size_bytes: png.len() as u64,
+            })
+            .expect_err("symlinked thumbnailer output must fail");
+        assert!(matches!(symlink_err, CoreError::ThumbnailInvalidOutput));
+
+        // 3. Process-group kill + bounded stderr drain must not hang when a grandchild inherits stderr.
+        let grandchild_dir = workspace.join("grandchild-thumbnailers");
+        fs::create_dir_all(&grandchild_dir).expect("create grandchild dir");
+        fs::write(
+            grandchild_dir.join("grandchild.thumbnailer"),
+            "[Thumbnailer Entry]\nTryExec=/bin/sh\nExec=/bin/sh -c \"sleep 30 & sleep 30\" _ %i %o\nMimeType=image/png;\n",
+        )
+        .expect("write grandchild descriptor");
+        let grandchild_backend = LinuxOsThumbnailBackend::with_directories_for_test(
+            vec![grandchild_dir],
+            None,
+            Duration::from_millis(120),
+        );
+        let started = Instant::now();
+        let timeout_err = grandchild_backend
+            .generate_thumbnail(&OsThumbnailRequest {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: victim,
+                file_name: "victim.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                mtime_secs: 1,
+                output_path,
+                size_bytes: png.len() as u64,
+            })
+            .expect_err("grandchild sleep must time out");
+        assert!(matches!(timeout_err, CoreError::ThumbnailTimeout));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "process-group termination must not deadlock on grandchild stderr"
         );
 
         let _ = fs::remove_dir_all(workspace);

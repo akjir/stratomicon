@@ -32,6 +32,7 @@ use crate::fs_util::{
     run_bounded_parallel, verify_expected_file_revision, write_bytes_atomically_new,
     write_utf8_atomically_checked, FileStatSignature,
 };
+use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem, PerfTraceSpan};
 use crate::nom::CreateEntityRequest;
 use crate::revision::Revision;
 use crate::runtime::{
@@ -118,6 +119,7 @@ const MAX_DERIVED_FILENAME_STEM_BYTES: usize = 200;
 pub(crate) struct FileStore {
     canonical_root: PathBuf,
     exclusions: Arc<PathExclusionSet>,
+    log_queue: Option<DeferredLogQueue>,
     root_directory: PathBuf,
     #[cfg(all(test, unix))]
     simulate_case_insensitive_mount: AtomicBool,
@@ -167,6 +169,7 @@ impl FileStore {
         Ok(Self {
             canonical_root,
             exclusions,
+            log_queue: None,
             root_directory,
             #[cfg(all(test, unix))]
             simulate_case_insensitive_mount: AtomicBool::new(false),
@@ -182,6 +185,7 @@ impl FileStore {
         Self {
             canonical_root: self.canonical_root.clone(),
             exclusions,
+            log_queue: self.log_queue.clone(),
             root_directory: self.root_directory.clone(),
             #[cfg(all(test, unix))]
             simulate_case_insensitive_mount: AtomicBool::new(
@@ -194,6 +198,13 @@ impl FileStore {
             ),
             vault_path: self.vault_path.clone(),
         }
+    }
+
+    /// Attaches an optional [`DeferredLogQueue`] for gated `Trace` diagnostic timing spans.
+    #[must_use]
+    pub(crate) fn with_log_queue(mut self, log_queue: Option<DeferredLogQueue>) -> Self {
+        self.log_queue = log_queue;
+        self
     }
 
     /// Rejects `relative_folder` with [`CoreError::PathExcluded`] when matched by active exclusions.
@@ -333,13 +344,18 @@ impl FileStore {
         &self,
         entity_meta_by_path: &HashMap<&str, (&str, &str)>,
     ) -> Result<Vec<VaultFileEntry>, CoreError> {
-        discover_vault_files(
+        let span = self.start_trace_span();
+        let result = discover_vault_files(
             &self.canonical_root,
             &self.root_directory,
             MAX_VAULT_FOLDERS,
             entity_meta_by_path,
             self.exclusions.as_ref(),
-        )
+        );
+        if let Ok(entries) = &result {
+            self.finish_discover_trace(span, "all", entries.len());
+        }
+        result
     }
 
     /// Discovers non-hidden regular files under an optional validated `folder_prefix` (or vault root),
@@ -349,6 +365,27 @@ impl FileStore {
     ///
     /// Returns [`CoreError`] when `folder_prefix` is invalid, excluded, symlinked, escapes containment, or I/O fails.
     pub(crate) fn discover_files_scoped(
+        &self,
+        folder_prefix: Option<&str>,
+        recursive: bool,
+        entity_meta_by_path: &HashMap<&str, (&str, &str)>,
+    ) -> Result<Vec<VaultFileEntry>, CoreError> {
+        let span = self.start_trace_span();
+        let result =
+            self.discover_files_scoped_inner(folder_prefix, recursive, entity_meta_by_path);
+        if let Ok(entries) = &result {
+            let mode = if recursive {
+                "scoped_recursive"
+            } else {
+                "scoped_shallow"
+            };
+            self.finish_discover_trace(span, mode, entries.len());
+        }
+        result
+    }
+
+    /// Inner implementation of [`Self::discover_files_scoped`].
+    fn discover_files_scoped_inner(
         &self,
         folder_prefix: Option<&str>,
         recursive: bool,
@@ -422,13 +459,18 @@ impl FileStore {
         &self,
         entity_meta_by_path: &HashMap<&str, (&str, &str)>,
     ) -> Result<(Vec<VaultFileEntry>, Vec<String>), CoreError> {
-        discover_vault_files_and_folders(
+        let span = self.start_trace_span();
+        let result = discover_vault_files_and_folders(
             &self.canonical_root,
             &self.root_directory,
             entity_meta_by_path,
             MAX_VAULT_FOLDERS,
             self.exclusions.as_ref(),
-        )
+        );
+        if let Ok((entries, _)) = &result {
+            self.finish_discover_trace(span, "files_and_folders", entries.len());
+        }
+        result
     }
 
     /// Discovers all non-hidden relative folder paths currently present inside the vault.
@@ -1370,11 +1412,25 @@ impl FileStore {
         source_file: &mut File,
         max_bytes: u64,
     ) -> Result<(u64, Revision), CoreError> {
+        let span = self.start_trace_span();
         self.ensure_within_vault_root_and_not_excluded(target_absolute, false)?;
         let parent = target_absolute
             .parent()
             .ok_or(CoreError::InvalidRelativeVaultPath)?;
         let effective_max = max_bytes.min(MAX_VAULT_STREAM_IMPORT_BYTES);
+        let source_metadata = source_file.metadata()?;
+        if !source_metadata.file_type().is_file() {
+            return Err(CoreError::Io(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "Stream import source must be a regular file.",
+            )));
+        }
+        if source_metadata.len() > effective_max {
+            return Err(CoreError::BinaryFileTooLarge {
+                length: usize::try_from(source_metadata.len()).unwrap_or(usize::MAX),
+                max_length: usize::try_from(effective_max).unwrap_or(usize::MAX),
+            });
+        }
 
         let mut temp_guard_and_file = None;
         for _ in 0..32 {
@@ -1408,7 +1464,11 @@ impl FileStore {
         let mut total_bytes: u64 = 0;
 
         loop {
-            let bytes_read = source_file.read(&mut buffer)?;
+            let bytes_read = match source_file.read(&mut buffer) {
+                Ok(count) => count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(CoreError::Io(error)),
+            };
             if bytes_read == 0 {
                 break;
             }
@@ -1451,6 +1511,22 @@ impl FileStore {
                 temp_guard.disarm();
             }
             Err(error) => return Err(CoreError::Io(error)),
+        }
+
+        if let Some(queue) = self.log_queue.as_ref() {
+            span.finish_with(|duration_us, duration_ms| {
+                let _ = queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Core,
+                    "files.stream_import",
+                    None,
+                    |fields| {
+                        fields.insert("bytes".to_owned(), total_bytes.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                    },
+                );
+            });
         }
 
         let revision = Revision::from_sha256_hex(&hasher.finalize_hex());
@@ -1670,7 +1746,7 @@ impl FileStore {
 
     /// Defense-in-depth prefix and exclusion check guaranteeing every physical write targets an
     /// allowed non-excluded path inside this open vault.
-    fn ensure_within_vault_root_and_not_excluded(
+    pub(crate) fn ensure_within_vault_root_and_not_excluded(
         &self,
         path: &Path,
         is_dir: bool,
@@ -1697,6 +1773,34 @@ impl FileStore {
             }
         }
         Ok(())
+    }
+
+    /// Emits a gated `Trace` timing event for directory discovery operations.
+    fn finish_discover_trace(&self, span: PerfTraceSpan, mode: &'static str, file_count: usize) {
+        if let Some(queue) = self.log_queue.as_ref() {
+            span.finish_with(|duration_us, duration_ms| {
+                let _ = queue.record_lazy(
+                    LogLevel::Trace,
+                    LogSubsystem::Core,
+                    "files.discover",
+                    None,
+                    |fields| {
+                        fields.insert("duration_ms".to_owned(), duration_ms);
+                        fields.insert("duration_us".to_owned(), duration_us.to_string());
+                        fields.insert("files".to_owned(), file_count.to_string());
+                        fields.insert("mode".to_owned(), mode.to_owned());
+                    },
+                );
+            });
+        }
+    }
+
+    /// Starts a zero-alloc [`PerfTraceSpan`] gated by this store's optional [`DeferredLogQueue`].
+    fn start_trace_span(&self) -> PerfTraceSpan {
+        self.log_queue.as_ref().map_or_else(
+            || PerfTraceSpan::start_if(false),
+            DeferredLogQueue::start_trace_span,
+        )
     }
 }
 
@@ -2823,6 +2927,63 @@ mod tests {
             .find(|entry| entry.relative_path == "media/photo.jpg.xmp")
             .expect("paired xmp sidecar present");
         assert!(sidecar.is_sidecar, "paired .xmp sidecar must be flagged");
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn write_streamed_file_atomically_new_fast_fails_oversized_without_temp_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let workspace = std::env::temp_dir().join(format!(
+            "stratomicon-stream-import-fast-fail-{}-{nanos}",
+            std::process::id()
+        ));
+        let vault_root = workspace.join("vault");
+        fs::create_dir_all(&vault_root).expect("create vault root");
+        let store =
+            FileStore::open(vault_root.to_str().expect("utf8"), &[]).expect("open file store");
+
+        let payload = vec![0x5Au8; 256];
+        let source_path = workspace.join("source.bin");
+        fs::write(&source_path, &payload).expect("write source file");
+
+        let target_path = store.canonical_root().join("imported.bin");
+        let mut source_file = File::open(&source_path).expect("open source file");
+        let err = store
+            .write_streamed_file_atomically_new(&target_path, &mut source_file, 128)
+            .expect_err("oversized regular source must fast-fail");
+        assert!(
+            matches!(
+                err,
+                CoreError::BinaryFileTooLarge {
+                    length: 256,
+                    max_length: 128
+                }
+            ),
+            "expected BinaryFileTooLarge(256, 128), got {err:?}"
+        );
+        assert!(!target_path.exists(), "target file must not be created");
+        let leftover_temps = fs::read_dir(store.canonical_root())
+            .expect("read vault dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".stratomicon-import-"))
+            })
+            .count();
+        assert_eq!(leftover_temps, 0, "fast-fail must leave zero temp files");
+
+        let mut source_file = File::open(&source_path).expect("reopen source file");
+        let (written_bytes, revision) = store
+            .write_streamed_file_atomically_new(&target_path, &mut source_file, 1024)
+            .expect("valid stream import succeeds");
+        assert_eq!(written_bytes, 256);
+        assert_eq!(revision, Revision::from_bytes(&payload));
+        assert_eq!(fs::read(&target_path).expect("read target"), payload);
 
         let _ = fs::remove_dir_all(&workspace);
     }

@@ -5,10 +5,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::nom_base::lexer::{self, ParsedLine, ScannedArguments};
+use crate::nom_base::lexer::{self, LexedArgument, LexerScratch, ParsedLine};
 use crate::nom_base::model::{
-    self, ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode,
-    FileNode, NomBaseError, NomBaseErrorCode, SourceSpan, MAX_BLOCKS_PER_FILE, MAX_DELETED_RECORDS,
+    self, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode, FileNode,
+    NomBaseError, NomBaseErrorCode, SourceSpan, MAX_BLOCKS_PER_FILE, MAX_DELETED_RECORDS,
     MAX_FILE_BYTES, MAX_HEADER_ATTRS, MAX_NESTING_DEPTH, MAX_STMTS_PER_BLOCK, NOM_BASE_VERSION,
 };
 use crate::NomUtcTimestamp;
@@ -36,7 +36,7 @@ impl EntityBlockIdsRef<'_> {
 }
 
 /// Stateful single-pass `NOM Base 1.0.0` parser.
-struct NomBaseParser {
+struct NomBaseParser<'a> {
     /// Decoded trailing `deleted` records once closed.
     deleted: Option<Vec<DeletedBlockRecord>>,
     /// Decoded root Entity once closed.
@@ -47,11 +47,13 @@ struct NomBaseParser {
     frames: Vec<OpenFrame>,
     /// True once Statement 1 (`NOM 1.0.0`) has been accepted.
     has_version_header: bool,
+    /// Reusable per-line argument token and span buffers borrowed from the input slice.
+    lexer_scratch: LexerScratch<'a>,
     /// Total live blocks counted across the Entity (`<= MAX_BLOCKS_PER_FILE`).
     total_blocks: usize,
 }
 
-impl NomBaseParser {
+impl<'a> NomBaseParser<'a> {
     /// Creates an empty parser state before scanning Statement 1.
     fn new() -> Self {
         Self {
@@ -60,6 +62,7 @@ impl NomBaseParser {
             entity_top_block_ids: None,
             frames: Vec::with_capacity(MAX_NESTING_DEPTH),
             has_version_header: false,
+            lexer_scratch: LexerScratch::new(),
             total_blocks: 0,
         }
     }
@@ -149,8 +152,8 @@ impl NomBaseParser {
         Ok(())
     }
 
-    /// Processes one lexed line into the active stack frame.
-    fn consume_line(&mut self, parsed_line: ParsedLine) -> Result<(), NomBaseError> {
+    /// Processes one lexed line into the active stack frame using tokens in `self.lexer_scratch`.
+    fn consume_line(&mut self, parsed_line: ParsedLine<'a>) -> Result<(), NomBaseError> {
         if !self.has_version_header {
             return self.consume_version_header(parsed_line);
         }
@@ -158,22 +161,20 @@ impl NomBaseParser {
             ParsedLine::CloseBrace { column, line } => self.close_frame(line, column),
             ParsedLine::Empty => Ok(()),
             ParsedLine::Field {
-                arguments,
                 directive,
                 directive_column,
                 line,
-            } => self.push_field(directive, directive_column, line, arguments),
+            } => self.push_field(directive, directive_column, line),
             ParsedLine::OpenBlock {
-                arguments,
                 directive,
                 directive_column,
                 line,
-            } => self.open_block(directive, directive_column, line, arguments),
+            } => self.open_block(directive, directive_column, line),
         }
     }
 
-    /// Enforces Statement 1 `NOM 1.0.0` (`NOM-COMPAT-001`).
-    fn consume_version_header(&mut self, parsed_line: ParsedLine) -> Result<(), NomBaseError> {
+    /// Enforces Statement 1 `NOM 1.0.0` (`NOM-COMPAT-001`) with zero heap allocations.
+    fn consume_version_header(&mut self, parsed_line: ParsedLine<'a>) -> Result<(), NomBaseError> {
         match parsed_line {
             ParsedLine::CloseBrace { column, line } => Err(NomBaseError::new(
                 NomBaseErrorCode::MissingVersionHeader,
@@ -182,12 +183,11 @@ impl NomBaseParser {
             )),
             ParsedLine::Empty => Ok(()),
             ParsedLine::Field {
-                arguments,
                 directive,
                 directive_column,
                 line,
             } => {
-                let Some(first_argument) = arguments.tokens.first() else {
+                let Some(first_argument) = self.lexer_scratch.tokens.first() else {
                     return Err(NomBaseError::new(
                         NomBaseErrorCode::MissingVersionHeader,
                         line,
@@ -201,14 +201,15 @@ impl NomBaseParser {
                         directive_column,
                     ));
                 }
-                let first_column = arguments
+                let first_column = self
+                    .lexer_scratch
                     .spans
                     .first()
                     .map_or(directive_column, |span| span.column);
-                let is_exact_version_one = arguments.tokens.len() == 1
+                let is_exact_version_one = self.lexer_scratch.tokens.len() == 1
                     && matches!(
                         first_argument,
-                        ArgumentToken::BareWord(version) if version == NOM_BASE_VERSION
+                        LexedArgument::BareWord(version) if *version == NOM_BASE_VERSION
                     );
                 if !is_exact_version_one {
                     return Err(NomBaseError::new(
@@ -269,10 +270,9 @@ impl NomBaseParser {
     /// Opens an Entity, `deleted`, Top-Level Block, or Nested Sub-Block frame.
     fn open_block(
         &mut self,
-        directive: String,
+        directive: &'a str,
         directive_column: usize,
         line: usize,
-        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         let depth = self.frames.len();
         if depth >= MAX_NESTING_DEPTH {
@@ -284,19 +284,18 @@ impl NomBaseParser {
         }
 
         match depth {
-            0 => self.open_root_block(directive, directive_column, line, arguments),
-            1 => self.open_depth_one_block(directive, directive_column, line, arguments),
-            _ => self.open_sub_block(directive, directive_column, line, arguments),
+            0 => self.open_root_block(directive, directive_column, line),
+            1 => self.open_depth_one_block(directive, directive_column, line),
+            _ => self.open_sub_block(directive, directive_column, line),
         }
     }
 
     /// Opens a Top-Level Block inside Entity (`depth == 1`) or rejects nested blocks in `deleted`.
     fn open_depth_one_block(
         &mut self,
-        directive: String,
+        directive: &'a str,
         directive_column: usize,
         line: usize,
-        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         let Some(OpenFrame::Entity {
             blocks,
@@ -312,9 +311,17 @@ impl NomBaseParser {
             ));
         };
 
-        let mut argument_iter = arguments.tokens.into_iter().zip(arguments.spans);
-        let (Some((block_id_token, block_id_span)), Some((modified_token, modified_span))) =
-            (argument_iter.next(), argument_iter.next())
+        let (
+            Some(block_id_token),
+            Some(modified_token),
+            Some(&block_id_span),
+            Some(&modified_span),
+        ) = (
+            self.lexer_scratch.tokens.first(),
+            self.lexer_scratch.tokens.get(1),
+            self.lexer_scratch.spans.first(),
+            self.lexer_scratch.spans.get(1),
+        )
         else {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::InvalidBlockHeader,
@@ -331,18 +338,20 @@ impl NomBaseParser {
                 directive_column,
             ));
         }
-        let id = lexer::take_block_id_argument(block_id_token, block_id_span)?;
-        let modified = lexer::parse_timestamp_argument(&modified_token, modified_span)?;
-        let attributes = parse_header_attributes(argument_iter)?;
-        check_unique_top_block_id(blocks, top_block_ids, &id, block_id_span)?;
+        let id = lexer::parse_block_id_argument(block_id_token, block_id_span)?;
+        let modified = lexer::parse_timestamp_argument(modified_token, modified_span)?;
+        let attr_tokens = self.lexer_scratch.tokens.get(2..).unwrap_or_default();
+        let attr_spans = self.lexer_scratch.spans.get(2..).unwrap_or_default();
+        let attributes = parse_header_attributes(attr_tokens, attr_spans)?;
+        check_unique_top_block_id(blocks, top_block_ids, id, block_id_span)?;
         self.total_blocks += 1;
         self.frames.push(OpenFrame::Block {
             attributes,
             child_block_count: 0,
             child_block_ids: None,
             children: Vec::new(),
-            directive,
-            id,
+            directive: directive.to_owned(),
+            id: id.to_owned(),
             modified: Some(modified),
             span: SourceSpan {
                 column: directive_column,
@@ -355,10 +364,9 @@ impl NomBaseParser {
     /// Opens a root-level Entity or trailing `deleted` block (`depth == 0`).
     fn open_root_block(
         &mut self,
-        directive: String,
+        directive: &'a str,
         directive_column: usize,
         line: usize,
-        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         if directive == "deleted" {
             if self.entity.is_none() || self.deleted.is_some() {
@@ -368,7 +376,7 @@ impl NomBaseParser {
                     directive_column,
                 ));
             }
-            if let Some(first_span) = arguments.spans.first() {
+            if let Some(first_span) = self.lexer_scratch.spans.first() {
                 return Err(NomBaseError::new(
                     NomBaseErrorCode::InvalidBlockHeader,
                     first_span.line,
@@ -389,9 +397,17 @@ impl NomBaseParser {
                 directive_column,
             ));
         }
-        let mut argument_iter = arguments.tokens.into_iter().zip(arguments.spans);
-        let (Some((entity_id_token, entity_id_span)), Some((modified_token, modified_span))) =
-            (argument_iter.next(), argument_iter.next())
+        let (
+            Some(entity_id_token),
+            Some(modified_token),
+            Some(&entity_id_span),
+            Some(&modified_span),
+        ) = (
+            self.lexer_scratch.tokens.first(),
+            self.lexer_scratch.tokens.get(1),
+            self.lexer_scratch.spans.first(),
+            self.lexer_scratch.spans.get(1),
+        )
         else {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::InvalidBlockHeader,
@@ -399,15 +415,17 @@ impl NomBaseParser {
                 directive_column,
             ));
         };
-        let id = lexer::take_entity_id_argument(entity_id_token, entity_id_span)?;
-        let modified = lexer::parse_timestamp_argument(&modified_token, modified_span)?;
-        let attributes = parse_header_attributes(argument_iter)?;
+        let id = lexer::parse_entity_id_argument(entity_id_token, entity_id_span)?;
+        let modified = lexer::parse_timestamp_argument(modified_token, modified_span)?;
+        let attr_tokens = self.lexer_scratch.tokens.get(2..).unwrap_or_default();
+        let attr_spans = self.lexer_scratch.spans.get(2..).unwrap_or_default();
+        let attributes = parse_header_attributes(attr_tokens, attr_spans)?;
         self.frames.push(OpenFrame::Entity {
             attributes,
             blocks: Vec::new(),
-            directive,
+            directive: directive.to_owned(),
             fields: Vec::new(),
-            id,
+            id: id.to_owned(),
             modified,
             span: SourceSpan {
                 column: directive_column,
@@ -421,10 +439,9 @@ impl NomBaseParser {
     /// Opens a Nested Sub-Block (`depth` `2..=7`) inside a Block body.
     fn open_sub_block(
         &mut self,
-        directive: String,
+        directive: &'a str,
         directive_column: usize,
         line: usize,
-        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         let Some(OpenFrame::Block {
             child_block_count,
@@ -440,13 +457,29 @@ impl NomBaseParser {
             ));
         };
 
-        let [block_id_token] = <[ArgumentToken; 1]>::try_from(arguments.tokens).map_err(|_| {
-            NomBaseError::new(NomBaseErrorCode::InvalidBlockHeader, line, directive_column)
-        })?;
-        let block_id_span = arguments.spans.first().copied().unwrap_or(SourceSpan {
-            column: directive_column,
-            line,
-        });
+        if self.lexer_scratch.tokens.len() != 1 {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidBlockHeader,
+                line,
+                directive_column,
+            ));
+        }
+        let Some(block_id_token) = self.lexer_scratch.tokens.first() else {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidBlockHeader,
+                line,
+                directive_column,
+            ));
+        };
+        let block_id_span = self
+            .lexer_scratch
+            .spans
+            .first()
+            .copied()
+            .unwrap_or(SourceSpan {
+                column: directive_column,
+                line,
+            });
         if children.len() >= MAX_STMTS_PER_BLOCK || self.total_blocks >= MAX_BLOCKS_PER_FILE {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::LimitExceeded,
@@ -454,12 +487,12 @@ impl NomBaseParser {
                 directive_column,
             ));
         }
-        let id = lexer::take_block_id_argument(block_id_token, block_id_span)?;
+        let id = lexer::parse_block_id_argument(block_id_token, block_id_span)?;
         check_unique_child_block_id(
             children,
             *child_block_count,
             child_block_ids,
-            &id,
+            id,
             block_id_span,
         )?;
         *child_block_count += 1;
@@ -469,8 +502,8 @@ impl NomBaseParser {
             child_block_count: 0,
             child_block_ids: None,
             children: Vec::new(),
-            directive,
-            id,
+            directive: directive.to_owned(),
+            id: id.to_owned(),
             modified: None,
             span: SourceSpan {
                 column: directive_column,
@@ -480,13 +513,18 @@ impl NomBaseParser {
         Ok(())
     }
 
+    /// Lexes one physical line into `self.lexer_scratch` and dispatches it into the active frame.
+    fn parse_line(&mut self, line_bytes: &'a [u8], line_number: usize) -> Result<(), NomBaseError> {
+        let parsed = lexer::lex_physical_line(line_bytes, line_number, &mut self.lexer_scratch)?;
+        self.consume_line(parsed)
+    }
+
     /// Appends a Field statement to the active Entity, Block, or `deleted` frame.
     fn push_field(
         &mut self,
-        directive: String,
+        directive: &'a str,
         directive_column: usize,
         line: usize,
-        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         let Some(frame) = self.frames.last_mut() else {
             return Err(NomBaseError::new(
@@ -498,8 +536,13 @@ impl NomBaseParser {
 
         match frame {
             OpenFrame::Block { children, .. } => {
-                let field =
-                    build_field_node(directive, directive_column, line, arguments, children.len())?;
+                let field = build_field_node(
+                    directive,
+                    directive_column,
+                    line,
+                    &mut self.lexer_scratch,
+                    children.len(),
+                )?;
                 children.push(BlockMember::Field(field));
                 Ok(())
             }
@@ -516,12 +559,12 @@ impl NomBaseParser {
                     live_top_ids,
                     records,
                     seen_ids,
-                    &directive,
+                    directive,
                     SourceSpan {
                         column: directive_column,
                         line,
                     },
-                    arguments,
+                    &self.lexer_scratch,
                 )
             }
             OpenFrame::Entity { blocks, fields, .. } => {
@@ -533,8 +576,13 @@ impl NomBaseParser {
                     ));
                 }
                 let existing = fields.len().saturating_add(blocks.len());
-                let field =
-                    build_field_node(directive, directive_column, line, arguments, existing)?;
+                let field = build_field_node(
+                    directive,
+                    directive_column,
+                    line,
+                    &mut self.lexer_scratch,
+                    existing,
+                )?;
                 fields.push(field);
                 Ok(())
             }
@@ -595,8 +643,7 @@ pub fn parse_nom_base(input: &[u8]) -> Result<FileNode, NomBaseError> {
     while cursor < input.len() {
         let (line_bytes, next_cursor, ended_with_newline) =
             lexer::slice_physical_line_bytes(input, cursor);
-        let parsed = lexer::lex_physical_line(line_bytes, line_number)?;
-        parser.consume_line(parsed)?;
+        parser.parse_line(line_bytes, line_number)?;
         cursor = next_cursor;
         if ended_with_newline {
             line_number += 1;
@@ -618,16 +665,17 @@ pub fn parse_nom_base_str(input: &str) -> Result<FileNode, NomBaseError> {
     parse_nom_base(input.as_bytes())
 }
 
-/// Validates field arity and statement count bounds, moving pre-scanned token and span vectors
-/// directly into a [`FieldNode`] without intermediate copies.
+/// Validates field arity and statement count bounds, materializing [`FieldNode`] token and span
+/// vectors with exact `Vec::with_capacity(exact_len)` sizing from reusable `scratch`.
 fn build_field_node(
-    directive: String,
+    directive: &str,
     directive_column: usize,
     line: usize,
-    arguments: ScannedArguments,
+    scratch: &mut LexerScratch<'_>,
     existing_statements: usize,
 ) -> Result<FieldNode, NomBaseError> {
-    if arguments.tokens.is_empty() {
+    let exact_len = scratch.tokens.len();
+    if exact_len == 0 {
         return Err(NomBaseError::new(
             NomBaseErrorCode::MissingDirectiveArgument,
             line,
@@ -641,10 +689,16 @@ fn build_field_node(
             directive_column,
         ));
     }
+    let mut arguments = Vec::with_capacity(exact_len);
+    for token in scratch.tokens.drain(..) {
+        arguments.push(token.into_argument_token());
+    }
+    let mut argument_spans = Vec::with_capacity(exact_len);
+    argument_spans.extend_from_slice(&scratch.spans);
     Ok(FieldNode {
-        argument_spans: arguments.spans,
-        arguments: arguments.tokens,
-        name: directive,
+        argument_spans,
+        arguments,
+        name: directive.to_owned(),
         span: Some(SourceSpan {
             column: directive_column,
             line,
@@ -796,10 +850,11 @@ fn check_unique_top_block_id(
 /// Parses `0..=MAX_HEADER_ATTRS` optional `<attr-key>=<attr-value>` header attributes on an
 /// Entity or Top-Level Block header, enforcing `MAX_HEADER_ATTRS` before allocating element `N + 1`.
 fn parse_header_attributes(
-    arguments: impl Iterator<Item = (ArgumentToken, SourceSpan)>,
+    tokens: &[LexedArgument<'_>],
+    spans: &[SourceSpan],
 ) -> Result<BTreeMap<String, String>, NomBaseError> {
     let mut attributes = BTreeMap::new();
-    for (token, span) in arguments {
+    for (token, &span) in tokens.iter().zip(spans.iter()) {
         if attributes.len() >= MAX_HEADER_ATTRS {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::LimitExceeded,
@@ -807,14 +862,14 @@ fn parse_header_attributes(
                 span.column,
             ));
         }
-        let ArgumentToken::BareWord(raw) = token else {
+        let LexedArgument::BareWord(raw) = token else {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::InvalidBlockHeader,
                 span.line,
                 span.column,
             ));
         };
-        let (key, value) = model::parse_header_attr_token(&raw)
+        let (key, value) = model::parse_header_attr_token(raw)
             .map_err(|code| NomBaseError::new(code, span.line, span.column))?;
         if attributes.contains_key(key) {
             return Err(NomBaseError::new(
@@ -835,7 +890,7 @@ fn push_deleted_field(
     seen_ids: &mut Option<HashSet<String>>,
     directive: &str,
     directive_span: SourceSpan,
-    arguments: ScannedArguments,
+    scratch: &LexerScratch<'_>,
 ) -> Result<(), NomBaseError> {
     if directive != "block" {
         return Err(NomBaseError::new(
@@ -844,29 +899,22 @@ fn push_deleted_field(
             directive_span.column,
         ));
     }
-    if arguments.tokens.is_empty() {
+    if scratch.tokens.is_empty() {
         return Err(NomBaseError::new(
             NomBaseErrorCode::MissingDirectiveArgument,
             directive_span.line,
             directive_span.column,
         ));
     }
-    let [block_id_token, deleted_at_token] = <[ArgumentToken; 2]>::try_from(arguments.tokens)
-        .map_err(|_| {
-            NomBaseError::new(
-                NomBaseErrorCode::UnexpectedToken,
-                directive_span.line,
-                directive_span.column,
-            )
-        })?;
-    let [block_id_span, deleted_at_span] =
-        <[SourceSpan; 2]>::try_from(arguments.spans).map_err(|_| {
-            NomBaseError::new(
-                NomBaseErrorCode::UnexpectedToken,
-                directive_span.line,
-                directive_span.column,
-            )
-        })?;
+    let ([block_id_token, deleted_at_token], [block_id_span, deleted_at_span]) =
+        (scratch.tokens.as_slice(), scratch.spans.as_slice())
+    else {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::UnexpectedToken,
+            directive_span.line,
+            directive_span.column,
+        ));
+    };
     if records.len() >= MAX_DELETED_RECORDS {
         return Err(NomBaseError::new(
             NomBaseErrorCode::LimitExceeded,
@@ -874,18 +922,18 @@ fn push_deleted_field(
             directive_span.column,
         ));
     }
-    let block_id = lexer::take_block_id_argument(block_id_token, block_id_span)?;
-    let deleted_at = lexer::parse_timestamp_argument(&deleted_at_token, deleted_at_span)?;
-    if live_top_ids.contains(&block_id) {
+    let block_id = lexer::parse_block_id_argument(block_id_token, *block_id_span)?;
+    let deleted_at = lexer::parse_timestamp_argument(deleted_at_token, *deleted_at_span)?;
+    if live_top_ids.contains(block_id) {
         return Err(NomBaseError::new(
             NomBaseErrorCode::DuplicateIdentifier,
             block_id_span.line,
             block_id_span.column,
         ));
     }
-    check_unique_deleted_block_id(records, seen_ids, &block_id, block_id_span)?;
+    check_unique_deleted_block_id(records, seen_ids, block_id, *block_id_span)?;
     records.push(DeletedBlockRecord {
-        block_id,
+        block_id: block_id.to_owned(),
         deleted_at,
     });
     Ok(())
@@ -1685,5 +1733,55 @@ mod tests {
                 11
             ))
         );
+    }
+
+    #[test]
+    fn field_node_arguments_and_spans_allocate_exact_capacity_and_roundtrip_identically() {
+        let canonical = concat!(
+            "NOM 1.0.0\n",
+            "\n",
+            "document 8jKaCdOkD2 2026-12-05T12:10:00Z fixed=all {\n",
+            "    doc_spec 0.5.0\n",
+            "    meta \"plain\" \"escaped\\nquote\\\"\" bare_three\n",
+            "\n",
+            "    text b1 2026-12-05T12:10:00Z mode=compact {\n",
+            "        body \"Hello, world!\"\n",
+            "        pair key \"value\"\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "deleted {\n",
+            "    block old1 2026-12-05T12:00:00Z\n",
+            "}\n",
+        );
+        let parsed = parse_nom_base_str(canonical).expect("valid parse");
+
+        assert_eq!(parsed.entity.fields[0].arguments.len(), 1);
+        assert_eq!(parsed.entity.fields[0].arguments.capacity(), 1);
+        assert_eq!(parsed.entity.fields[0].argument_spans.capacity(), 1);
+
+        assert_eq!(parsed.entity.fields[1].arguments.len(), 3);
+        assert_eq!(parsed.entity.fields[1].arguments.capacity(), 3);
+        assert_eq!(parsed.entity.fields[1].argument_spans.capacity(), 3);
+
+        for member in &parsed.entity.blocks[0].children {
+            if let BlockMember::Field(field) = member {
+                assert_eq!(
+                    field.arguments.capacity(),
+                    field.arguments.len(),
+                    "field `{}` arguments must allocate exact capacity",
+                    field.name
+                );
+                assert_eq!(
+                    field.argument_spans.capacity(),
+                    field.argument_spans.len(),
+                    "field `{}` spans must allocate exact capacity",
+                    field.name
+                );
+            }
+        }
+
+        let serialized = serializer::serialize_nom_base(&parsed).expect("serialize");
+        assert_eq!(serialized, canonical);
     }
 }

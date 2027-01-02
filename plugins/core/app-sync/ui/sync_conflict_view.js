@@ -93,7 +93,7 @@ export function renderSyncConflictOverview(documentObject, ui, hostContainer, it
                 label: "Inspect and resolve",
                 onClick: () => callbacks.onInspectItem(item),
                 size: "sm",
-                variant: "primary",
+                variant: "default",
             });
             inspectButton.dataset.conflictInspect = item.conflictId;
             if (firstFocusable === null) {
@@ -369,11 +369,11 @@ export function renderSyncConflictDetail(documentObject, ui, hostContainer, deta
         }
 
         const variant =
-            strategy === "keep_local"
+            strategy === "keep_local" && !allowBlockChoices
                 ? "primary"
                 : strategy === "keep_remote" && !detail.remote.exists
                   ? "danger"
-                  : "subtle";
+                  : "default";
         const strategyButton = createSafeButton(documentObject, ui, {
             label: formatSyncStrategyLabel(strategy, detail),
             onClick: () => void runGuardedAction(() => callbacks.onResolve({ strategy })),
@@ -555,7 +555,7 @@ function buildManualMergePanel(documentObject, ui, initialValue, submitLabel, on
         label: submitLabel,
         onClick: () => onSubmit(textarea.value),
         size: "sm",
-        variant: "primary",
+        variant: "default",
     });
     saveButton.dataset.conflictAction = "submit-manual-merge";
     actions.appendChild(saveButton);

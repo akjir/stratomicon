@@ -1010,7 +1010,7 @@ function clearExcludedEntityPanes(runtime, controllers, entityId, doc) {
             controllers.save.clearRawValidationTimer(candidate.paneId);
             controllers.renderer.disposeActiveDisplayView(candidate.paneId);
             detachPaneFromDocument(runtime, candidate);
-            resetPaneRuntimeState(candidate);
+            resetPaneRuntimeState(candidate, runtime);
             hideExternalChangeBanner(runtime, controllers, candidate.paneId);
         }
     }
@@ -1045,7 +1045,7 @@ function clearExcludedVaultFilePanes(runtime, controllers, relativePath, doc) {
             controllers.save.clearRawValidationTimer(candidate.paneId);
             controllers.renderer.disposeActiveDisplayView(candidate.paneId);
             detachPaneFromDocument(runtime, candidate);
-            resetPaneRuntimeState(candidate);
+            resetPaneRuntimeState(candidate, runtime);
             hideExternalChangeBanner(runtime, controllers, candidate.paneId);
         }
     }
