@@ -11506,3 +11506,227 @@ test("app-media extended playback diagnostics detect silent/black no-error media
         "playback-breaking container_issue must suppress redundant load_stalled warning"
     );
 });
+
+test("stratomicon-image-block renders bounded resting SVG previews directly and shows neutral unsupported placeholder without alert banner", async (t) => {
+    const doc = createMockDocument();
+    const globalObject = {
+        Blob,
+        HTMLElement: MockElement,
+        URL,
+        customElements: doc.customElements,
+        document: doc,
+    };
+    registerNomComponents(globalObject);
+    t.after(() => disposePluginRuntime());
+
+    const transport = {
+        resolveVaultFileUrl(relativePath) {
+            return `stratomicon-plugin://localhost/vault/${relativePath}`;
+        },
+    };
+
+    // 1. Bounded resting .svg loads direct sandboxed URL and bypasses context.thumbnails.bindImage.
+    let thumbBindCalls = 0;
+    const svgHost = doc.createElement("stratomicon-image-block");
+    doc.body.appendChild(svgHost);
+    svgHost.setPluginContext({
+        nom: {
+            block: {
+                children: [
+                    {
+                        arguments: [{ kind: "quoted", value: "diagrams/architecture.svg" }],
+                        kind: "field",
+                        name: "src",
+                    },
+                ],
+                directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+                id: "imgSvg0001",
+            },
+            globalObject,
+            isEditing: false,
+            onRegisterCardChrome() {},
+            readOnly: true,
+            vaultEpoch: 1,
+        },
+        previews: {
+            async inspect() {
+                return { mimeType: "image/svg+xml", sizeBytes: 2048 };
+            },
+        },
+        signal: new AbortController().signal,
+        thumbnails: {
+            bindImage() {
+                thumbBindCalls += 1;
+                return { dispose() {}, trimMemory() {} };
+            },
+        },
+        transport,
+    });
+    await flushMicrotasks();
+    assert.equal(thumbBindCalls, 0, "resting .svg block must not invoke OS thumbnailer");
+    const svgImg = svgHost.querySelector("img.media-block-img");
+    assert.equal(svgImg !== null, true);
+    assert.equal(
+        svgImg.src,
+        "stratomicon-plugin://localhost/vault/diagrams/architecture.svg"
+    );
+    assert.equal(svgHost.querySelector(".media-block-missing") === null, true);
+
+    // 2. Oversized resting .svg (> 4 MiB) shows neutral .media-block-unsupported placeholder (no role=alert).
+    const bigSvgHost = doc.createElement("stratomicon-image-block");
+    doc.body.appendChild(bigSvgHost);
+    bigSvgHost.setPluginContext({
+        nom: {
+            block: {
+                children: [
+                    {
+                        arguments: [{ kind: "quoted", value: "diagrams/massive.svg" }],
+                        kind: "field",
+                        name: "src",
+                    },
+                ],
+                directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+                id: "imgSvg0002",
+            },
+            globalObject,
+            isEditing: false,
+            onRegisterCardChrome() {},
+            readOnly: true,
+            vaultEpoch: 1,
+        },
+        previews: {
+            async inspect() {
+                return { mimeType: "image/svg+xml", sizeBytes: 5 * 1024 * 1024 };
+            },
+        },
+        signal: new AbortController().signal,
+        thumbnails: {
+            bindImage() {
+                thumbBindCalls += 1;
+                return { dispose() {}, trimMemory() {} };
+            },
+        },
+        transport,
+    });
+    await flushMicrotasks();
+    const bigUnsupported = bigSvgHost.querySelector(".media-block-unsupported");
+    assert.equal(bigUnsupported !== null, true, "oversized .svg must render neutral unsupported notice");
+    assert.equal(bigUnsupported.getAttribute("role"), null);
+    assert.equal(bigSvgHost.querySelector(".media-block-missing") === null, true);
+    assert.equal(bigSvgHost.querySelector("img.media-block-img") === null, true);
+
+    // 3. Unsupported non-SVG thumbnail renders neutral .media-block-unsupported placeholder.
+    const unsupportedHost = doc.createElement("stratomicon-image-block");
+    doc.body.appendChild(unsupportedHost);
+    unsupportedHost.setPluginContext({
+        nom: {
+            block: {
+                children: [
+                    {
+                        arguments: [{ kind: "quoted", value: "assets/raw.avif" }],
+                        kind: "field",
+                        name: "src",
+                    },
+                ],
+                directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+                id: "imgAvf0003",
+            },
+            globalObject,
+            isEditing: false,
+            onRegisterCardChrome() {},
+            readOnly: true,
+            vaultEpoch: 1,
+        },
+        signal: new AbortController().signal,
+        thumbnails: {
+            bindImage(_img, opts) {
+                opts.onUnsupported?.({ animated: false, mimeType: "image/avif" });
+                return { dispose() {}, trimMemory() {} };
+            },
+        },
+        transport,
+    });
+    const avifUnsupported = unsupportedHost.querySelector(".media-block-unsupported");
+    assert.equal(avifUnsupported !== null, true, "unsupported thumbnail must render neutral notice");
+    assert.equal(avifUnsupported.getAttribute("role"), null);
+    assert.equal(unsupportedHost.querySelector(".media-block-missing") === null, true);
+
+    // 4. Real operational error still renders .media-block-missing with role=alert.
+    const brokenHost = doc.createElement("stratomicon-image-block");
+    doc.body.appendChild(brokenHost);
+    brokenHost.setPluginContext({
+        nom: {
+            block: {
+                children: [
+                    {
+                        arguments: [{ kind: "quoted", value: "assets/broken.png" }],
+                        kind: "field",
+                        name: "src",
+                    },
+                ],
+                directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+                id: "imgErr0004",
+            },
+            globalObject,
+            isEditing: false,
+            onRegisterCardChrome() {},
+            readOnly: true,
+            vaultEpoch: 1,
+        },
+        signal: new AbortController().signal,
+        thumbnails: {
+            bindImage(_img, opts) {
+                opts.onError?.({ code: "thumbnail_os_backend_failed", message: "OS backend failed." });
+                return { dispose() {}, trimMemory() {} };
+            },
+        },
+        transport,
+    });
+    const missingAlert = brokenHost.querySelector(".media-block-missing");
+    assert.equal(missingAlert !== null, true);
+    assert.equal(missingAlert.getAttribute("role"), "alert");
+
+    // 5. Disposing host while previews.inspect is pending does not attach a leaked loader afterward.
+    let resolveDeferredInspect = null;
+    let urlCallsAfterDispose = 0;
+    const disposedHost = doc.createElement("stratomicon-image-block");
+    doc.body.appendChild(disposedHost);
+    disposedHost.setPluginContext({
+        nom: {
+            block: {
+                children: [
+                    {
+                        arguments: [{ kind: "quoted", value: "diagrams/late.svg" }],
+                        kind: "field",
+                        name: "src",
+                    },
+                ],
+                directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+                id: "imgSvg0005",
+            },
+            globalObject,
+            isEditing: false,
+            onRegisterCardChrome() {},
+            readOnly: true,
+            vaultEpoch: 1,
+        },
+        previews: {
+            inspect() {
+                return new Promise((resolve) => {
+                    resolveDeferredInspect = resolve;
+                });
+            },
+        },
+        signal: new AbortController().signal,
+        transport: {
+            resolveVaultFileUrl(relativePath) {
+                urlCallsAfterDispose += 1;
+                return `stratomicon-plugin://localhost/vault/${relativePath}`;
+            },
+        },
+    });
+    disposedHost.disconnectedCallback();
+    resolveDeferredInspect?.({ mimeType: "image/svg+xml", sizeBytes: 128 });
+    await flushMicrotasks();
+    assert.equal(urlCallsAfterDispose, 0, "disposed SVG block must not load after late inspect");
+});

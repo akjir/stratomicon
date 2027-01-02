@@ -31,11 +31,14 @@ import {
     BLOCK_WIDTH_VALUES,
     collectVaultImageFiles,
     extractFileName,
+    extractLowercaseExtension,
     isSafeVaultImagePath,
     isValidNomStringScalar,
 } from "./media_model.js";
 
 export const IMAGE_BLOCK_TAG_NAME = "stratomicon-image-block";
+
+const MAX_SVG_PREVIEW_BYTES = 4 * 1024 * 1024;
 
 /** @type {WeakMap<HTMLElement, ImageBlockHostState>} */
 const BLOCK_STATES = new WeakMap();
@@ -512,19 +515,17 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
             stage.replaceChildren(notice);
         };
 
-        if (typeof pluginContext.thumbnails?.bindImage === "function") {
-            state.loader = pluginContext.thumbnails.bindImage(image, {
-                lazy: true,
-                onError: renderLoadError,
-                onUnsupported: () => {
-                    renderLoadError({ message: `Thumbnail unsupported for ${sourcePath}.` });
-                },
-                preserveAnimation: true,
-                signal: pluginContext.signal ?? null,
-                size: "xl",
-                target: { kind: "vault", relativePath: sourcePath },
-            });
-        } else {
+        const renderUnsupportedPreview = (detailText = "") => {
+            const notice = documentObject.createElement("div");
+            notice.className = "media-block-unsupported";
+            notice.textContent =
+                detailText.length > 0
+                    ? detailText
+                    : `Preview unavailable for ${extractFileName(sourcePath)}. Open file to view.`;
+            stage.replaceChildren(notice);
+        };
+
+        const mountDirectImageLoader = (maxBase64Bytes) => {
             const loader = createManagedImageLoader({
                 files:
                     /** @type {{ files?: Readonly<PluginFilesApi> | null }} */ (pluginContext)
@@ -532,6 +533,7 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
                 globalObject: nom.globalObject ?? globalThis,
                 imageElement: image,
                 log: pluginContext.log ?? null,
+                maxBase64Bytes,
                 onError: () => renderLoadError(null),
                 scope: "lazy",
                 signal: pluginContext.signal ?? null,
@@ -540,6 +542,62 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
             });
             state.loader = loader;
             loader.load(sourcePath);
+        };
+
+        if (extractLowercaseExtension(sourcePath) === ".svg") {
+            const previewsApi =
+                /** @type {{ previews?: Readonly<PluginPreviewsApi> | null }} */ (pluginContext)
+                    .previews ?? null;
+            if (typeof previewsApi?.inspect === "function") {
+                void previewsApi
+                    .inspect({ target: { kind: "vault", relativePath: sourcePath } })
+                    .then((preview) => {
+                        if (
+                            state.disposed ||
+                            state.generation !== renderGeneration ||
+                            pluginContext.signal?.aborted
+                        ) {
+                            return;
+                        }
+                        if (
+                            typeof preview?.sizeBytes === "number" &&
+                            Number.isFinite(preview.sizeBytes) &&
+                            preview.sizeBytes > MAX_SVG_PREVIEW_BYTES
+                        ) {
+                            renderUnsupportedPreview(
+                                `SVG preview skipped (> 4 MiB) for ${extractFileName(sourcePath)}. Open file to view.`
+                            );
+                            return;
+                        }
+                        mountDirectImageLoader(MAX_SVG_PREVIEW_BYTES);
+                    })
+                    .catch((error) => {
+                        if (
+                            state.disposed ||
+                            state.generation !== renderGeneration ||
+                            pluginContext.signal?.aborted
+                        ) {
+                            return;
+                        }
+                        renderLoadError(error);
+                    });
+            } else {
+                mountDirectImageLoader(MAX_SVG_PREVIEW_BYTES);
+            }
+        } else if (typeof pluginContext.thumbnails?.bindImage === "function") {
+            state.loader = pluginContext.thumbnails.bindImage(image, {
+                lazy: true,
+                onError: renderLoadError,
+                onUnsupported: () => {
+                    renderUnsupportedPreview();
+                },
+                preserveAnimation: true,
+                signal: pluginContext.signal ?? null,
+                size: "xl",
+                target: { kind: "vault", relativePath: sourcePath },
+            });
+        } else {
+            mountDirectImageLoader(undefined);
         }
     }
 

@@ -1575,6 +1575,15 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
     font-size: 12px;
 }
 
+.media-block-unsupported {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
 .media-block-editor {
     display: flex;
     flex-direction: column;

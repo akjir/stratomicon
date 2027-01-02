@@ -15,6 +15,7 @@ export const APP_GALLERY_WINDOW_TYPE_ID = "app-gallery:gallery";
 export const APP_MEDIA_IMAGE_BLOCK_DIRECTIVE = "app-media::image";
 export const APP_MEDIA_VIDEO_BLOCK_DIRECTIVE = "app-media::video";
 
+export const MAX_SVG_PREVIEW_BYTES = 4 * 1024 * 1024;
 export const MAX_VAULT_BINARY_BYTES = 32 * 1024 * 1024;
 
 export const GALLERY_GRID_SIZES = Object.freeze(["small", "medium", "large"]);
@@ -727,6 +728,15 @@ export function isImageRelativePath(relativePath) {
  */
 export function isMediaRelativePath(relativePath) {
     return MEDIA_EXTENSIONS.has(extractLowercaseExtension(relativePath));
+}
+
+/**
+ * Returns true when `relativePath` ends with `.svg` (ASCII case-insensitive).
+ * @param {string | null | undefined} relativePath Candidate relative path.
+ * @returns {boolean}
+ */
+export function isSvgRelativePath(relativePath) {
+    return extractLowercaseExtension(relativePath) === ".svg";
 }
 
 /**

@@ -962,7 +962,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-media")
         .expect("bundled optional core app-media plugin must be discovered");
     assert_eq!(app_media.name, "Media");
-    assert_eq!(app_media.version, "0.52.0");
+    assert_eq!(app_media.version, "0.53.0");
     assert_eq!(app_media.origin, PluginOrigin::Core);
     assert!(!app_media.required, "app-media must be optional Core");
     assert!(!app_media.wasm_declared, "app-media must have zero WASM");
@@ -1061,7 +1061,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.23.0");
+    assert_eq!(app_gallery.version, "0.24.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-media".to_owned()]);

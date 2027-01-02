@@ -270,11 +270,19 @@ impl CoreBridge {
         let started = Instant::now();
         let outcome = (|| -> Result<ThumbnailResolution, CoreBridgeError> {
             let bucket = parse_thumbnail_bucket(bucket_name)?;
-            let (job, runtime) = self.read_core("prepare_vault_thumbnail", |core| {
-                let prepared =
-                    core.prepare_vault_thumbnail(relative_path, bucket, caller_plugin_id)?;
-                Ok((prepared, core.thumbnail_runtime()))
+            let prepared = self.read_core("prepare_vault_thumbnail", |core| {
+                match core.prepare_vault_thumbnail(relative_path, bucket, caller_plugin_id) {
+                    Ok(job) => Ok(Some((job, core.thumbnail_runtime()))),
+                    Err(CoreError::ThumbnailUnsupportedType) => Ok(None),
+                    Err(error) => Err(error),
+                }
             })?;
+            let Some((job, runtime)) = prepared else {
+                return Ok(ThumbnailResolution::Unsupported {
+                    animated: false,
+                    mime_type: unsupported_thumbnail_mime_for_path(relative_path),
+                });
+            };
             let resolution = runtime.execute_job(&job)?;
             self.verify_thumbnail_vault_epoch(job.vault_epoch)?;
             Ok(resolution)
@@ -285,7 +293,8 @@ impl CoreBridge {
         outcome
     }
 
-    /// Records a sanitized `thumbnail.failed` warning for vault thumbnail failures.
+    /// Records a sanitized `thumbnail.failed` warning for operational vault thumbnail failures,
+    /// skipping clean `thumbnail_unsupported_type` outcomes.
     fn log_vault_thumbnail_failure(
         &self,
         bucket_name: &str,
@@ -293,6 +302,12 @@ impl CoreBridge {
         error: &CoreBridgeError,
         started: Instant,
     ) {
+        if matches!(
+            error,
+            CoreBridgeError::Core(CoreError::ThumbnailUnsupportedType)
+        ) {
+            return;
+        }
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let _ = self.log_event_lazy(
             LogLevel::Warn,
@@ -321,10 +336,19 @@ impl CoreBridge {
         is_head: bool,
     ) -> Result<ConditionalThumbnailResponse, CoreBridgeError> {
         let bucket = parse_thumbnail_bucket(bucket_name)?;
-        let (job, runtime) = self.read_core("prepare_vault_thumbnail", |core| {
-            let prepared = core.prepare_vault_thumbnail(relative_path, bucket, None)?;
-            Ok((prepared, core.thumbnail_runtime()))
+        let prepared = self.read_core("prepare_vault_thumbnail", |core| {
+            match core.prepare_vault_thumbnail(relative_path, bucket, None) {
+                Ok(job) => Ok(Some((job, core.thumbnail_runtime()))),
+                Err(CoreError::ThumbnailUnsupportedType) => Ok(None),
+                Err(error) => Err(error),
+            }
         })?;
+        let Some((job, runtime)) = prepared else {
+            return Ok(ConditionalThumbnailResponse::Unsupported {
+                animated: false,
+                mime_type: unsupported_thumbnail_mime_for_path(relative_path),
+            });
+        };
         if let Some(etag) = try_match_conditional_thumbnail_etag(&job, &runtime, if_none_match) {
             self.verify_thumbnail_vault_epoch(job.vault_epoch)?;
             return Ok(ConditionalThumbnailResponse::NotModified { etag });
@@ -602,4 +626,16 @@ fn try_match_conditional_thumbnail_etag(
         &provider_version,
     );
     if_none_match_matches(if_none_match, &etag).then_some(etag)
+}
+
+/// Returns the canonical MIME label for a vault path short-circuited as thumbnail-unsupported.
+fn unsupported_thumbnail_mime_for_path(relative_path: &str) -> String {
+    match Path::new(relative_path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    {
+        Some(extension) if extension.eq_ignore_ascii_case("svg") => "image/svg+xml".to_owned(),
+        Some(extension) if extension.eq_ignore_ascii_case("nom") => "text/plain".to_owned(),
+        _ => "application/octet-stream".to_owned(),
+    }
 }

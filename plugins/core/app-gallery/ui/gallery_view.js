@@ -45,6 +45,7 @@ const EVENT_REFRESH_DEBOUNCE_MS = 120;
 const GALLERY_GRID_SIZE_SET = new Set(GALLERY_GRID_SIZES);
 const GALLERY_MEDIA_TYPE_SET = new Set(GALLERY_MEDIA_TYPE_FILTERS);
 const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
+const MEDIA_URL_POOL_MAX_ENTRIES = 32;
 const POOL_MAX_CONCURRENT = 4;
 const POOL_MAX_ENTRIES = 96;
 const SEARCH_DEBOUNCE_MS = 120;
@@ -80,6 +81,7 @@ const SEARCH_DEBOUNCE_MS = 120;
  *   lastFilteredPaths: Array<string>,
  *   lastRenderedHeaderToolbarState: boolean | null,
  *   mediaType: "all" | "images" | "videos",
+ *   mediaUrlPool: Readonly<PluginMediaUrlPool> | null,
  *   scope: {
  *     add: (disposer: (() => void) | null | undefined) => () => void,
  *     dispose: () => void,
@@ -420,6 +422,7 @@ export function createGalleryWorkspaceController(options) {
             dimensionsByPath.clear();
             clearGalleryThumbnailCache();
             for (const pane of openWindows.values()) {
+                pane.mediaUrlPool?.trimMemory();
                 pane.thumbnailPool?.trimMemory();
             }
         }
@@ -1376,6 +1379,8 @@ export function createGalleryWorkspaceController(options) {
         }
         pane.lastRenderedHeaderToolbarState = null;
         pane.toolbarToggleButton = null;
+        pane.mediaUrlPool?.dispose();
+        pane.mediaUrlPool = null;
         pane.thumbnailPool?.dispose();
         pane.thumbnailPool = null;
         pane.container.classList?.remove("app-gallery-drop-active");
@@ -1429,6 +1434,7 @@ export function createGalleryWorkspaceController(options) {
             mediaType: GALLERY_MEDIA_TYPE_SET.has(/** @type {any} */ (saved?.mediaType))
                 ? /** @type {"all" | "images" | "videos"} */ (saved.mediaType)
                 : "all",
+            mediaUrlPool: null,
             scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
             searchDebounceTimerId: null,
             searchQuery: typeof saved?.searchQuery === "string" ? saved.searchQuery : "",
@@ -1471,6 +1477,13 @@ export function createGalleryWorkspaceController(options) {
             cleanupPane(existingPane);
         }
         openWindows.set(windowId, pane);
+        pane.mediaUrlPool =
+            typeof filesApi?.createMediaUrlPool === "function"
+                ? filesApi.createMediaUrlPool({
+                      maxEntries: MEDIA_URL_POOL_MAX_ENTRIES,
+                      signal: pane.scope.signal,
+                  })
+                : null;
 
         pane.surface = createGalleryGridSurface({
             container,
@@ -1485,6 +1498,7 @@ export function createGalleryWorkspaceController(options) {
             gridSize: pane.gridSize,
             isTileHidden: () => pane.isTileHidden,
             mediaType: pane.mediaType,
+            mediaUrlPool: pane.mediaUrlPool,
             onBatchCopy: () => {
                 void copyOrCutGalleryImage(actionDeps, getSelectedEntriesOrdered(pane), "copy");
             },
@@ -1917,6 +1931,7 @@ export function createGalleryWorkspaceController(options) {
             needsCacheBustOnNextOpen = false;
             for (const pane of openWindows.values()) {
                 clearPaneSearchTimer(pane);
+                pane.mediaUrlPool?.trimMemory();
                 pane.thumbnailPool?.trimMemory();
                 pane.activeFolder = null;
                 pane.activeFormat = null;
@@ -2177,6 +2192,7 @@ export function createGalleryWorkspaceController(options) {
         trimMemory() {
             for (const pane of openWindows.values()) {
                 pane.filteredCache = null;
+                pane.mediaUrlPool?.trimMemory();
                 pane.thumbnailPool?.trimMemory();
                 if (pane.isTileHidden) {
                     pane.surface?.trimMemory();

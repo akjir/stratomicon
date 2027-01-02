@@ -65,6 +65,7 @@ const VIRTUAL_OVERSCAN_ROWS = 1;
  *   gridSize: "small" | "medium" | "large",
  *   isTileHidden: () => boolean,
  *   mediaType?: "all" | "images" | "videos",
+ *   mediaUrlPool?: Readonly<PluginMediaUrlPool> | null,
  *   onBatchCopy?: () => void,
  *   onBatchCut?: () => void,
  *   onBatchDelete?: () => void,
@@ -108,6 +109,7 @@ export function createGalleryGridSurface(options) {
         getTagsForPath,
         globalObject,
         isTileHidden,
+        mediaUrlPool = null,
         onBatchCopy,
         onBatchCut,
         onBatchDelete,
@@ -422,8 +424,46 @@ export function createGalleryGridSurface(options) {
         }
     };
 
-    const createCardLoader = (entry, card, image, posterFallback, useIntersectionRestoreGate) => {
+    const createCardLoader = (
+        entry,
+        card,
+        thumbBox,
+        image,
+        posterFallback,
+        useIntersectionRestoreGate
+    ) => {
         const isVideo = getMediaKind(entry.relativePath) === "video";
+        const formatBadgeText = getMediaFormatBadge(entry.relativePath);
+        /** @type {HTMLElement | null} */
+        let unsupportedFallback = null;
+
+        const showUnsupportedFallback = () => {
+            card.removeAttribute("data-thumbnail-error");
+            card.setAttribute("data-thumbnail-unsupported", "true");
+            image.hidden = true;
+            if (unsupportedFallback === null) {
+                unsupportedFallback = documentObject.createElement("div");
+                unsupportedFallback.className = "app-gallery-unsupported-poster";
+                unsupportedFallback.setAttribute("data-unsupported-poster", "");
+                const icon = createUnsupportedImageIcon(documentObject, uiDom);
+                const formatLabel = documentObject.createElement("span");
+                formatLabel.className = "app-gallery-unsupported-poster-format";
+                formatLabel.textContent = formatBadgeText;
+                unsupportedFallback.append(icon, formatLabel);
+                thumbBox.appendChild(unsupportedFallback);
+            }
+            unsupportedFallback.hidden = false;
+        };
+
+        const hideUnsupportedFallback = () => {
+            if (unsupportedFallback === null) {
+                return;
+            }
+            card.removeAttribute("data-thumbnail-unsupported");
+            unsupportedFallback.hidden = true;
+            image.hidden = false;
+        };
+
         /** @type {ReturnType<typeof createManagedGalleryLoader>} */
         let loader;
         loader = createManagedGalleryLoader({
@@ -432,13 +472,17 @@ export function createGalleryGridSurface(options) {
                 !isTileHidden() &&
                 activeLoaders.has(loader) &&
                 (!useIntersectionRestoreGate || intersectingLoaders.has(loader)),
+            files: context.files ?? null,
             globalObject,
             imageElement: image,
+            log: context.log ?? null,
+            mediaUrlPool,
             onError: (message, code) => {
                 if (isVideo) {
                     showVideoPosterFallback(card, image, posterFallback, "");
                     return;
                 }
+                hideUnsupportedFallback();
                 card.setAttribute("data-thumbnail-error", code || "failed");
                 card.title = message;
             },
@@ -446,6 +490,8 @@ export function createGalleryGridSurface(options) {
                 card.removeAttribute("data-thumbnail-error");
                 if (isVideo) {
                     hideVideoPosterFallback(card, image, posterFallback);
+                } else {
+                    hideUnsupportedFallback();
                 }
                 if (animated) {
                     card.setAttribute("data-thumbnail-animated", "true");
@@ -458,7 +504,7 @@ export function createGalleryGridSurface(options) {
                 if (isVideo) {
                     showVideoPosterFallback(card, image, posterFallback, "");
                 } else {
-                    card.setAttribute("data-thumbnail-error", "unsupported");
+                    showUnsupportedFallback();
                 }
             },
             size: activeBucket,
@@ -601,6 +647,7 @@ export function createGalleryGridSurface(options) {
                 const loader = createCardLoader(
                     entry,
                     built.card,
+                    built.thumbBox,
                     built.image,
                     built.posterFallback,
                     false
@@ -618,6 +665,7 @@ export function createGalleryGridSurface(options) {
                 });
                 loader.load(entry.relativePath, {
                     cacheBustToken: getCacheBustToken(entry.relativePath),
+                    sizeBytes: entry.sizeBytes,
                 });
                 return built.card;
             },
@@ -814,13 +862,17 @@ export function createGalleryGridSurface(options) {
                             mountedRecord.loader = createCardLoader(
                                 entry,
                                 built.card,
+                                built.thumbBox,
                                 built.image,
                                 built.posterFallback,
                                 true
                             );
                         }
                         intersectingLoaders.add(mountedRecord.loader);
-                        mountedRecord.loader.load(entry.relativePath, { cacheBustToken });
+                        mountedRecord.loader.load(entry.relativePath, {
+                            cacheBustToken,
+                            sizeBytes: entry.sizeBytes,
+                        });
                     },
                     leave: () => {
                         if (mountedRecord.loader !== null) {
@@ -835,11 +887,15 @@ export function createGalleryGridSurface(options) {
                 mountedRecord.loader = createCardLoader(
                     entry,
                     built.card,
+                    built.thumbBox,
                     built.image,
                     built.posterFallback,
                     false
                 );
-                mountedRecord.loader.load(entry.relativePath, { cacheBustToken });
+                mountedRecord.loader.load(entry.relativePath, {
+                    cacheBustToken,
+                    sizeBytes: entry.sizeBytes,
+                });
                 eagerLoadedCount += 1;
             }
             fragment.appendChild(built.card);
@@ -1083,6 +1139,7 @@ export function createGalleryGridSurface(options) {
             for (const loader of [...activeLoaders]) {
                 loader.trimMemory();
             }
+            mediaUrlPool?.trimMemory();
             thumbnailPool?.trimMemory();
         },
         updateItems(filteredMedia, totalMediaCount, updateOptions = {}) {
@@ -1204,7 +1261,7 @@ function buildFallbackToolbar(documentObject, children) {
  *   tags?: ReadonlyArray<string>,
  *   uiDom?: Readonly<StratomiconUiDomApi> | null,
  * }} options Card options.
- * @returns {{ card: HTMLDivElement, image: HTMLImageElement, posterFallback: HTMLDivElement | null }}
+ * @returns {{ card: HTMLDivElement, image: HTMLImageElement, posterFallback: HTMLDivElement | null, thumbBox: HTMLDivElement }}
  */
 function buildGalleryCardElement(options) {
     const { documentObject, entry, isSelected, tags = [], uiDom = null } = options;
@@ -1281,7 +1338,7 @@ function buildGalleryCardElement(options) {
     card.append(thumbBox, footer);
     updateCardTagPill(documentObject, card, tags);
 
-    return { card, image, posterFallback };
+    return { card, image, posterFallback, thumbBox };
 }
 
 /**
@@ -1558,6 +1615,28 @@ function createPlayTriangleIcon(documentObject, uiDom) {
         });
     }
     return createSafeSvgFallback(documentObject, shapes, "app-gallery-video-badge-icon");
+}
+
+/**
+ * Creates a monochrome SVG image placeholder icon for unsupported non-video formats.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiDomApi> | null} uiDom Optional UI DOM helpers.
+ * @returns {Element}
+ */
+function createUnsupportedImageIcon(documentObject, uiDom) {
+    /** @type {ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>} */
+    const shapes = [
+        ["rect", { height: "18", rx: "2", width: "18", x: "3", y: "3" }],
+        ["circle", { cx: "8.5", cy: "8.5", r: "1.5" }],
+        ["polyline", { points: "21 15 16 10 5 21" }],
+    ];
+    if (typeof uiDom?.createSvgIcon === "function") {
+        return uiDom.createSvgIcon(documentObject, shapes, {
+            className: "app-gallery-unsupported-poster-icon",
+            size: "md",
+        });
+    }
+    return createSafeSvgFallback(documentObject, shapes, "app-gallery-unsupported-poster-icon");
 }
 
 /**

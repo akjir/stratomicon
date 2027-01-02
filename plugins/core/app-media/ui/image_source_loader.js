@@ -81,6 +81,7 @@ export function clearImagePreviewCache() {
  *   globalObject?: StratomiconGlobalObject,
  *   imageElement: HTMLImageElement,
  *   log?: Readonly<PluginLogApi> | null,
+ *   maxBase64Bytes?: number,
  *   mediaUrlPool?: Readonly<PluginMediaUrlPool> | null,
  *   onError?: (message: string) => void,
  *   onLoaded?: (metrics: { naturalHeight: number, naturalWidth: number }) => void,
@@ -96,6 +97,12 @@ export function createManagedImageLoader(options) {
     const globalObject = options.globalObject ?? globalThis;
     const imageElement = options.imageElement;
     const log = options.log ?? null;
+    const maxBase64Bytes =
+        typeof options.maxBase64Bytes === "number" &&
+        Number.isFinite(options.maxBase64Bytes) &&
+        options.maxBase64Bytes > 0
+            ? Math.min(MAX_MEDIA_BASE64_BYTES, Math.floor(options.maxBase64Bytes))
+            : MAX_MEDIA_BASE64_BYTES;
     const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
     const scope = options.scope === "workspace" ? "workspace" : "lazy";
     const skipProbe = Boolean(options.skipProbe);
@@ -398,7 +405,12 @@ export function createManagedImageLoader(options) {
             source.kind === "system" ? source.mimeType : null,
             pathCandidate
         );
-        const safePoolSource = buildSafeImagePoolSource(source, pathCandidate, globalObject);
+        const safePoolSource = buildSafeImagePoolSource(
+            source,
+            pathCandidate,
+            globalObject,
+            maxBase64Bytes
+        );
         const handle = forceBlobFallback
             ? await mediaPool.acquireBlobFallback(safePoolSource, { mimeType: fallbackMimeType })
             : await mediaPool.acquire(safePoolSource, {
@@ -443,18 +455,18 @@ export function createManagedImageLoader(options) {
             source.kind === "system"
                 ? source.fileName || source.displayPath || ""
                 : source.relativePath;
-        if (!isWithinBase64ByteCap(rawBase64, MAX_MEDIA_BASE64_BYTES)) {
+        if (!isWithinBase64ByteCap(rawBase64, maxBase64Bytes)) {
             emitMediaLog(
                 log,
                 "warn",
                 "media.image_fallback_limit",
                 {
                     extension: extractLowercaseExtension(pathCandidate) || ".image",
-                    limitBytes: MAX_MEDIA_BASE64_BYTES,
+                    limitBytes: maxBase64Bytes,
                     reason: "base64_length_exceeded",
                     sourceKind: source.kind,
                 },
-                "Skipped Base64 Blob fallback because image payload exceeds 32 MiB limit."
+                "Skipped Base64 Blob fallback because image payload exceeds byte limit."
             );
             emitLoadError(source, "fallback_size_limit");
             return;
@@ -466,6 +478,7 @@ export function createManagedImageLoader(options) {
         const createObjectURL = urlBridge?.createObjectURL;
         if (
             bytes === null ||
+            bytes.byteLength > maxBase64Bytes ||
             typeof BlobCtor !== "function" ||
             typeof createObjectURL !== "function"
         ) {
@@ -705,9 +718,15 @@ export function trimAllImageMemory(scope = null) {
  * @param {ManagedImageSource} source Normalized image source.
  * @param {string} pathCandidate File path or filename for extension correlation.
  * @param {StratomiconGlobalObject} globalObject Realm providing `atob`.
+ * @param {number} [maxBase64Bytes] Maximum decoded binary byte ceiling.
  * @returns {PluginMediaUrlSource}
  */
-function buildSafeImagePoolSource(source, pathCandidate, globalObject) {
+function buildSafeImagePoolSource(
+    source,
+    pathCandidate,
+    globalObject,
+    maxBase64Bytes = MAX_MEDIA_BASE64_BYTES
+) {
     const validateDecodedBytes = (bytes, payloadMime) =>
         resolveSafeMediaBlobMime(
             "image",
@@ -718,7 +737,7 @@ function buildSafeImagePoolSource(source, pathCandidate, globalObject) {
     if (source.kind !== "system") {
         return {
             kind: "vault",
-            maxBase64Bytes: MAX_MEDIA_BASE64_BYTES,
+            maxBase64Bytes,
             mimeType: resolveSafeMediaBlobMime("image", null, pathCandidate),
             relativePath: source.relativePath,
             validateDecodedBytes,
@@ -730,7 +749,7 @@ function buildSafeImagePoolSource(source, pathCandidate, globalObject) {
         fileName: source.fileName,
         fileUrl: source.fileUrl,
         kind: "system",
-        maxBase64Bytes: MAX_MEDIA_BASE64_BYTES,
+        maxBase64Bytes,
         mimeType: safeInitialMime,
         readBase64:
             typeof source.readBase64 === "function"
@@ -740,7 +759,7 @@ function buildSafeImagePoolSource(source, pathCandidate, globalObject) {
                           !payload ||
                           typeof payload.bytesBase64 !== "string" ||
                           payload.bytesBase64.length === 0 ||
-                          !isWithinBase64ByteCap(payload.bytesBase64, MAX_MEDIA_BASE64_BYTES)
+                          !isWithinBase64ByteCap(payload.bytesBase64, maxBase64Bytes)
                       ) {
                           return null;
                       }

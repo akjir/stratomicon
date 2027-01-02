@@ -229,7 +229,7 @@ Shared central visual thumbnail and structured preview service (`ADR-0004`, `STR
 
 | Error Code | HTTP | Meaning & Expected UI Handling |
 | :--- | :---: | :--- |
-| `status: "unsupported"` / `thumbnail_unsupported_type` | `422` | No WASM provider or OS thumbnailer; render static filetype icon. |
+| `status: "unsupported"` / `thumbnail_unsupported_type` | `422` | No WASM provider or OS thumbnailer (OS backends strictly block `image/svg+xml`); render neutral filetype placeholder (Core UIs may render `<= 4 MiB` vault `.svg` directly in sandboxed `<img>` with local URL allowlisting and `<svg>` magic validation on Blob fallback). |
 | `thumbnail_os_backend_unavailable` / `thumbnail_os_backend_failed` | `503` / `502` | OS backend unavailable or failed; show error state (never fall back to raw bytes). |
 | `thumbnail_provider_failed` / `thumbnail_invalid_output` | `502` | WASM provider failed or produced invalid/oversized PNG (`> 2 MiB` `sm`/`md`/`lg`, `> 4 MiB` `xl`). |
 | `thumbnail_timeout` / `thumbnail_too_large` | `504` / `413` | Wall-clock timeout (offer retry) or source exceeds `thumbnails.max_source_file_mb` (default `50 MB`). |

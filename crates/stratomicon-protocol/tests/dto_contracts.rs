@@ -20,11 +20,12 @@ use stratomicon_core::{
     SyncConflictReport, SyncCycleSummary, SyncStatusSnapshot, VaultFileChangeKind,
 };
 use stratomicon_protocol::{
-    build_server_status, ActiveSchemaDto, ConflictKindDto, CoreBridge, CoreBridgeError,
-    CoreEventDto, CoreEventEnvelopeDto, CreateEntityRequestDto, DeletionResolutionDto,
-    ErrorEnvelopeDto, LogSnapshotDto, RuntimeStatusDto, SettingsScopeDto, SettingsSetRequestDto,
-    SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto, TestWebDavConnectionRequestDto,
-    WorkspaceStateBatchUpdateDto, WorkspaceStatePayloadDto,
+    build_server_status, ActiveSchemaDto, ConditionalThumbnailResponse, ConflictKindDto,
+    CoreBridge, CoreBridgeError, CoreEventDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
+    DeletionResolutionDto, ErrorEnvelopeDto, LogSnapshotDto, RuntimeStatusDto, SettingsScopeDto,
+    SettingsSetRequestDto, SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto,
+    TestWebDavConnectionRequestDto, ThumbnailResolutionDto, WorkspaceStateBatchUpdateDto,
+    WorkspaceStatePayloadDto,
 };
 
 #[test]
@@ -1224,5 +1225,132 @@ fn plugin_descriptor_dto_serializes_dev_mode_and_dev_trust_active_and_reloads() 
         Some(initial_sha.as_str())
     );
 
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn svg_and_nom_thumbnails_return_clean_unsupported_without_logging_failure() {
+    let temp_root = unique_test_dir("svg-thumb-unsupported").expect("create temp dir");
+    let vault_dir = temp_root.join("vault");
+    fs::create_dir_all(vault_dir.join("diagrams")).expect("create diagrams dir");
+    fs::write(
+        vault_dir.join("diagrams").join("arch.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"24\"></svg>",
+    )
+    .expect("write svg fixture");
+    fs::write(
+        vault_dir.join("notes.nom"),
+        b"NOM 1.0.0\n\ndocument 1aBcDeFg01 2026-12-30T00:00:00Z {\n}\n",
+    )
+    .expect("write nom fixture");
+
+    let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+    let logging_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
+        name: "logging".to_owned(),
+    };
+    let _ = bridge
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "enabled".to_owned(),
+            scope: logging_scope.clone(),
+            value: json!(true),
+        })
+        .expect("enable logging");
+    let _ = bridge
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "level".to_owned(),
+            scope: logging_scope,
+            value: json!("debug"),
+        })
+        .expect("set debug level");
+    let _ = bridge
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+        .expect("open temp vault for svg thumbnail test");
+
+    let svg_rpc = bridge
+        .get_vault_thumbnail("diagrams/arch.svg", "md")
+        .expect("svg rpc thumbnail returns clean unsupported status");
+    assert!(
+        matches!(
+            svg_rpc,
+            ThumbnailResolutionDto::Unsupported {
+                animated: false,
+                ref mime_type,
+            } if mime_type == "image/svg+xml"
+        ),
+        "expected clean Unsupported(image/svg+xml) from get_vault_thumbnail"
+    );
+
+    let svg_get = bridge
+        .resolve_vault_thumbnail_conditional("diagrams/arch.svg", "md", None)
+        .expect("svg conditional GET returns clean unsupported status");
+    assert!(
+        matches!(
+            svg_get,
+            ConditionalThumbnailResponse::Unsupported {
+                animated: false,
+                ref mime_type,
+            } if mime_type == "image/svg+xml"
+        ),
+        "expected clean ConditionalThumbnailResponse::Unsupported for svg GET"
+    );
+
+    let svg_head = bridge
+        .head_vault_thumbnail_conditional("diagrams/arch.svg", "md", None)
+        .expect("svg conditional HEAD returns clean unsupported status");
+    assert!(
+        matches!(
+            svg_head,
+            ConditionalThumbnailResponse::Unsupported {
+                animated: false,
+                ref mime_type,
+            } if mime_type == "image/svg+xml"
+        ),
+        "expected clean ConditionalThumbnailResponse::Unsupported for svg HEAD"
+    );
+
+    let nom_rpc = bridge
+        .get_vault_thumbnail("notes.nom", "md")
+        .expect("nom rpc thumbnail returns clean unsupported status");
+    assert!(
+        matches!(
+            nom_rpc,
+            ThumbnailResolutionDto::Unsupported {
+                animated: false,
+                ..
+            }
+        ),
+        "expected clean Unsupported for .nom thumbnail"
+    );
+
+    let logs_before_error = bridge.get_logs().expect("read logs before real error");
+    assert!(
+        !logs_before_error
+            .lines
+            .iter()
+            .any(|line| line.event.as_deref() == Some("thumbnail.failed")),
+        "clean unsupported SVG/.nom thumbnails must not log WARN thumbnail.failed"
+    );
+
+    let missing_err = bridge.get_vault_thumbnail("missing.png", "md");
+    assert!(
+        missing_err.is_err(),
+        "missing file must still fail strictly"
+    );
+    let logs_after_error = bridge.get_logs().expect("read logs after real error");
+    assert!(
+        logs_after_error
+            .lines
+            .iter()
+            .any(|line| line.event.as_deref() == Some("thumbnail.failed")
+                && line.level == Some("warn")),
+        "operational thumbnail failures must still log WARN thumbnail.failed"
+    );
+
+    let _ = bridge.close_vault();
     let _ = fs::remove_dir_all(&temp_root);
 }

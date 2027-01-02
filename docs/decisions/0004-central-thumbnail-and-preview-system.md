@@ -28,8 +28,9 @@ Previously, `app-gallery` and `app-media` duplicated ~1,000 lines of `<canvas>` 
   - **Windows:** One warm hidden PowerShell `STA` worker over framed JSON stdin/stdout invoking native `IShellItemImageFactory` (`SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY`).
   - **Android:** Tracked Kotlin Tauri v2 overlay (`platforms/android/ThumbnailPlugin.kt`, `register_android_plugin`) using native `ImageDecoder`/`BitmapFactory`, `PdfRenderer`, and `MediaMetadataRetriever`.
 
-### 2.2 Strict Error Propagation & Native Animation
-- Unhandled file types return `status: "unsupported"` (HTTP `422` / `thumbnail_unsupported_type`) so UIs show file-type icons.
+### 2.2 Strict Error Propagation, Bounded SVG Previews, & Native Animation
+- Unhandled file types (including `image/svg+xml` without a WASM provider, because OS thumbnailers are strictly blocked from unsandboxed SVG parsing) return clean `status: "unsupported"` (HTTP `422` / `thumbnail_unsupported_type`, never logged as `thumbnail.failed`) so UIs show neutral monochrome format placeholders instead of error boxes.
+- Bounded vault `.svg` previews (`<= 4 MiB`) in `app-gallery` and resting `app-media::image` blocks MAY render directly inside `<img>` over the sandboxed raw vault route (`Content-Security-Policy: sandbox; default-src 'none'`, `X-Content-Type-Options: nosniff`) with local URL allowlisting and `<svg>` magic-byte verification on Base64 `Blob` fallback; SVGs exceeding `4 MiB` show the neutral unsupported placeholder in preview grids while full viewing (`app-media:viewer`) loads them directly.
 - Operational errors (`thumbnail_os_backend_unavailable` `503`, `thumbnail_os_backend_failed` `502`, `thumbnail_provider_failed` `502`, `thumbnail_timeout` `504`, `thumbnail_invalid_output` `502`, `thumbnail_too_large` `413`) propagate strictly (`X-Stratomicon-Error-Code`). Callers MUST NOT fall back silently to `<canvas>` or raw bytes.
 - `stratomicon-library::thumbnail` detects multi-frame headers (`GIF87a`/`GIF89a`, `WebP` `ANIM`/`VP8X`, `APNG` `acTL`) and sets `animated: true`. With `preserveAnimation: true` (within byte caps), `context.thumbnails` streams validated native rasters (`image/gif`, `image/webp`, `image/png`, `image/apng` only; NEVER SVG/HTML). Full-res viewing (`app-media:viewer`) loads source files directly.
 

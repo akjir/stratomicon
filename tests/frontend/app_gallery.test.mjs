@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createPluginSettingsWatcher } from "../../frontend/shared/plugin_config_watch.js";
+import { createPluginMediaUrlPool } from "../../frontend/shared/plugin_media_urls.js";
 import { createManagedThumbnailPool } from "../../frontend/shared/plugin_thumbnail_pool.js";
 import { createPluginVaultWatcher } from "../../frontend/shared/plugin_vault_watch.js";
 import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
@@ -3455,6 +3456,244 @@ test("app-gallery recognizes .mpg, .mpeg, .avi, .mov, .3gp, and .rm videos and k
     assert.equal(EXTENSION_BY_VIDEO_MIME["application/vnd.rn-realmedia"], ".rm");
     assert.equal(EXTENSION_BY_VIDEO_MIME["video/vnd.rn-realvideo"], ".rm");
     assert.equal(getMediaKind("clips/unknown", "application/vnd.rn-realmedia"), "video");
+});
+
+test("app-gallery renders bounded direct sandboxed SVG previews, enforces magic-byte Blob fallback, and shows neutral placeholders for oversized SVG and unsupported formats", async (t) => {
+    const validSvgText =
+        '<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"></svg>';
+    const validSvgBase64 = encodeUint8ArrayToBase64(new TextEncoder().encode(validSvgText));
+    const disguisedHtmlBase64 = encodeUint8ArrayToBase64(
+        new TextEncoder().encode("<!doctype html><html><script>alert(1)</script></html>")
+    );
+    const entries = [
+        makeImageEntry("diagrams/layer_architecture.svg", 1024, 3000),
+        makeImageEntry("diagrams/UPPERCASE.SVG", 2048, 3100),
+        makeImageEntry("diagrams/disguised.svg", 512, 3200),
+        makeImageEntry("diagrams/oversized.svg", 5 * 1024 * 1024, 3300),
+        makeImageEntry("assets/unsupported.avif", 4096, 3400),
+        makeImageEntry("assets/broken.png", 4096, 3500),
+    ];
+    const harness = createFakeGalleryShellHarness(entries);
+    harness.context.ui = STRATOMICON_UI;
+    const warnLogs = [];
+    harness.context.log = {
+        warn(event, fields, message) {
+            warnLogs.push({ event, fields, message });
+        },
+    };
+
+    const createdBlobUrls = [];
+    const revokedBlobUrls = [];
+    let blobSeq = 0;
+    harness.context.globalObject.URL = {
+        createObjectURL(blob) {
+            blobSeq += 1;
+            const url = `blob:gallery-svg-${blobSeq}`;
+            createdBlobUrls.push({ type: blob.type, url });
+            return url;
+        },
+        revokeObjectURL(url) {
+            revokedBlobUrls.push(url);
+        },
+    };
+    harness.context.transport.readVaultFileBase64 = async (relativePath) => {
+        if (relativePath === "diagrams/disguised.svg") {
+            return {
+                bytesBase64: disguisedHtmlBase64,
+                mimeType: "image/svg+xml",
+                relativePath,
+                sizeBytes: 64,
+            };
+        }
+        return {
+            bytesBase64: validSvgBase64,
+            mimeType: "image/svg+xml",
+            relativePath,
+            sizeBytes: validSvgText.length,
+        };
+    };
+    harness.context.files.createMediaUrlPool = (poolOptions = {}) =>
+        createPluginMediaUrlPool({
+            globalObject: harness.context.globalObject,
+            poolOptions,
+            readVaultFileBase64: (relativePath) =>
+                harness.context.transport.readVaultFileBase64(relativePath),
+            resolveVaultFileUrl: (relativePath) =>
+                harness.context.transport.resolveVaultFileUrl(relativePath),
+        });
+
+    const requestedThumbPaths = [];
+    const origThumbRequest = harness.context.thumbnails.request;
+    harness.context.thumbnails.request = async (reqOptions) => {
+        const relPath = String(reqOptions?.target?.relativePath ?? "");
+        requestedThumbPaths.push(relPath);
+        if (relPath === "assets/unsupported.avif") {
+            return {
+                animated: false,
+                mimeType: "image/avif",
+                status: "unsupported",
+            };
+        }
+        if (relPath === "assets/broken.png") {
+            const error = new Error("OS thumbnailer failed.");
+            error.code = "thumbnail_os_backend_failed";
+            throw error;
+        }
+        return origThumbRequest(reqOptions);
+    };
+
+    const handle = await activateAppGallery(harness.context);
+    t.after(() => {
+        handle.dispose();
+        disposePluginRuntime();
+    });
+
+    const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
+    const winShell = harness.createWindowShell();
+    const unmount = harness.getRegisteredWindowType().mount({
+        container,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-svg-preview",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    const scrollContainer = container.querySelector(".app-gallery-scroll");
+    if (scrollContainer !== null) {
+        scrollContainer.clientWidth = 800;
+        scrollContainer.clientHeight = 800;
+        scrollContainer.dispatchEvent({ type: "scroll" });
+        await flushMicrotasks();
+    }
+
+    // 1. Bounded .svg (lowercase and uppercase) loads direct sandboxed URL without hitting context.thumbnails or painting red error.
+    assert.equal(
+        requestedThumbPaths.some((path) => path.toLowerCase().endsWith(".svg")),
+        false,
+        "SVG cards must not hit OS thumbnail service"
+    );
+    const svgCard = container.querySelector('[data-relative-path="diagrams/layer_architecture.svg"]');
+    assert.equal(svgCard !== null, true);
+    const svgImg = svgCard.querySelector("img.app-gallery-card-img");
+    assert.equal(svgImg !== null, true);
+    assert.equal(
+        svgImg.src,
+        "stratomicon-plugin://localhost/vault/diagrams/layer_architecture.svg"
+    );
+    assert.equal(svgImg.getAttribute("data-thumbnail-provider"), "direct:svg");
+    assert.equal(svgImg.getAttribute("data-thumbnail-state"), "ready");
+    assert.equal(svgCard.getAttribute("data-thumbnail-error"), null);
+    assert.equal(svgCard.getAttribute("data-thumbnail-unsupported"), null);
+
+    const upperSvgCard = container.querySelector('[data-relative-path="diagrams/UPPERCASE.SVG"]');
+    assert.equal(upperSvgCard !== null, true);
+    const upperSvgImg = upperSvgCard.querySelector("img.app-gallery-card-img");
+    assert.equal(
+        upperSvgImg?.src,
+        "stratomicon-plugin://localhost/vault/diagrams/UPPERCASE.SVG"
+    );
+    assert.equal(upperSvgImg?.getAttribute("data-thumbnail-provider"), "direct:svg");
+
+    // 2. Direct-URL error on a valid .svg falls back once to validated image/svg+xml Blob URL.
+    svgImg.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+    assert.equal(createdBlobUrls.length, 1);
+    assert.equal(createdBlobUrls[0].type, "image/svg+xml");
+    assert.equal(svgImg.src, createdBlobUrls[0].url);
+    assert.equal(svgCard.getAttribute("data-thumbnail-error"), null);
+
+    // 3. Direct-URL error on disguised HTML renamed .svg blocks image/svg+xml Blob creation and reports error.
+    const disguisedCard = container.querySelector('[data-relative-path="diagrams/disguised.svg"]');
+    const disguisedImg = disguisedCard?.querySelector("img.app-gallery-card-img");
+    assert.equal(disguisedImg !== null && disguisedImg !== undefined, true);
+    disguisedImg.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+    assert.equal(
+        createdBlobUrls.length,
+        1,
+        "disguised HTML payload must never mint an image/svg+xml Blob URL"
+    );
+    assert.equal(
+        disguisedCard.getAttribute("data-thumbnail-error") !== null,
+        true,
+        "invalid SVG payload must surface an explicit thumbnail error"
+    );
+    assert.equal(disguisedImg.getAttribute("src"), null);
+    assert.equal(
+        warnLogs.some(
+            (entry) =>
+                entry.event === "gallery.svg_preview_blocked" &&
+                entry.fields?.reason === "invalid_svg_payload"
+        ),
+        true,
+        "blocking disguised HTML-as-SVG payload must emit sanitized gallery.svg_preview_blocked warning"
+    );
+
+    // 4. Oversized .svg (> 4 MiB) skips direct SVG rendering and shows neutral monochrome placeholder (never red error).
+    const oversizedCard = container.querySelector('[data-relative-path="diagrams/oversized.svg"]');
+    assert.equal(oversizedCard !== null, true);
+    const oversizedImg = oversizedCard.querySelector("img.app-gallery-card-img");
+    const oversizedPoster = oversizedCard.querySelector("[data-unsupported-poster]");
+    assert.equal(oversizedImg?.getAttribute("src"), null);
+    assert.equal(oversizedImg?.hidden, true);
+    assert.equal(oversizedPoster !== null && oversizedPoster.hidden === false, true);
+    assert.equal(oversizedCard.getAttribute("data-thumbnail-unsupported"), "true");
+    assert.equal(oversizedCard.getAttribute("data-thumbnail-error"), null);
+
+    // 5. Unsupported non-video raster format shows neutral monochrome placeholder with format label (never red error).
+    const avifCard = container.querySelector('[data-relative-path="assets/unsupported.avif"]');
+    assert.equal(avifCard !== null, true);
+    const avifImg = avifCard.querySelector("img.app-gallery-card-img");
+    const avifPoster = avifCard.querySelector("[data-unsupported-poster]");
+    assert.equal(avifImg?.hidden, true);
+    assert.equal(avifPoster !== null && avifPoster.hidden === false, true);
+    assert.equal(avifPoster.textContent.includes("AVIF"), true);
+    assert.equal(avifCard.getAttribute("data-thumbnail-unsupported"), "true");
+    assert.equal(avifCard.getAttribute("data-thumbnail-error"), null);
+
+    // 6. Real operational thumbnail error still sets data-thumbnail-error and does not show unsupported placeholder.
+    const brokenCard = container.querySelector('[data-relative-path="assets/broken.png"]');
+    assert.equal(brokenCard !== null, true);
+    assert.equal(brokenCard.getAttribute("data-thumbnail-error"), "thumbnail_os_backend_failed");
+    assert.equal(brokenCard.getAttribute("data-thumbnail-unsupported"), null);
+
+    // 7. trimPluginMemory clears SVG src and revokes owned Blob URLs cleanly.
+    trimPluginMemory();
+    assert.equal(svgImg.getAttribute("src"), null);
+    assert.equal(revokedBlobUrls.includes(createdBlobUrls[0].url), true);
+
+    // 8. Standalone loader blocks unsafe remote or javascript: direct URLs for .svg and logs sanitized warning.
+    const unsafeImg = harness.doc.createElement("img");
+    let blockedErrorCode = null;
+    const unsafeLoader = createManagedGalleryLoader({
+        globalObject: harness.context.globalObject,
+        imageElement: unsafeImg,
+        log: harness.context.log,
+        onError: (_message, code) => {
+            blockedErrorCode = code;
+        },
+        transport: {
+            resolveVaultFileUrl: () => "https://evil.example/payload.svg",
+        },
+    });
+    t.after(() => unsafeLoader.dispose());
+    unsafeLoader.load("diagrams/evil.svg", { cacheBustToken: 7, sizeBytes: 128 });
+    await flushMicrotasks();
+    assert.equal(unsafeImg.getAttribute("src"), null);
+    assert.equal(blockedErrorCode, "unsafe_media_url");
+    assert.equal(
+        warnLogs.some(
+            (entry) =>
+                entry.event === "gallery.svg_preview_blocked" &&
+                entry.fields?.reason === "unsafe_media_url" &&
+                !JSON.stringify(entry).includes("evil.example")
+        ),
+        true,
+        "blocking unsafe SVG URL must log redacted gallery.svg_preview_blocked warning"
+    );
 });
 
 
